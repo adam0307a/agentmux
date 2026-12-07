@@ -84,7 +84,7 @@ Pure Rust (`ratatui` + `crossterm`) — no webview, no browser, works over SSH o
 | --- | --- |
 | **Backends** | All five CLIs with `ready`/`missing` status, how each npm shim was resolved, and the exact command. `r` re-detects, `Enter` sends the backend to the Run form. |
 | **Roles** | Roles from `agentmux.toml` plus a scrollable detail pane (model, permission, timeout, isolation, resolved system prompt). `Enter` loads the role into the Run form, `n` creates a role, `t` adds from built-in role templates, `i` imports `.md` role files/folders, `e` edits the selected one, `d` deletes it (asks for confirmation). |
-| **Run** | Form (role, backend, model, permission, cwd, files, session, multi-line prompt) next to a live **Activity** log (backend JSON events summarized to one line each) and the final **Result** pane. |
+| **Run** | Form (role, backend, model, permission, cwd, files with `@` autocomplete picker, session, multi-line prompt) next to a live **Activity** log (backend JSON events summarized to one line each) and the final **Result** pane. |
 | **History** | Every run in the session with status, elapsed time and session id. `s` continues a session in the Run form, `w` writes the result to `agentmux-run-NN-<label>.md`. |
 
 Key bindings:
@@ -96,6 +96,7 @@ Key bindings:
 | `←` `→` or `Space` | Change a selector field (role, backend, permission, isolate state) |
 | `Ctrl+A` / `Ctrl+D` | Select all text in the active input/prompt / clear the entire field instantly |
 | `Ctrl+Backspace` / `Ctrl+W` | Delete word backwards (`Ctrl+U` / `Ctrl+K` delete to start / end of line) |
+| `@` (in `Files` field) | Open live file picker for `Cwd` (fuzzy filter, `↑` `↓` select, `Enter`/`Tab` insert, `Esc` close) |
 | `Ctrl+R` or `F5` | Start a run |
 | `Ctrl+X` | Cancel the active run (kills the whole process tree) |
 | `Ctrl+L` | Clear activity log and result |

@@ -4,7 +4,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 use super::activity::ActivityKind;
 use super::app::{App, FieldId, ImportFocus, MsgKind, RoleField, RunFocus, Tab};
@@ -165,7 +165,13 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             }
         }
         Tab::Run => {
-            "Tab/↑↓ field · Ctrl+A all · Ctrl+W/Bksp word · Ctrl+D clear · Ctrl+R run · Ctrl+X cancel · Ctrl+Q quit"
+            if app.file_picker.is_some() {
+                "↑↓ select file · Enter/Tab insert · type to filter · Esc close"
+            } else if app.run_focus == RunFocus::Field(FieldId::Files) {
+                "Type @ to pick files · comma/space separated · Tab/↑↓ field · Ctrl+R run · Ctrl+Q quit"
+            } else {
+                "Tab/↑↓ field · Ctrl+A all · Ctrl+W/Bksp word · Ctrl+D clear · Ctrl+R run · Ctrl+X cancel · Ctrl+Q quit"
+            }
         }
         Tab::History => {
             "↑↓ select · s continue session · w write file · Tab focus detail · q quit"
@@ -817,6 +823,84 @@ fn draw_run(frame: &mut Frame, area: Rect, app: &mut App) {
         .split(cols[1]);
     draw_activity(frame, panes[0], app);
     draw_result(frame, panes[1], app);
+    if app.run_focus == RunFocus::Field(FieldId::Files) && app.file_picker.is_some() {
+        draw_file_picker(frame, area, app);
+    }
+}
+
+fn draw_file_picker(frame: &mut Frame, area: Rect, app: &mut App) {
+    // Anchor dropdown directly below the Files row inside the Run form.
+    let top_y = area.y.saturating_add(7);
+    let avail_h = area.bottom().saturating_sub(top_y);
+    if avail_h < 3 || area.width < 20 {
+        return;
+    }
+    let popup_w = area.width.saturating_sub(2).min(74);
+    let popup_h = avail_h.min(14);
+    let popup = Rect {
+        x: area.x.saturating_add(1),
+        y: top_y,
+        width: popup_w,
+        height: popup_h,
+    };
+
+    frame.render_widget(Clear, popup);
+
+    let Some(picker) = app.file_picker.as_mut() else {
+        return;
+    };
+    let title = if picker.query.is_empty() {
+        format!(" @ Files · {} ", picker.matches.len())
+    } else {
+        format!(" @{} · {} ", picker.query, picker.matches.len())
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(title)
+        .border_style(Style::default().fg(ACCENT));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let visible_rows = inner.height as usize;
+    picker.ensure_visible(visible_rows);
+
+    let width = inner.width as usize;
+    let lines: Vec<Line> = if picker.matches.is_empty() {
+        vec![Line::from(Span::styled(
+            truncate_end(
+                &format!(" No files matching \"{}\" in {}", picker.query, picker.root.display()),
+                width,
+            ),
+            Style::default().fg(DIM),
+        ))]
+    } else {
+        picker
+            .matches
+            .iter()
+            .enumerate()
+            .skip(picker.scroll)
+            .take(visible_rows)
+            .map(|(i, path)| {
+                let selected = i == picker.selected;
+                let prefix = if selected { "▸ " } else { "  " };
+                let text = truncate_end(&format!("{prefix}{path}"), width);
+                let style = if selected {
+                    Style::default()
+                        .fg(ACCENT)
+                        .bg(SELECT_BG)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                Line::from(Span::styled(text, style))
+            })
+            .collect()
+    };
+
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn draw_form(frame: &mut Frame, area: Rect, app: &mut App) {

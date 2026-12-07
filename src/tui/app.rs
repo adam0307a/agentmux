@@ -1,6 +1,7 @@
 //! TUI application state, key handling and subagent run orchestration.
 
-use std::path::PathBuf;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crossterm::event::{
@@ -407,6 +408,73 @@ pub enum RunEvent {
     Finished(Result<RunResult, String>),
 }
 
+/// Interactive `@` file picker state anchored to the Run tab's `Files` input.
+#[derive(Debug, Clone)]
+pub struct FilePicker {
+    pub root: PathBuf,
+    pub all_files: Vec<String>,
+    pub matches: Vec<String>,
+    pub selected: usize,
+    pub scroll: usize,
+    pub query: String,
+    /// Character index of the active `@` inside `app.files`.
+    pub at_pos: usize,
+}
+
+impl FilePicker {
+    pub fn new(root: PathBuf, at_pos: usize, query: String) -> Self {
+        let all_files = scan_cwd_files(&root);
+        let matches = filter_file_matches(&all_files, &query);
+        Self {
+            root,
+            all_files,
+            matches,
+            selected: 0,
+            scroll: 0,
+            query,
+            at_pos,
+        }
+    }
+
+    pub fn update_query(&mut self, at_pos: usize, query: String) {
+        self.at_pos = at_pos;
+        if self.query != query {
+            self.query = query;
+            self.matches = filter_file_matches(&self.all_files, &self.query);
+            self.selected = 0;
+            self.scroll = 0;
+        } else if self.selected >= self.matches.len() {
+            self.selected = self.matches.len().saturating_sub(1);
+        }
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        if self.matches.is_empty() {
+            self.selected = 0;
+            self.scroll = 0;
+            return;
+        }
+        let max_idx = self.matches.len() - 1;
+        let next = (self.selected as isize + delta).clamp(0, max_idx as isize) as usize;
+        self.selected = next;
+    }
+
+    pub fn ensure_visible(&mut self, height: usize) {
+        if height == 0 {
+            return;
+        }
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll + height {
+            self.scroll = self.selected + 1 - height;
+        }
+    }
+
+    pub fn selected_file(&self) -> Option<&str> {
+        self.matches.get(self.selected).map(String::as_str)
+    }
+}
+
 /// Rectangles from the last frame, used for mouse wheel hit-testing.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HitAreas {
@@ -441,6 +509,7 @@ pub struct App {
     pub model: TextInput,
     pub cwd: TextInput,
     pub files: TextInput,
+    pub file_picker: Option<FilePicker>,
     pub session: TextInput,
     pub prompt: TextArea,
     pub run_focus: RunFocus,
@@ -504,6 +573,7 @@ impl App {
             model: TextInput::default(),
             cwd: TextInput::new(&cwd),
             files: TextInput::default(),
+            file_picker: None,
             session: TextInput::default(),
             prompt: TextArea::default(),
             run_focus: RunFocus::Field(FieldId::Prompt),
@@ -693,6 +763,9 @@ impl App {
                         self.prompt.insert_str(text);
                     } else if let Some(input) = self.text_field_mut(field) {
                         input.insert_str(text);
+                        if field == FieldId::Files {
+                            self.sync_file_picker();
+                        }
                     }
                 }
             }
@@ -759,6 +832,7 @@ impl App {
         if !ctrl && !alt
             && let KeyCode::F(n) = key.code
                 && (1..=4).contains(&n) {
+                    self.file_picker = None;
                     self.tab = Tab::all()[n as usize - 1];
                     return;
                 }
@@ -766,16 +840,26 @@ impl App {
         if alt && !ctrl
             && let KeyCode::Char(c) = key.code
                 && ('1'..='4').contains(&c) {
+                    self.file_picker = None;
                     self.tab = Tab::all()[c as usize - '1' as usize];
                     return;
                 }
 
         match key.code {
             KeyCode::Tab => {
+                if self.tab == Tab::Run
+                    && self.run_focus == RunFocus::Field(FieldId::Files)
+                    && self.file_picker.is_some()
+                {
+                    self.accept_file_picker_selection();
+                    return;
+                }
+                self.file_picker = None;
                 self.focus_next();
                 return;
             }
             KeyCode::BackTab => {
+                self.file_picker = None;
                 self.focus_prev();
                 return;
             }
@@ -1219,18 +1303,78 @@ impl App {
             return;
         }
 
+        if field == FieldId::Files && self.file_picker.is_some() {
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+            match key.code {
+                KeyCode::Esc => {
+                    self.close_file_picker();
+                    return;
+                }
+                KeyCode::Enter => {
+                    self.accept_file_picker_selection();
+                    return;
+                }
+                KeyCode::Up => {
+                    if let Some(p) = self.file_picker.as_mut() {
+                        p.move_selection(-1);
+                    }
+                    return;
+                }
+                KeyCode::Down => {
+                    if let Some(p) = self.file_picker.as_mut() {
+                        p.move_selection(1);
+                    }
+                    return;
+                }
+                KeyCode::Char('p') if ctrl => {
+                    if let Some(p) = self.file_picker.as_mut() {
+                        p.move_selection(-1);
+                    }
+                    return;
+                }
+                KeyCode::Char('n') if ctrl => {
+                    if let Some(p) = self.file_picker.as_mut() {
+                        p.move_selection(1);
+                    }
+                    return;
+                }
+                KeyCode::PageUp => {
+                    if let Some(p) = self.file_picker.as_mut() {
+                        p.move_selection(-8);
+                    }
+                    return;
+                }
+                KeyCode::PageDown => {
+                    if let Some(p) = self.file_picker.as_mut() {
+                        p.move_selection(8);
+                    }
+                    return;
+                }
+                _ => {
+                    handle_textinput_key(&mut self.files, key);
+                    self.sync_file_picker();
+                    return;
+                }
+            }
+        }
+
         match key.code {
             KeyCode::Enter | KeyCode::Down => {
                 self.clear_active_selection();
+                self.file_picker = None;
                 self.run_focus = self.run_focus.next();
             }
             KeyCode::Up => {
                 self.clear_active_selection();
+                self.file_picker = None;
                 self.run_focus = self.run_focus.prev();
             }
             _ => {
                 if let Some(input) = self.text_field_mut(field) {
                     handle_textinput_key(input, key);
+                }
+                if field == FieldId::Files {
+                    self.sync_file_picker();
                 }
             }
         }
@@ -1294,6 +1438,56 @@ impl App {
                 self.history_detail_scroll = apply_delta(self.history_detail_scroll, delta);
             }
             _ => {}
+        }
+    }
+
+    fn effective_cwd(&self) -> PathBuf {
+        let raw = self.cwd.value();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        } else {
+            PathBuf::from(trimmed)
+        }
+    }
+
+    fn sync_file_picker(&mut self) {
+        if self.tab != Tab::Run || self.run_focus != RunFocus::Field(FieldId::Files) {
+            self.file_picker = None;
+            return;
+        }
+        let Some((at_pos, query)) = active_at_token(&self.files) else {
+            self.file_picker = None;
+            return;
+        };
+        let root = self.effective_cwd();
+        if let Some(picker) = self.file_picker.as_mut()
+            && picker.root == root
+        {
+            picker.update_query(at_pos, query);
+            return;
+        }
+        self.file_picker = Some(FilePicker::new(root, at_pos, query));
+    }
+
+    fn accept_file_picker_selection(&mut self) {
+        let picked = self
+            .file_picker
+            .as_ref()
+            .and_then(|p| p.selected_file().map(|s| (p.at_pos, s.to_string())));
+        if let Some((at_pos, path)) = picked {
+            let cursor = self.files.cursor();
+            self.files.replace_range(at_pos, cursor, &path);
+        }
+        self.file_picker = None;
+    }
+
+    fn close_file_picker(&mut self) {
+        if let Some(picker) = self.file_picker.take() {
+            let cursor = self.files.cursor();
+            if picker.query.is_empty() && cursor == picker.at_pos + 1 {
+                self.files.replace_range(picker.at_pos, cursor, "");
+            }
         }
     }
 
@@ -2773,4 +2967,182 @@ mod tests {
         assert!(reloaded.agents.contains_key("auditor"));
         assert!(reloaded.agents.contains_key("helper"));
     }
+
+    #[test]
+    fn file_picker_opens_on_at_filters_and_inserts_multiple_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        std::fs::write(dir.path().join("README.md"), "# Demo\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("src/tui")).unwrap();
+        std::fs::write(dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(dir.path().join("src/tui/ui.rs"), "// ui\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("target/debug")).unwrap();
+        std::fs::write(dir.path().join("target/debug/ignored.rs"), "// skip\n").unwrap();
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(AppConfig::default(), tx);
+        app.tab = Tab::Run;
+        app.cwd.set_value(&dir.path().to_string_lossy());
+        app.run_focus = RunFocus::Field(FieldId::Files);
+
+        // Typing '@' opens the file picker and skips target/
+        app.handle_key(key(KeyCode::Char('@')));
+        let picker = app.file_picker.as_ref().expect("picker should open");
+        assert!(picker.matches.iter().any(|f| f == "Cargo.toml"));
+        assert!(picker.matches.iter().any(|f| f == "src/tui/ui.rs"));
+        assert!(!picker.matches.iter().any(|f| f.contains("ignored.rs")));
+
+        // Filter to ui.rs and accept with Enter
+        app.handle_key(key(KeyCode::Char('u')));
+        app.handle_key(key(KeyCode::Char('i')));
+        assert_eq!(
+            app.file_picker.as_ref().unwrap().selected_file(),
+            Some("src/tui/ui.rs")
+        );
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.file_picker.is_none());
+        assert_eq!(app.files.value(), "src/tui/ui.rs");
+
+        // Append a second file using comma + @car + Tab
+        for c in [',', ' ', '@', 'c', 'a', 'r'] {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        assert_eq!(
+            app.file_picker.as_ref().unwrap().selected_file(),
+            Some("Cargo.toml")
+        );
+        app.handle_key(key(KeyCode::Tab));
+        assert!(app.file_picker.is_none());
+        assert_eq!(app.files.value(), "src/tui/ui.rs, Cargo.toml");
+
+        // Typing bare '@' and pressing Esc closes picker and strips the lone '@'
+        app.handle_key(key(KeyCode::Char(' ')));
+        app.handle_key(key(KeyCode::Char('@')));
+        assert!(app.file_picker.is_some());
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.file_picker.is_none());
+        assert_eq!(app.files.value(), "src/tui/ui.rs, Cargo.toml ");
+    }
+}
+
+/// Extract the active `@query` token ending at the cursor in a comma/space-separated `Files` field.
+fn active_at_token(input: &TextInput) -> Option<(usize, String)> {
+    let val = input.value();
+    let chars: Vec<char> = val.chars().collect();
+    let cursor = input.cursor().min(chars.len());
+    let mut start = cursor;
+    while start > 0 && !matches!(chars[start - 1], ',' | ' ' | ';') {
+        start -= 1;
+    }
+    if start < cursor && chars[start] == '@' {
+        let query: String = chars[start + 1..cursor].iter().collect();
+        Some((start, query))
+    } else {
+        None
+    }
+}
+
+/// Scan `root` breadth-first for selectable files, skipping heavy build/VCS folders.
+fn scan_cwd_files(root: &Path) -> Vec<String> {
+    const MAX_DEPTH: usize = 5;
+    const MAX_FILES: usize = 1500;
+    const SKIP_DIRS: [&str; 10] = [
+        ".git",
+        "target",
+        "node_modules",
+        ".next",
+        "dist",
+        "build",
+        ".venv",
+        "__pycache__",
+        ".hyperframes",
+        ".agentmux-sessions",
+    ];
+
+    let mut out = Vec::new();
+    let mut queue = VecDeque::new();
+    queue.push_back((root.to_path_buf(), 0usize));
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        if out.len() >= MAX_FILES {
+            break;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut files = Vec::new();
+        let mut subdirs = Vec::new();
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if ft.is_dir() {
+                if depth < MAX_DEPTH && !SKIP_DIRS.iter().any(|s| name_str.eq_ignore_ascii_case(s))
+                {
+                    subdirs.push(path);
+                }
+            } else if ft.is_file() {
+                files.push(path);
+            }
+        }
+        files.sort();
+        subdirs.sort();
+        for file in files {
+            if out.len() >= MAX_FILES {
+                break;
+            }
+            if let Ok(rel) = file.strip_prefix(root) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if !rel_str.is_empty() {
+                    out.push(rel_str);
+                }
+            }
+        }
+        for sub in subdirs {
+            queue.push_back((sub, depth + 1));
+        }
+    }
+    out
+}
+
+/// Rank relative file paths against a case-insensitive query (filename prefix > substring > fuzzy).
+fn filter_file_matches(all: &[String], query: &str) -> Vec<String> {
+    let q = query.trim().replace('\\', "/").to_lowercase();
+    if q.is_empty() {
+        return all.to_vec();
+    }
+    let mut scored: Vec<(u8, usize, &str)> = Vec::new();
+    for path in all {
+        let lower = path.to_lowercase();
+        let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+        let rank = if file_name.starts_with(&q) {
+            Some(0)
+        } else if file_name.contains(&q) {
+            Some(1)
+        } else if lower.contains(&q) {
+            Some(2)
+        } else if is_subsequence(&q, &lower) {
+            Some(3)
+        } else {
+            None
+        };
+        if let Some(r) = rank {
+            scored.push((r, path.len(), path.as_str()));
+        }
+    }
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(b.2)));
+    scored.into_iter().map(|(_, _, p)| p.to_string()).collect()
+}
+
+fn is_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut h = haystack.chars();
+    for nc in needle.chars() {
+        if !h.any(|hc| hc == nc) {
+            return false;
+        }
+    }
+    true
 }

@@ -108,6 +108,18 @@ impl TextInput {
         self.all_selected = false;
     }
 
+    /// Replace character range `start..end` with `replacement` and place the cursor after it.
+    pub fn replace_range(&mut self, start: usize, end: usize, replacement: &str) {
+        let len = self.chars.len();
+        let s = start.min(len);
+        let e = end.min(len).max(s);
+        let rep: Vec<char> = replacement.chars().collect();
+        let rep_len = rep.len();
+        self.chars.splice(s..e, rep);
+        self.cursor = s + rep_len;
+        self.all_selected = false;
+    }
+
     pub fn insert(&mut self, c: char) {
         if self.all_selected {
             self.clear();
