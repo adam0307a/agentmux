@@ -2,7 +2,7 @@
 name = "agentmux"
 version = "0.1.0"
 edition = "2024"
-description = "Single-binary Rust MCP server, CLI, and TUI orchestrator for delegating tasks to OpenCode, Kilo, Gemini CLI, Claude Code, and Codex"
+description = "Single-binary Rust MCP server, CLI, and TUI orchestrator — turn Antigravity, Claude Desktop, or Codex into a manager IDE that offloads routine work to external coding agents and saves premium credits"
 license = "MIT"
 repository = "https://github.com/adam0307a/agentmux"
 readme = "README.md"

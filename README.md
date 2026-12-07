@@ -1,15 +1,38 @@
 # agentmux
 
-**Single-binary Rust MCP server, CLI, and TUI orchestrator** for delegating tasks from **Antigravity**, **Claude Code**, **Cursor**, and other MCP hosts to external coding CLI agents (**OpenCode**, **Kilo**, **Gemini CLI**, **Claude Code**, and **Codex**).
+**Save your premium AI IDE credits.** Turn powerful manager environments (**Antigravity**, **Claude Desktop**, **Codex**, **Claude Code**, **Cursor**) into the **architect & lead coder**, while offloading simple and medium tasks to external coding CLI agents (**OpenCode**, **Kilo**, **Gemini CLI**, **Claude Code**, and **Codex**) through one single-binary Rust MCP server, CLI, and terminal UI.
+
+<p align="center">
+  <a href="https://github.com/adam0307a/agentmux/raw/main/docs/media/agentmux-promo.mp4">
+    <img src="docs/media/promo-poster.jpg" alt="Watch the agentmux 48-second promo video" width="100%" />
+  </a>
+  <br />
+  <sub>
+    Click the thumbnail above to watch the 48s promo video (<a href="docs/media/agentmux-promo.mp4"><code>docs/media/agentmux-promo.mp4</code></a> · 1080p with English voiceover).
+    Music: Sascha Ende, <a href="https://ende.app/en">ende.app</a> (CC BY 4.0).
+  </sub>
+</p>
+
+## The Core Idea: Manager IDE + Worker Subagents
+
+Top-tier AI IDEs like **Antigravity**, **Claude Desktop**, and **Codex** shine at architecture, planning, complex debugging, and core feature implementation — but using their premium quotas on routine repo searches, boilerplate edits, code reviews, docs, or unit tests burns credits fast.
+
+`agentmux` splits the workload cleanly over MCP:
+
+| Layer | Examples | What it handles | Why |
+| --- | --- | --- | --- |
+| **Manager IDE** *(heavy thinking)* | **Antigravity**, **Claude Desktop**, **Codex**, **Claude Code**, **Cursor** | System architecture, planning, multi-file core code, final decisions | Spend premium credits only where top reasoning matters |
+| **Worker Subagents** *(via `agentmux`)* | **OpenCode**, **Kilo**, **Gemini CLI**, **Claude**, **Codex** | Code reviews, codebase investigation, unit tests, docs, boilerplate & scoped refactors | Offload simple & medium work to lower-cost or free-tier providers |
 
 ## Why `agentmux`?
 
-- **Multi-backend in one MCP server:** Route different roles or ad-hoc calls to `opencode`, `kilo`, `gemini`, `claude`, or `codex` from a single config (`agentmux.toml`).
+- **Credit-smart delegation over MCP:** Your main IDE stays in charge and calls `run_agent` on named roles (`reviewer`, `investigator`, `test-writer`, `doc-writer`, etc.) backed by whichever external CLI & model you choose in `agentmux.toml`.
+- **Multi-backend in one Rust binary:** Route different roles or ad-hoc calls to `opencode`, `kilo`, `gemini`, `claude`, or `codex` with zero Node/Python runtime overhead.
 - **Windows-first CLI & shim resolution:** Unwraps npm `.cmd` wrappers directly to native `.exe` binaries (`opencode.exe`) or `node.exe <script>` without spawning `cmd.exe` or failing with `ENOENT`.
 - **No `stdin` deadlocks:** Spawns child CLIs with `stdin = null`, bounded async pipe readers, and full process-tree termination on timeout.
-- **Smart OpenCode state isolation:** Isolates `XDG_DATA_HOME` / `XDG_STATE_HOME` per run (preserving `auth.json` and `model.json`) so background subagents do not collide with a running OpenCode Desktop database lock.
-- **Session continuity:** Returns `session_id` in MCP metadata so multi-turn tasks can resume cleanly.
-- **Interactive terminal UI:** `agentmux tui` gives a full ratatui dashboard (backends, roles, run form with live streaming output, run history) with no webview and ~5–15 MB RAM.
+- **Smart OpenCode state isolation:** Isolates `XDG_DATA_HOME` / `XDG_STATE_HOME` per run (preserving `auth.json` and `model.json`) so background worker subagents do not collide with a running OpenCode Desktop database lock.
+- **Session continuity:** Returns `session_id` in MCP metadata so multi-turn worker tasks can resume cleanly.
+- **Pure Rust terminal UI:** `agentmux tui` gives a full `ratatui` dashboard (backends, roles, templates, Markdown import, run form with live streaming activity, run history) with zero webviews and ~5–15 MB RAM.
 
 ## Quick Start
 
@@ -24,13 +47,13 @@ The single binary is produced at `target/release/agentmux.exe` (or `target/relea
 > The TUI is a default cargo feature. For a headless MCP-only binary, build with
 > `cargo build --release --no-default-features`.
 
-### 2. Verify installed backends
+### 2. Verify installed worker backends
 
 ```bash
 ./target/release/agentmux.exe doctor
 ```
 
-### 3. Configure reusable roles (optional)
+### 3. Configure worker roles (optional)
 
 Copy `agents.example.toml` to `agentmux.toml` in your project root (or `%APPDATA%\agentmux\agentmux.toml` / `~/.config/agentmux/agentmux.toml`):
 
@@ -48,7 +71,7 @@ permission = "read-only"
 prompt_file = "examples/agents/reviewer.md"
 ```
 
-Even without a config file, `run_agent` works out of the box when you pass `backend` directly.
+Even without a config file, `run_agent` works out of the box when your manager IDE passes `backend` directly.
 
 ### 4. Or use the terminal UI
 
@@ -102,9 +125,9 @@ Saving writes the whole configuration back to the file it was loaded from; when 
 | `agentmux run --backend opencode "<prompt>"` | One-shot subagent run from the shell |
 | `agentmux tui` | Interactive terminal UI |
 
-## Connect to MCP Hosts
+## Connect to Your Manager IDE
 
-### Antigravity (`~/.gemini/config/mcp_config.json`)
+### Antigravity (`~/.gemini/config/mcp_config.json`) or Claude Desktop (`claude_desktop_config.json`)
 
 ```json
 {
@@ -126,14 +149,14 @@ claude mcp add agentmux -- /path/to/agentmux serve
 ## MCP Tools
 
 - `list_backends` — Detects installed CLI backends and how each binary/shim is resolved.
-- `list_agents` — Lists configured roles from `agentmux.toml`.
-- `run_agent` — Runs a task via a configured `agent` role and/or explicit `backend`, supporting `model`, `permission` (`read-only`, `safe-edit`, `yolo`), `files`, `session_id`, and `timeout_sec`.
+- `list_agents` — Lists configured worker roles from `agentmux.toml`.
+- `run_agent` — Delegates a task to a configured `agent` role and/or explicit `backend`, supporting `model`, `permission` (`read-only`, `safe-edit`, `yolo`), `files`, `session_id`, and `timeout_sec`.
 
 ## Roadmap (`v0.2`)
 
 - `run_batch` for parallel fan-out and multi-model second opinions
 - Automatic `git worktree` isolation + diff extraction for edit tasks
-- `agentmux setup <antigravity|claude-code|cursor>` one-command host installer
+- `agentmux setup <antigravity|claude-desktop|claude-code|cursor>` one-command host installer
 - Persistent ACP (`opencode acp` / `kilo acp` / `gemini --acp`) worker pool
 
 ## License
