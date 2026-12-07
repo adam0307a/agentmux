@@ -4,7 +4,7 @@ use anyhow::{Result, anyhow};
 use serde_json::Value;
 
 use crate::backends::{
-    BackendKind, PermissionMode, RunRequest, RunResult, excerpt_stderr, format_prompt,
+    BackendKind, PermissionMode, RunRequest, RunResult, excerpt_stderr, format_prompt_with_files,
 };
 use crate::process::{SpawnSpec, run_process};
 use crate::resolver::resolve_cli;
@@ -22,7 +22,8 @@ pub async fn run(req: RunRequest) -> Result<RunResult> {
     let resolved = resolve_cli(BackendKind::Claude.binary_candidates())
         .ok_or_else(|| anyhow!("CLI for backend 'claude' not found on PATH"))?;
 
-    let formatted_prompt = format_prompt(req.system_prompt.as_deref(), &req.prompt);
+    let formatted_prompt =
+        format_prompt_with_files(req.system_prompt.as_deref(), &req.prompt, &req.files);
 
     let mut args = Vec::new();
     if let Some(model) = &req.model {

@@ -155,6 +155,34 @@ pub struct BackendInfo {
     pub resolution_kind: Option<ResolutionKind>,
 }
 
+/// Return true when `path` ends with a common raster image extension.
+pub fn is_image_path(path: &str) -> bool {
+    let lower = path.trim().to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+/// Combine optional role system instructions, optional attached file references, and the user's prompt.
+pub fn format_prompt_with_files(
+    system_prompt: Option<&str>,
+    prompt: &str,
+    files: &[String],
+) -> String {
+    let base = format_prompt(system_prompt, prompt);
+    if files.is_empty() {
+        return base;
+    }
+    let list = files
+        .iter()
+        .map(|f| format!("- {f}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "{base}\n\n[Attached Files / Images]\nInspect the following attached paths as context:\n{list}"
+    )
+}
+
 /// Combine optional role system instructions with the user's task prompt.
 pub fn format_prompt(system_prompt: Option<&str>, prompt: &str) -> String {
     match system_prompt {

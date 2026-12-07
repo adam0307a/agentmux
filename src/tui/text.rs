@@ -353,6 +353,45 @@ impl TextArea {
         self.scroll
     }
 
+    /// Return `(row, at_col, query)` when the cursor is inside an `@query` token on the current line.
+    /// Avoids triggering on email addresses like `user@example.com`.
+    pub fn active_at_token(&self) -> Option<(usize, usize, String)> {
+        let line = self.lines.get(self.row)?;
+        let cursor = self.col.min(line.len());
+        let mut start = cursor;
+        while start > 0 && !matches!(line[start - 1], ' ' | '\t' | ',' | ';' | '(' | '[' | '"') {
+            start -= 1;
+        }
+        if start < cursor && line[start] == '@' {
+            let query: String = line[start + 1..cursor].iter().collect();
+            Some((self.row, start, query))
+        } else {
+            None
+        }
+    }
+
+    /// Replace `start_col..end_col` on `row` with `replacement` and place the cursor after it.
+    pub fn replace_in_row(
+        &mut self,
+        row: usize,
+        start_col: usize,
+        end_col: usize,
+        replacement: &str,
+    ) {
+        let Some(line) = self.lines.get_mut(row) else {
+            return;
+        };
+        let len = line.len();
+        let s = start_col.min(len);
+        let e = end_col.min(len).max(s);
+        let rep: Vec<char> = replacement.chars().collect();
+        let rep_len = rep.len();
+        line.splice(s..e, rep);
+        self.row = row;
+        self.col = s + rep_len;
+        self.all_selected = false;
+    }
+
     pub fn insert_char(&mut self, c: char) {
         if self.all_selected {
             self.clear();

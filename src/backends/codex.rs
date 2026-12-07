@@ -4,7 +4,8 @@ use anyhow::{Result, anyhow};
 use serde_json::Value;
 
 use crate::backends::{
-    BackendKind, PermissionMode, RunRequest, RunResult, excerpt_stderr, format_prompt,
+    BackendKind, PermissionMode, RunRequest, RunResult, excerpt_stderr, format_prompt_with_files,
+    is_image_path,
 };
 use crate::process::{SpawnSpec, run_process};
 use crate::resolver::resolve_cli;
@@ -22,12 +23,22 @@ pub async fn run(req: RunRequest) -> Result<RunResult> {
     let resolved = resolve_cli(BackendKind::Codex.binary_candidates())
         .ok_or_else(|| anyhow!("CLI for backend 'codex' not found on PATH"))?;
 
-    let formatted_prompt = format_prompt(req.system_prompt.as_deref(), &req.prompt);
+    let (image_files, other_files): (Vec<String>, Vec<String>) = req
+        .files
+        .iter()
+        .cloned()
+        .partition(|f| is_image_path(f));
+    let formatted_prompt =
+        format_prompt_with_files(req.system_prompt.as_deref(), &req.prompt, &other_files);
 
     let mut args = vec!["exec".to_string()];
     if let Some(model) = &req.model {
         args.push("--model".to_string());
         args.push(model.clone());
+    }
+    for img in &image_files {
+        args.push("-i".to_string());
+        args.push(img.clone());
     }
     match req.permission {
         PermissionMode::ReadOnly => {

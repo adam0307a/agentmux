@@ -6,8 +6,11 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
+use crate::backends::is_image_path;
 use super::activity::ActivityKind;
-use super::app::{App, FieldId, ImportFocus, MsgKind, RoleField, RunFocus, Tab};
+use super::app::{
+    App, FieldId, ImportFocus, MsgKind, PickerTarget, RoleField, RunFocus, Tab,
+};
 use super::text::TextInput;
 
 const ACCENT: Color = Color::Cyan;
@@ -166,9 +169,12 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         }
         Tab::Run => {
             if app.file_picker.is_some() {
-                "↑↓ select file · Enter/Tab insert · type to filter · Esc close"
-            } else if app.run_focus == RunFocus::Field(FieldId::Files) {
-                "Type @ to pick files · comma/space separated · Tab/↑↓ field · Ctrl+R run · Ctrl+Q quit"
+                "↑↓ select file/image · Enter/Tab insert · type to filter · Esc close"
+            } else if matches!(
+                app.run_focus,
+                RunFocus::Field(FieldId::Files | FieldId::Prompt)
+            ) {
+                "@ pick file · drag & drop file/image · Alt+V/Ctrl+V paste image · Ctrl+R run · Ctrl+Q quit"
             } else {
                 "Tab/↑↓ field · Ctrl+A all · Ctrl+W/Bksp word · Ctrl+D clear · Ctrl+R run · Ctrl+X cancel · Ctrl+Q quit"
             }
@@ -823,19 +829,29 @@ fn draw_run(frame: &mut Frame, area: Rect, app: &mut App) {
         .split(cols[1]);
     draw_activity(frame, panes[0], app);
     draw_result(frame, panes[1], app);
-    if app.run_focus == RunFocus::Field(FieldId::Files) && app.file_picker.is_some() {
+    if matches!(
+        app.run_focus,
+        RunFocus::Field(FieldId::Files | FieldId::Prompt)
+    ) && app.file_picker.is_some()
+    {
         draw_file_picker(frame, area, app);
     }
 }
 
 fn draw_file_picker(frame: &mut Frame, area: Rect, app: &mut App) {
-    // Anchor dropdown directly below the Files row inside the Run form.
-    let top_y = area.y.saturating_add(7);
+    let target = match app.file_picker.as_ref() {
+        Some(p) => p.target,
+        None => return,
+    };
+    let top_y = match target {
+        PickerTarget::Files => area.y.saturating_add(7),
+        PickerTarget::Prompt { .. } => area.y.saturating_add(9),
+    };
     let avail_h = area.bottom().saturating_sub(top_y);
     if avail_h < 3 || area.width < 20 {
         return;
     }
-    let popup_w = area.width.saturating_sub(2).min(74);
+    let popup_w = area.width.saturating_sub(2).min(76);
     let popup_h = avail_h.min(14);
     let popup = Rect {
         x: area.x.saturating_add(1),
@@ -850,7 +866,7 @@ fn draw_file_picker(frame: &mut Frame, area: Rect, app: &mut App) {
         return;
     };
     let title = if picker.query.is_empty() {
-        format!(" @ Files · {} ", picker.matches.len())
+        format!(" @ Files & Images · {} ", picker.matches.len())
     } else {
         format!(" @{} · {} ", picker.query, picker.matches.len())
     };
@@ -886,12 +902,15 @@ fn draw_file_picker(frame: &mut Frame, area: Rect, app: &mut App) {
             .map(|(i, path)| {
                 let selected = i == picker.selected;
                 let prefix = if selected { "▸ " } else { "  " };
-                let text = truncate_end(&format!("{prefix}{path}"), width);
+                let badge = if is_image_path(path) { "[IMG] " } else { "" };
+                let text = truncate_end(&format!("{prefix}{badge}{path}"), width);
                 let style = if selected {
                     Style::default()
                         .fg(ACCENT)
                         .bg(SELECT_BG)
                         .add_modifier(Modifier::BOLD)
+                } else if is_image_path(path) {
+                    Style::default().fg(WARN)
                 } else {
                     Style::default().fg(Color::White)
                 };
@@ -997,12 +1016,23 @@ fn render_text_row(frame: &mut Frame, row: Rect, label: &str, input: &TextInput,
 fn render_prompt(frame: &mut Frame, area: Rect, app: &mut App) {
     let focused = app.run_focus == RunFocus::Field(FieldId::Prompt);
     let selected_all = focused && app.prompt.is_all_selected();
-    let title = match (app.prompt.line_count(), selected_all) {
-        (1, false) => " Prompt ".to_string(),
-        (n, false) => format!(" Prompt · {n} lines "),
-        (1, true) => " Prompt · ALL SELECTED ".to_string(),
-        (n, true) => format!(" Prompt · {n} lines · ALL SELECTED "),
-    };
+    let attached = app.attached_file_count();
+    let mut parts = vec!["Prompt".to_string()];
+    let lines = app.prompt.line_count();
+    if lines > 1 {
+        parts.push(format!("{lines} lines"));
+    }
+    if attached > 0 {
+        parts.push(if attached == 1 {
+            "1 attached".to_string()
+        } else {
+            format!("{attached} attached")
+        });
+    }
+    if selected_all {
+        parts.push("ALL SELECTED".to_string());
+    }
+    let title = format!(" {} ", parts.join(" · "));
     let block = Block::default()
         .borders(Borders::ALL)
         .title(title)

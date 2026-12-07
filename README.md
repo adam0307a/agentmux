@@ -96,7 +96,8 @@ Key bindings:
 | `←` `→` or `Space` | Change a selector field (role, backend, permission, isolate state) |
 | `Ctrl+A` / `Ctrl+D` | Select all text in the active input/prompt / clear the entire field instantly |
 | `Ctrl+Backspace` / `Ctrl+W` | Delete word backwards (`Ctrl+U` / `Ctrl+K` delete to start / end of line) |
-| `@` (in `Files` field) | Open live file picker for `Cwd` (fuzzy filter, `↑` `↓` select, `Enter`/`Tab` insert, `Esc` close) |
+| `@` (in `Files` or `Prompt`) | Open live file & image picker for `Cwd` (fuzzy filter, `[IMG]` badges, `↑` `↓` select, `Enter`/`Tab` insert & attach, `Esc` close) |
+| Drag & drop / `Alt+V` (`Ctrl+V`) | Drop files/images directly into `Prompt`/`Files`, or paste a clipboard screenshot (`Win+Shift+S`) as a temporary PNG attachment |
 | `Ctrl+R` or `F5` | Start a run |
 | `Ctrl+X` | Cancel the active run (kills the whole process tree) |
 | `Ctrl+L` | Clear activity log and result |

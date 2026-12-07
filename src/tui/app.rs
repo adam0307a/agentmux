@@ -12,6 +12,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::backends::{
     BackendInfo, BackendKind, PermissionMode, RunResult, detect_all_backends, execute_backend,
+    is_image_path,
 };
 use crate::config::{AgentRoleConfig, AppConfig};
 use crate::mcp::server::{RunAgentArgs, resolve_run_request};
@@ -408,24 +409,33 @@ pub enum RunEvent {
     Finished(Result<RunResult, String>),
 }
 
-/// Interactive `@` file picker state anchored to the Run tab's `Files` input.
+/// Which Run-tab input owns the active `@` file picker popup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerTarget {
+    Files,
+    Prompt { row: usize },
+}
+
+/// Interactive `@` file picker state anchored to either `Files` or `Prompt` in the Run tab.
 #[derive(Debug, Clone)]
 pub struct FilePicker {
+    pub target: PickerTarget,
     pub root: PathBuf,
     pub all_files: Vec<String>,
     pub matches: Vec<String>,
     pub selected: usize,
     pub scroll: usize,
     pub query: String,
-    /// Character index of the active `@` inside `app.files`.
+    /// Character/column index of the active `@` trigger.
     pub at_pos: usize,
 }
 
 impl FilePicker {
-    pub fn new(root: PathBuf, at_pos: usize, query: String) -> Self {
+    pub fn new(target: PickerTarget, root: PathBuf, at_pos: usize, query: String) -> Self {
         let all_files = scan_cwd_files(&root);
         let matches = filter_file_matches(&all_files, &query);
         Self {
+            target,
             root,
             all_files,
             matches,
@@ -436,7 +446,8 @@ impl FilePicker {
         }
     }
 
-    pub fn update_query(&mut self, at_pos: usize, query: String) {
+    pub fn update_query(&mut self, target: PickerTarget, at_pos: usize, query: String) {
+        self.target = target;
         self.at_pos = at_pos;
         if self.query != query {
             self.query = query;
@@ -759,8 +770,18 @@ impl App {
             }
             Tab::Run => {
                 if let RunFocus::Field(field) = self.run_focus {
+                    if matches!(field, FieldId::Prompt | FieldId::Files) {
+                        let cwd = self.effective_cwd();
+                        let dropped = extract_dropped_file_paths(text, &cwd);
+                        if !dropped.is_empty() {
+                            self.attach_files(&dropped);
+                            self.file_picker = None;
+                            return;
+                        }
+                    }
                     if field == FieldId::Prompt {
                         self.prompt.insert_str(text);
+                        self.sync_file_picker();
                     } else if let Some(input) = self.text_field_mut(field) {
                         input.insert_str(text);
                         if field == FieldId::Files {
@@ -825,8 +846,19 @@ impl App {
                     self.save_role_draft();
                     return;
                 }
+                KeyCode::Char('v') | KeyCode::Char('V') if self.tab == Tab::Run => {
+                    self.paste_clipboard_image_or_text();
+                    return;
+                }
                 _ => {}
             }
+        }
+
+        if alt && !ctrl && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
+            && self.tab == Tab::Run
+        {
+            self.paste_clipboard_image_or_text();
+            return;
         }
 
         if !ctrl && !alt
@@ -848,7 +880,10 @@ impl App {
         match key.code {
             KeyCode::Tab => {
                 if self.tab == Tab::Run
-                    && self.run_focus == RunFocus::Field(FieldId::Files)
+                    && matches!(
+                        self.run_focus,
+                        RunFocus::Field(FieldId::Files | FieldId::Prompt)
+                    )
                     && self.file_picker.is_some()
                 {
                     self.accept_file_picker_selection();
@@ -1298,12 +1333,7 @@ impl App {
             return;
         }
 
-        if field == FieldId::Prompt {
-            handle_textarea_key(&mut self.prompt, key);
-            return;
-        }
-
-        if field == FieldId::Files && self.file_picker.is_some() {
+        if matches!(field, FieldId::Files | FieldId::Prompt) && self.file_picker.is_some() {
             let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
             match key.code {
                 KeyCode::Esc => {
@@ -1351,11 +1381,21 @@ impl App {
                     return;
                 }
                 _ => {
-                    handle_textinput_key(&mut self.files, key);
+                    if field == FieldId::Prompt {
+                        handle_textarea_key(&mut self.prompt, key);
+                    } else {
+                        handle_textinput_key(&mut self.files, key);
+                    }
                     self.sync_file_picker();
                     return;
                 }
             }
+        }
+
+        if field == FieldId::Prompt {
+            handle_textarea_key(&mut self.prompt, key);
+            self.sync_file_picker();
+            return;
         }
 
         match key.code {
@@ -1451,12 +1491,82 @@ impl App {
         }
     }
 
+    pub fn attached_file_count(&self) -> usize {
+        parse_attached_files(&self.files.value()).len()
+    }
+
+    pub fn attach_files(&mut self, paths: &[String]) {
+        let mut added = 0usize;
+        let mut last_label = String::new();
+        let mut last_is_img = false;
+        for path in paths {
+            if append_attached_file(&mut self.files, path) {
+                added += 1;
+                last_is_img = is_image_path(path);
+                last_label = Path::new(path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.clone());
+            }
+        }
+        let total = self.attached_file_count();
+        if added == 0 {
+            self.set_status(format!("Already attached ({total} total)."), MsgKind::Info);
+        } else if added == 1 {
+            let kind = if last_is_img { "image" } else { "file" };
+            self.set_status(
+                format!("Attached {kind}: {last_label} ({total} total)"),
+                MsgKind::Ok,
+            );
+        } else {
+            self.set_status(
+                format!("Attached {added} files ({total} total)"),
+                MsgKind::Ok,
+            );
+        }
+    }
+
+    fn paste_clipboard_image_or_text(&mut self) {
+        match read_clipboard_image_to_temp_png() {
+            Ok(Some(png_path)) => {
+                let s = png_path.to_string_lossy().replace('\\', "/");
+                self.attach_files(&[s]);
+            }
+            Ok(None) => {
+                // Fall back to clipboard text if the terminal forwarded Ctrl+V as a key event.
+                if let Some(text) = read_clipboard_text()
+                    && !text.is_empty()
+                {
+                    self.handle_paste(&text);
+                    return;
+                }
+                self.set_status(
+                    "No image in clipboard (capture with Win+Shift+S, then press Alt+V / Ctrl+V).",
+                    MsgKind::Warn,
+                );
+            }
+            Err(err) => {
+                self.set_status(format!("Clipboard image error: {err}"), MsgKind::Error);
+            }
+        }
+    }
+
     fn sync_file_picker(&mut self) {
-        if self.tab != Tab::Run || self.run_focus != RunFocus::Field(FieldId::Files) {
+        if self.tab != Tab::Run {
             self.file_picker = None;
             return;
         }
-        let Some((at_pos, query)) = active_at_token(&self.files) else {
+        let token = match self.run_focus {
+            RunFocus::Field(FieldId::Files) => {
+                active_at_token(&self.files).map(|(at, q)| (PickerTarget::Files, at, q))
+            }
+            RunFocus::Field(FieldId::Prompt) => self
+                .prompt
+                .active_at_token()
+                .map(|(row, at, q)| (PickerTarget::Prompt { row }, at, q)),
+            _ => None,
+        };
+        let Some((target, at_pos, query)) = token else {
             self.file_picker = None;
             return;
         };
@@ -1464,29 +1574,53 @@ impl App {
         if let Some(picker) = self.file_picker.as_mut()
             && picker.root == root
         {
-            picker.update_query(at_pos, query);
+            picker.update_query(target, at_pos, query);
             return;
         }
-        self.file_picker = Some(FilePicker::new(root, at_pos, query));
+        self.file_picker = Some(FilePicker::new(target, root, at_pos, query));
     }
 
     fn accept_file_picker_selection(&mut self) {
-        let picked = self
-            .file_picker
-            .as_ref()
-            .and_then(|p| p.selected_file().map(|s| (p.at_pos, s.to_string())));
-        if let Some((at_pos, path)) = picked {
-            let cursor = self.files.cursor();
-            self.files.replace_range(at_pos, cursor, &path);
+        let picked = self.file_picker.as_ref().and_then(|p| {
+            p.selected_file()
+                .map(|s| (p.target, p.at_pos, s.to_string()))
+        });
+        if let Some((target, at_pos, path)) = picked {
+            match target {
+                PickerTarget::Files => {
+                    let cursor = self.files.cursor();
+                    let formatted = format_file_token(&path);
+                    self.files.replace_range(at_pos, cursor, &formatted);
+                }
+                PickerTarget::Prompt { row } => {
+                    let end_col = self.prompt.col();
+                    let mention = format!("@{path}");
+                    self.prompt.replace_in_row(row, at_pos, end_col, &mention);
+                    self.attach_files(&[path]);
+                }
+            }
         }
         self.file_picker = None;
     }
 
     fn close_file_picker(&mut self) {
         if let Some(picker) = self.file_picker.take() {
-            let cursor = self.files.cursor();
-            if picker.query.is_empty() && cursor == picker.at_pos + 1 {
-                self.files.replace_range(picker.at_pos, cursor, "");
+            match picker.target {
+                PickerTarget::Files => {
+                    let cursor = self.files.cursor();
+                    if picker.query.is_empty() && cursor == picker.at_pos + 1 {
+                        self.files.replace_range(picker.at_pos, cursor, "");
+                    }
+                }
+                PickerTarget::Prompt { row } => {
+                    let col = self.prompt.col();
+                    if picker.query.is_empty()
+                        && self.prompt.row() == row
+                        && col == picker.at_pos + 1
+                    {
+                        self.prompt.replace_in_row(row, picker.at_pos, col, "");
+                    }
+                }
             }
         }
     }
@@ -2152,14 +2286,7 @@ impl App {
             cwd.trim().to_string()
         };
 
-        let files: Vec<String> = self
-            .files
-            .value()
-            .split([',', ' ', ';'])
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
+        let files = parse_attached_files(&self.files.value());
 
         let model = self.model.value();
         let session = self.session.value();
@@ -3022,6 +3149,276 @@ mod tests {
         app.handle_key(key(KeyCode::Esc));
         assert!(app.file_picker.is_none());
         assert_eq!(app.files.value(), "src/tui/ui.rs, Cargo.toml ");
+    }
+
+    #[test]
+    fn prompt_supports_at_file_picker_and_drag_drop_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let shot = dir.path().join("My Screen Shot.png");
+        let code = dir.path().join("notes.md");
+        std::fs::write(&shot, b"fake-png").unwrap();
+        std::fs::write(&code, "# Notes\n").unwrap();
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(AppConfig::default(), tx);
+        app.tab = Tab::Run;
+        app.cwd.set_value(&dir.path().to_string_lossy());
+        app.run_focus = RunFocus::Field(FieldId::Prompt);
+
+        // Dragging a spaced image path into Prompt attaches it cleanly (quoted) to Files
+        let dropped = format!("\"{}\"", shot.display());
+        app.handle_event(Event::Paste(dropped));
+        assert!(app.prompt.is_empty());
+        assert_eq!(parse_attached_files(&app.files.value()), vec!["My Screen Shot.png"]);
+
+        // Typing normal text + @not inside Prompt opens picker, inserts @notes.md AND attaches it
+        app.handle_event(Event::Paste("Explain ".to_string()));
+        for c in ['@', 'n', 'o', 't'] {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        assert!(app.file_picker.is_some());
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.file_picker.is_none());
+        assert_eq!(app.prompt.text(), "Explain @notes.md");
+        assert_eq!(
+            parse_attached_files(&app.files.value()),
+            vec!["My Screen Shot.png", "notes.md"]
+        );
+    }
+}
+
+/// Parse comma/space/semicolon-separated attached file paths while preserving quoted paths with spaces.
+pub fn parse_attached_files(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+
+    let push_token = |tok: &mut String, out: &mut Vec<String>| {
+        let trimmed = tok.trim().trim_matches('"').trim_matches('\'').trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+        tok.clear();
+    };
+
+    for ch in raw.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if matches!(ch, ',' | ';' | ' ' | '\t' | '\n' | '\r') => {
+                push_token(&mut cur, &mut out);
+            }
+            None => cur.push(ch),
+        }
+    }
+    push_token(&mut cur, &mut out);
+    out
+}
+
+fn format_file_token(path: &str) -> String {
+    if path.contains([' ', ',', ';']) {
+        format!("\"{path}\"")
+    } else {
+        path.to_string()
+    }
+}
+
+/// Append `path` to a `Files` input without duplicating existing entries; returns true if added.
+fn append_attached_file(input: &mut TextInput, path: &str) -> bool {
+    let clean = path.trim().trim_matches('"').trim_matches('\'').trim();
+    if clean.is_empty() {
+        return false;
+    }
+    let existing = parse_attached_files(&input.value());
+    if existing.iter().any(|e| e == clean) {
+        return false;
+    }
+    let token = format_file_token(clean);
+    let current = input.value();
+    let trimmed = current.trim_end();
+    let updated = if trimmed.is_empty() {
+        token
+    } else if trimmed.ends_with(',') || trimmed.ends_with(';') {
+        format!("{trimmed} {token}")
+    } else {
+        format!("{trimmed}, {token}")
+    };
+    input.set_value(&updated);
+    true
+}
+
+/// Detect whether pasted text consists exclusively of existing local file paths (drag-and-drop).
+fn extract_dropped_file_paths(text: &str, cwd: &Path) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    // Strip PowerShell drag-drop prefix (`& 'C:\path with spaces.png'`).
+    let normalized = trimmed.strip_prefix("& ").unwrap_or(trimmed).trim();
+
+    // Fast path: single raw path (even unquoted with spaces).
+    let single = normalized.trim_matches('"').trim_matches('\'').trim();
+    if !single.contains(['\n', '\r'])
+        && let Some(resolved) = resolve_existing_file(single, cwd)
+    {
+        return vec![resolved];
+    }
+
+    // Multi-file path: split by newlines or shell-style quoted tokens; ALL tokens must be real files.
+    let raw_tokens = split_shell_tokens(normalized);
+    if raw_tokens.is_empty() {
+        return Vec::new();
+    }
+    let mut resolved = Vec::new();
+    for tok in raw_tokens {
+        let Some(r) = resolve_existing_file(&tok, cwd) else {
+            return Vec::new();
+        };
+        resolved.push(r);
+    }
+    resolved
+}
+
+fn split_shell_tokens(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in s.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !cur.trim().is_empty() {
+                    out.push(cur.trim().to_string());
+                }
+                cur.clear();
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out
+}
+
+fn resolve_existing_file(raw: &str, cwd: &Path) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(raw);
+    let candidate = if p.is_absolute() {
+        p
+    } else {
+        cwd.join(&p)
+    };
+    if !candidate.is_file() {
+        return None;
+    }
+    if let Ok(rel) = candidate.strip_prefix(cwd) {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if !rel_str.is_empty() {
+            return Some(rel_str);
+        }
+    }
+    Some(candidate.to_string_lossy().replace('\\', "/"))
+}
+
+/// Save a clipboard screenshot/image to a temporary PNG file without external dependencies.
+fn read_clipboard_image_to_temp_png() -> Result<Option<PathBuf>, String> {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let out_path = std::env::temp_dir().join(format!("agentmux-clip-{ts}.png"));
+
+    #[cfg(windows)]
+    {
+        let escaped = out_path.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; \
+             Add-Type -AssemblyName System.Drawing; \
+             $img = [System.Windows.Forms.Clipboard]::GetImage(); \
+             if ($null -ne $img) {{ $img.Save('{escaped}', [System.Drawing.Imaging.ImageFormat]::Png); Write-Output 'SAVED' }}"
+        );
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script])
+            .output()
+            .map_err(|e| format!("failed to run powershell: {e}"))?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if stdout.contains("SAVED") && out_path.is_file() {
+            return Ok(Some(out_path));
+        }
+        Ok(None)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let escaped = out_path.to_string_lossy().replace('"', "\\\"");
+        let script = format!(
+            "try\n\
+             set imgData to the clipboard as «class PNGf»\n\
+             set f to open for access POSIX file \"{escaped}\" with write permission\n\
+             write imgData to f\n\
+             close access f\n\
+             return \"SAVED\"\n\
+             on error\n\
+             return \"NONE\"\n\
+             end try"
+        );
+        let output = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+            .map_err(|e| format!("failed to run osascript: {e}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if stdout.contains("SAVED") && out_path.is_file() {
+            return Ok(Some(out_path));
+        }
+        Ok(None)
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for (prog, args) in [
+            ("wl-paste", &["--type", "image/png"][..]),
+            ("xclip", &["-selection", "clipboard", "-t", "image/png", "-o"][..]),
+        ] {
+            if let Ok(output) = std::process::Command::new(prog).args(args).output()
+                && output.status.success()
+                && !output.stdout.is_empty()
+            {
+                std::fs::write(&out_path, &output.stdout)
+                    .map_err(|e| format!("failed to write clipboard PNG: {e}"))?;
+                return Ok(Some(out_path));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn read_clipboard_text() -> Option<String> {
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", "Get-Clipboard -Raw"])
+            .output()
+            .ok()?;
+        if output.status.success() {
+            let s = String::from_utf8_lossy(&output.stdout).into_owned();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        None
     }
 }
 
