@@ -18,10 +18,12 @@ Top-tier AI IDEs like **Antigravity**, **Claude Desktop**, and **Codex** shine a
 | --- | --- | --- | --- |
 | **Manager IDE** *(heavy thinking)* | **Antigravity**, **Claude Desktop**, **Codex**, **Claude Code**, **Cursor** | System architecture, planning, multi-file core code, final decisions | Spend premium credits only where top reasoning matters |
 | **Worker Subagents** *(via `agentmux`)* | **OpenCode**, **Kilo**, **Gemini CLI**, **Claude**, **Codex** | Code reviews, codebase investigation, unit tests, docs, boilerplate & scoped refactors | Offload simple & medium work to lower-cost or free-tier providers |
+| **Quick Q&A & Ask-Only** *(MCP, CLI, or TUI)* | Built-in **`qa`** role via `agentmux tui` / `agentmux run` / MCP | *"Where is auth handled?"*, *"Explain this function"*, error explanations, quick second opinions | Get instant read-only answers without burning heavy IDE quota or launching a bloated IDE |
 
 ## Why `agentmux`?
 
-- **Credit-smart delegation over MCP:** Your main IDE stays in charge and calls `run_agent` on named roles (`reviewer`, `investigator`, `test-writer`, `doc-writer`, etc.) backed by whichever external CLI & model you choose in `agentmux.toml`.
+- **Credit-smart delegation over MCP:** Your main IDE stays in charge and calls `run_agent` on named roles (`qa`, `reviewer`, `investigator`, `test-writer`, `doc-writer`, etc.) backed by whichever external CLI & model you choose in `agentmux.toml`.
+- **Fast standalone Q&A:** Need to just ask a question about a file, error, or concept? Run `agentmux tui` or `agentmux run` directly in your terminal (~8 MB RAM) with optional file context (`-f`) and multi-turn `session_id` continuity — no premium IDE credits needed.
 - **Multi-backend in one Rust binary:** Route different roles or ad-hoc calls to `opencode`, `kilo`, `gemini`, `claude`, or `codex` with zero Node/Python runtime overhead.
 - **Windows-first CLI & shim resolution:** Unwraps npm `.cmd` wrappers directly to native `.exe` binaries (`opencode.exe`) or `node.exe <script>` without spawning `cmd.exe` or failing with `ENOENT`.
 - **No `stdin` deadlocks:** Spawns child CLIs with `stdin = null`, bounded async pipe readers, and full process-tree termination on timeout.
@@ -104,7 +106,7 @@ Key bindings:
 ### Managing roles from the UI
 
 - Press `n` on the **Roles** tab to open the role editor (name, description, backend, model, CLI agent, variant, permission, timeout, state isolation, prompt file, multi-line system prompt) and `Ctrl+S` to save. `e` edits the selected role — changing the name renames it — and `d` deletes it after a second `d`.
-- Press `t` to open the **Built-in Role Templates** picker (`reviewer`, `investigator`, `implementer`, `security-auditor`, `test-writer`, `architect`, `refactorer`, `doc-writer`): press `a` to add immediately or `Enter` to customize in the Role Editor first.
+- Press `t` to open the **Built-in Role Templates** picker (`reviewer`, `investigator`, `implementer`, `security-auditor`, `test-writer`, `architect`, `refactorer`, `doc-writer`, `qa`): press `a` to add immediately or `Enter` to customize in the Role Editor first.
 - Press `i` to **Import Roles from Markdown**: point to a single `.md` file or a directory of `.md` files (YAML frontmatter such as `name`, `description`, `backend`, `model`, `permission`, `tools`, `timeout_sec` + Markdown system prompt body). Press `a` to import one, `A` to import all, or `Enter` to edit before saving.
 - Multi-line prompt fields support bracketed paste, `Ctrl+A` select-all, `Ctrl+D` instant clear, `Ctrl+Backspace`/`Ctrl+W` word deletion, and `Ctrl+Left`/`Ctrl+Right`/`PgUp`/`PgDn` navigation.
 
@@ -117,7 +119,7 @@ Saving writes the whole configuration back to the file it was loaded from; when 
 | `agentmux` / `agentmux serve` | MCP stdio server |
 | `agentmux doctor [--json]` | Probe installed backends and shim resolution |
 | `agentmux list [--json]` | List configured roles |
-| `agentmux run --backend opencode "<prompt>"` | One-shot subagent run from the shell |
+| `agentmux run --backend opencode "<prompt>"` | One-shot subagent run or quick Q&A from the shell (`-f <file>` attaches context) |
 | `agentmux tui` | Interactive terminal UI |
 
 ## Connect to Your Manager IDE

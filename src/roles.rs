@@ -154,6 +154,19 @@ Write accurate, concise technical documentation grounded directly in the source 
 ## Done When\n\
 - Documentation accurately reflects the implementation and is easy to follow.",
         },
+        RoleTemplate {
+            name: "qa",
+            description: "Read-only quick Q&A and code explainer for fast questions without burning main-IDE credits",
+            permission: PermissionMode::ReadOnly,
+            system_prompt: "# Quick Q&A & Code Explainer\n\n\
+Answer technical and codebase questions concisely, accurately, and without modifying any files.\n\n\
+## Task\n\
+- Give direct, practical answers first; add brief context or trade-offs only where helpful.\n\
+- When inspecting project files, cite exact file paths, symbols, and line numbers.\n\
+- Never edit files or run destructive commands.\n\n\
+## Done When\n\
+- The question is answered clearly and concisely with verifiable evidence when files were inspected.",
+        },
     ]
 }
 
@@ -541,7 +554,7 @@ mod tests {
     #[test]
     fn builtin_templates_are_valid_and_unique() {
         let templates = builtin_templates();
-        assert!(templates.len() >= 8);
+        assert!(templates.len() >= 9);
         let mut seen = BTreeMap::new();
         for tpl in &templates {
             assert!(!tpl.name.is_empty());
@@ -553,6 +566,8 @@ mod tests {
             assert!(!tpl.system_prompt.is_empty());
             assert!(seen.insert(tpl.name, true).is_none());
         }
+        let qa = templates.iter().find(|t| t.name == "qa").expect("qa template");
+        assert_eq!(qa.permission, PermissionMode::ReadOnly);
     }
 
     #[test]
