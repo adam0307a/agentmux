@@ -1,0 +1,6 @@
+/target
+.agentmux-sessions/
+*.log
+.DS_Store
+agentmux.toml
+agents.toml

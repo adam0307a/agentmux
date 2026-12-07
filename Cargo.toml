@@ -1,0 +1,32 @@
+[package]
+name = "agentmux"
+version = "0.1.0"
+edition = "2024"
+description = "Single-binary Rust MCP server, CLI, and TUI orchestrator for delegating tasks to OpenCode, Kilo, Gemini CLI, Claude Code, and Codex"
+license = "MIT"
+repository = "https://github.com/adam0307a/agentmux"
+readme = "README.md"
+
+[features]
+default = ["tui"]
+tui = ["dep:crossterm", "dep:ratatui"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+crossterm = { version = "0.29", optional = true }
+ratatui = { version = "0.30", default-features = false, features = [
+    "crossterm",
+    "crossterm_0_29",
+    "layout-cache",
+], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "io-std", "time", "sync"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"

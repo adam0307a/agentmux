@@ -1,0 +1,2776 @@
+//! TUI application state, key handling and subagent run orchestration.
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Rect;
+use tokio::sync::{mpsc, watch};
+
+use crate::backends::{
+    BackendInfo, BackendKind, PermissionMode, RunResult, detect_all_backends, execute_backend,
+};
+use crate::config::{AgentRoleConfig, AppConfig};
+use crate::mcp::server::{RunAgentArgs, resolve_run_request};
+use crate::process::ProcessEvent;
+use crate::roles::{
+    ImportedRole, RoleTemplate, builtin_templates, load_roles_from_path, unique_role_name,
+};
+
+use super::activity::{ActivityKind, summarize_stderr_line, summarize_stdout_line};
+use super::text::{TextArea, TextInput};
+
+const MAX_ACTIVITY_LINES: usize = 1000;
+const PERMISSIONS: [PermissionMode; 3] = [
+    PermissionMode::ReadOnly,
+    PermissionMode::SafeEdit,
+    PermissionMode::Yolo,
+];
+const ISOLATE_OPTIONS: [&str; 3] = ["(default)", "true", "false"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Backends,
+    Roles,
+    Run,
+    History,
+}
+
+impl Tab {
+    pub fn all() -> &'static [Tab] {
+        &[Tab::Backends, Tab::Roles, Tab::Run, Tab::History]
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Tab::Backends => "Backends",
+            Tab::Roles => "Roles",
+            Tab::Run => "Run",
+            Tab::History => "History",
+        }
+    }
+}
+
+/// Form fields in the Run tab, in tab-order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldId {
+    Role,
+    Backend,
+    Model,
+    Permission,
+    Cwd,
+    Files,
+    Session,
+    Prompt,
+}
+
+impl FieldId {
+    pub const ALL: [FieldId; 8] = [
+        FieldId::Role,
+        FieldId::Backend,
+        FieldId::Model,
+        FieldId::Permission,
+        FieldId::Cwd,
+        FieldId::Files,
+        FieldId::Session,
+        FieldId::Prompt,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FieldId::Role => "Role",
+            FieldId::Backend => "Backend",
+            FieldId::Model => "Model",
+            FieldId::Permission => "Permission",
+            FieldId::Cwd => "Cwd",
+            FieldId::Files => "Files",
+            FieldId::Session => "Session",
+            FieldId::Prompt => "Prompt",
+        }
+    }
+
+    pub fn is_selector(self) -> bool {
+        matches!(self, FieldId::Role | FieldId::Backend | FieldId::Permission)
+    }
+}
+
+/// Form fields of the role editor, in tab-order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoleField {
+    Name,
+    Description,
+    Backend,
+    Model,
+    CliAgent,
+    Variant,
+    Permission,
+    Timeout,
+    Isolate,
+    PromptFile,
+    SystemPrompt,
+}
+
+impl RoleField {
+    pub const ALL: [RoleField; 11] = [
+        RoleField::Name,
+        RoleField::Description,
+        RoleField::Backend,
+        RoleField::Model,
+        RoleField::CliAgent,
+        RoleField::Variant,
+        RoleField::Permission,
+        RoleField::Timeout,
+        RoleField::Isolate,
+        RoleField::PromptFile,
+        RoleField::SystemPrompt,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RoleField::Name => "Name",
+            RoleField::Description => "Description",
+            RoleField::Backend => "Backend",
+            RoleField::Model => "Model",
+            RoleField::CliAgent => "CLI agent",
+            RoleField::Variant => "Variant",
+            RoleField::Permission => "Permission",
+            RoleField::Timeout => "Timeout (s)",
+            RoleField::Isolate => "Isolate state",
+            RoleField::PromptFile => "Prompt file",
+            RoleField::SystemPrompt => "System prompt",
+        }
+    }
+
+    pub fn is_selector(self) -> bool {
+        matches!(
+            self,
+            RoleField::Backend | RoleField::Permission | RoleField::Isolate
+        )
+    }
+
+    fn step(self, delta: i32) -> Self {
+        let idx = Self::ALL.iter().position(|f| *f == self).unwrap_or(0) as i32;
+        let next = (idx + delta).rem_euclid(Self::ALL.len() as i32);
+        Self::ALL[next as usize]
+    }
+}
+
+/// Editable copy of a role; `original` is `None` while creating a new role.
+#[derive(Debug)]
+pub struct RoleDraft {
+    pub original: Option<String>,
+    pub name: TextInput,
+    pub description: TextInput,
+    pub backend_idx: usize,
+    pub model: TextInput,
+    pub cli_agent: TextInput,
+    pub variant: TextInput,
+    pub perm_idx: usize,
+    pub timeout: TextInput,
+    pub isolate_idx: usize,
+    pub prompt_file: TextInput,
+    pub system_prompt: TextArea,
+    pub focus: RoleField,
+}
+
+impl RoleDraft {
+    pub fn text_field(&self, field: RoleField) -> Option<&TextInput> {
+        match field {
+            RoleField::Name => Some(&self.name),
+            RoleField::Description => Some(&self.description),
+            RoleField::Model => Some(&self.model),
+            RoleField::CliAgent => Some(&self.cli_agent),
+            RoleField::Variant => Some(&self.variant),
+            RoleField::Timeout => Some(&self.timeout),
+            RoleField::PromptFile => Some(&self.prompt_file),
+            _ => None,
+        }
+    }
+
+    fn text_field_mut(&mut self, field: RoleField) -> Option<&mut TextInput> {
+        match field {
+            RoleField::Name => Some(&mut self.name),
+            RoleField::Description => Some(&mut self.description),
+            RoleField::Model => Some(&mut self.model),
+            RoleField::CliAgent => Some(&mut self.cli_agent),
+            RoleField::Variant => Some(&mut self.variant),
+            RoleField::Timeout => Some(&mut self.timeout),
+            RoleField::PromptFile => Some(&mut self.prompt_file),
+            _ => None,
+        }
+    }
+
+    fn selector_len(field: RoleField) -> usize {
+        match field {
+            RoleField::Backend => BackendKind::all().len(),
+            RoleField::Permission => PERMISSIONS.len() + 1,
+            RoleField::Isolate => ISOLATE_OPTIONS.len(),
+            _ => 1,
+        }
+    }
+
+    fn selector_index(&self, field: RoleField) -> usize {
+        match field {
+            RoleField::Backend => self.backend_idx,
+            RoleField::Permission => self.perm_idx,
+            RoleField::Isolate => self.isolate_idx,
+            _ => 0,
+        }
+    }
+
+    fn cycle_selector(&mut self, field: RoleField, delta: i32) {
+        let total = Self::selector_len(field) as i32;
+        if total <= 1 {
+            return;
+        }
+        let next = (self.selector_index(field) as i32 + delta).rem_euclid(total) as usize;
+        match field {
+            RoleField::Backend => self.backend_idx = next,
+            RoleField::Permission => self.perm_idx = next,
+            RoleField::Isolate => self.isolate_idx = next,
+            _ => {}
+        }
+    }
+
+    /// Human-readable value of a selector field.
+    pub fn selector_value(&self, field: RoleField) -> String {
+        match field {
+            RoleField::Backend => BackendKind::all()
+                .get(self.backend_idx)
+                .map(|b| b.to_string())
+                .unwrap_or_default(),
+            RoleField::Permission => {
+                if self.perm_idx == 0 {
+                    "(default)".to_string()
+                } else {
+                    PERMISSIONS
+                        .get(self.perm_idx - 1)
+                        .map(|p| p.to_string())
+                        .unwrap_or_default()
+                }
+            }
+            RoleField::Isolate => ISOLATE_OPTIONS
+                .get(self.isolate_idx)
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
+}
+
+/// What currently owns the keyboard inside the Run tab.
+/// Built-in role template picker opened from the Roles tab (`t`).
+pub struct TemplatePicker {
+    pub templates: Vec<RoleTemplate>,
+    pub selected: usize,
+    pub backend_idx: usize,
+    pub detail_focus: bool,
+    pub detail_scroll: usize,
+}
+
+impl TemplatePicker {
+    pub fn backend(&self) -> BackendKind {
+        let all = BackendKind::all();
+        all[self.backend_idx.min(all.len() - 1)]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportFocus {
+    Path,
+    Backend,
+    List,
+    Preview,
+}
+
+impl ImportFocus {
+    const ALL: [ImportFocus; 4] = [
+        ImportFocus::Path,
+        ImportFocus::Backend,
+        ImportFocus::List,
+        ImportFocus::Preview,
+    ];
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|f| *f == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let idx = Self::ALL.iter().position(|f| *f == self).unwrap_or(0);
+        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+}
+
+/// Markdown role import modal opened from the Roles tab (`i`).
+pub struct ImportModal {
+    pub path: TextInput,
+    pub backend_idx: usize,
+    pub focus: ImportFocus,
+    pub candidates: Vec<ImportedRole>,
+    pub selected: usize,
+    pub preview_scroll: usize,
+    pub error: Option<String>,
+}
+
+impl ImportModal {
+    pub fn backend(&self) -> BackendKind {
+        let all = BackendKind::all();
+        all[self.backend_idx.min(all.len() - 1)]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunFocus {
+    Field(FieldId),
+    Activity,
+    Result,
+}
+
+impl RunFocus {
+    fn stops() -> [RunFocus; 10] {
+        [
+            RunFocus::Field(FieldId::Role),
+            RunFocus::Field(FieldId::Backend),
+            RunFocus::Field(FieldId::Model),
+            RunFocus::Field(FieldId::Permission),
+            RunFocus::Field(FieldId::Cwd),
+            RunFocus::Field(FieldId::Files),
+            RunFocus::Field(FieldId::Session),
+            RunFocus::Field(FieldId::Prompt),
+            RunFocus::Activity,
+            RunFocus::Result,
+        ]
+    }
+
+    pub fn next(self) -> Self {
+        let stops = Self::stops();
+        let idx = stops.iter().position(|s| *s == self).unwrap_or(0);
+        stops[(idx + 1) % stops.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let stops = Self::stops();
+        let idx = stops.iter().position(|s| *s == self).unwrap_or(0);
+        stops[(idx + stops.len() - 1) % stops.len()]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MsgKind {
+    Info,
+    Ok,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct StatusMsg {
+    pub text: String,
+    pub kind: MsgKind,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActivityLine {
+    pub kind: ActivityKind,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct HistoryEntry {
+    pub index: usize,
+    pub label: String,
+    pub backend: BackendKind,
+    pub model: Option<String>,
+    pub status: String,
+    pub elapsed_ms: u64,
+    pub session_id: Option<String>,
+    pub prompt: String,
+    pub result: String,
+}
+
+#[derive(Debug)]
+pub struct ActiveRun {
+    pub label: String,
+    pub backend: BackendKind,
+    pub prompt: String,
+    pub started: Instant,
+    pub cancel_requested: bool,
+}
+
+/// Events delivered from a running subagent back to the UI loop.
+#[derive(Debug)]
+pub enum RunEvent {
+    Output(ProcessEvent),
+    Finished(Result<RunResult, String>),
+}
+
+/// Rectangles from the last frame, used for mouse wheel hit-testing.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HitAreas {
+    pub activity: Option<Rect>,
+    pub result: Option<Rect>,
+    pub roles_detail: Option<Rect>,
+    pub history_detail: Option<Rect>,
+}
+
+pub struct App {
+    pub cfg: AppConfig,
+    pub tab: Tab,
+    pub should_quit: bool,
+    pub tick: usize,
+
+    pub backends: Vec<BackendInfo>,
+    pub backend_sel: usize,
+
+    pub roles: Vec<(String, AgentRoleConfig)>,
+    pub role_sel: usize,
+    pub roles_detail_focus: bool,
+    pub roles_detail_scroll: usize,
+    pub role_draft: Option<RoleDraft>,
+    pub template_picker: Option<TemplatePicker>,
+    pub import_modal: Option<ImportModal>,
+    pub confirm_delete: Option<String>,
+
+    // Run form.
+    pub role_idx: usize,
+    pub backend_idx: usize,
+    pub perm_idx: usize,
+    pub model: TextInput,
+    pub cwd: TextInput,
+    pub files: TextInput,
+    pub session: TextInput,
+    pub prompt: TextArea,
+    pub run_focus: RunFocus,
+
+    // Live run state.
+    pub active: Option<ActiveRun>,
+    pub activity: Vec<ActivityLine>,
+    pub activity_back: usize,
+    pub result: Option<RunResult>,
+    pub result_prompt: String,
+    pub result_scroll: usize,
+    partial_out: String,
+    partial_err: String,
+    run_tx: mpsc::UnboundedSender<RunEvent>,
+    cancel_tx: Option<watch::Sender<bool>>,
+
+    pub history: Vec<HistoryEntry>,
+    pub history_sel: usize,
+    pub history_detail_focus: bool,
+    pub history_detail_scroll: usize,
+
+    pub status: Option<StatusMsg>,
+    pub hits: HitAreas,
+}
+
+impl App {
+    pub fn new(cfg: AppConfig, run_tx: mpsc::UnboundedSender<RunEvent>) -> Self {
+        let backends = detect_all_backends();
+        let roles: Vec<(String, AgentRoleConfig)> = cfg
+            .agents
+            .iter()
+            .map(|(name, role)| (name.clone(), role.clone()))
+            .collect();
+        let backend_idx = backends
+            .iter()
+            .position(|b| b.available)
+            .map(|i| i + 1)
+            .unwrap_or(1);
+        let cwd = std::env::current_dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+
+        Self {
+            cfg,
+            tab: Tab::Backends,
+            should_quit: false,
+            tick: 0,
+            backends,
+            backend_sel: 0,
+            roles,
+            role_sel: 0,
+            roles_detail_focus: false,
+            roles_detail_scroll: 0,
+            role_draft: None,
+            template_picker: None,
+            import_modal: None,
+            confirm_delete: None,
+            role_idx: 0,
+            backend_idx,
+            perm_idx: 0,
+            model: TextInput::default(),
+            cwd: TextInput::new(&cwd),
+            files: TextInput::default(),
+            session: TextInput::default(),
+            prompt: TextArea::default(),
+            run_focus: RunFocus::Field(FieldId::Prompt),
+            active: None,
+            activity: Vec::new(),
+            activity_back: 0,
+            result: None,
+            result_prompt: String::new(),
+            result_scroll: 0,
+            partial_out: String::new(),
+            partial_err: String::new(),
+            run_tx,
+            cancel_tx: None,
+            history: Vec::new(),
+            history_sel: 0,
+            history_detail_focus: false,
+            history_detail_scroll: 0,
+            status: None,
+            hits: HitAreas::default(),
+        }
+    }
+
+    // ----- selector helpers -------------------------------------------------
+
+    pub fn role_options(&self) -> Vec<String> {
+        let mut opts = vec!["(none)".to_string()];
+        opts.extend(self.roles.iter().map(|(name, _)| name.clone()));
+        opts
+    }
+
+    pub fn backend_options(&self) -> Vec<String> {
+        let mut opts = vec!["(from role)".to_string()];
+        opts.extend(BackendKind::all().iter().map(|b| b.to_string()));
+        opts
+    }
+
+    pub fn perm_options(&self) -> Vec<String> {
+        let mut opts = vec!["(default)".to_string()];
+        opts.extend(PERMISSIONS.iter().map(|p| p.to_string()));
+        opts
+    }
+
+    pub fn role_name(&self) -> Option<String> {
+        self.role_idx
+            .checked_sub(1)
+            .and_then(|i| self.roles.get(i))
+            .map(|(name, _)| name.clone())
+    }
+
+    pub fn backend_choice(&self) -> Option<BackendKind> {
+        self.backend_idx
+            .checked_sub(1)
+            .and_then(|i| BackendKind::all().get(i).copied())
+    }
+
+    pub fn permission_choice(&self) -> Option<PermissionMode> {
+        self.perm_idx
+            .checked_sub(1)
+            .and_then(|i| PERMISSIONS.get(i).copied())
+    }
+
+    /// Backend that would actually run: explicit choice, else the role's backend.
+    pub fn effective_backend(&self) -> Option<BackendKind> {
+        self.backend_choice().or_else(|| {
+            self.role_idx
+                .checked_sub(1)
+                .and_then(|i| self.roles.get(i))
+                .map(|(_, role)| role.backend)
+        })
+    }
+
+    fn selector_len(&self, field: FieldId) -> usize {
+        match field {
+            FieldId::Role => self.roles.len() + 1,
+            FieldId::Backend => BackendKind::all().len() + 1,
+            FieldId::Permission => PERMISSIONS.len() + 1,
+            _ => 1,
+        }
+    }
+
+    fn selector_index(&self, field: FieldId) -> usize {
+        match field {
+            FieldId::Role => self.role_idx,
+            FieldId::Backend => self.backend_idx,
+            FieldId::Permission => self.perm_idx,
+            _ => 0,
+        }
+    }
+
+    fn set_selector_index(&mut self, field: FieldId, idx: usize) {
+        match field {
+            FieldId::Role => self.role_idx = idx,
+            FieldId::Backend => self.backend_idx = idx,
+            FieldId::Permission => self.perm_idx = idx,
+            _ => {}
+        }
+    }
+
+    fn cycle_selector(&mut self, field: FieldId, delta: i32) {
+        let total = self.selector_len(field) as i32;
+        if total <= 1 {
+            return;
+        }
+        let current = self.selector_index(field) as i32;
+        let next = (current + delta).rem_euclid(total);
+        self.set_selector_index(field, next as usize);
+    }
+
+    fn text_field_mut(&mut self, field: FieldId) -> Option<&mut TextInput> {
+        match field {
+            FieldId::Model => Some(&mut self.model),
+            FieldId::Cwd => Some(&mut self.cwd),
+            FieldId::Files => Some(&mut self.files),
+            FieldId::Session => Some(&mut self.session),
+            _ => None,
+        }
+    }
+
+    // ----- status / log -----------------------------------------------------
+
+    pub fn set_status(&mut self, text: impl Into<String>, kind: MsgKind) {
+        self.status = Some(StatusMsg {
+            text: text.into(),
+            kind,
+        });
+    }
+
+    pub fn push_activity(&mut self, kind: ActivityKind, text: impl Into<String>) {
+        self.activity.push(ActivityLine {
+            kind,
+            text: text.into(),
+        });
+        if self.activity.len() > MAX_ACTIVITY_LINES {
+            let overflow = self.activity.len() - MAX_ACTIVITY_LINES;
+            self.activity.drain(..overflow);
+        }
+    }
+
+    pub fn on_tick(&mut self) {
+        self.tick = self.tick.wrapping_add(1);
+    }
+
+    pub fn quit(&mut self) {
+        if let Some(tx) = &self.cancel_tx {
+            let _ = tx.send(true);
+        }
+        self.should_quit = true;
+    }
+
+    // ----- input ------------------------------------------------------------
+
+    pub fn handle_event(&mut self, event: Event) {
+        match event {
+            Event::Key(key)
+                if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+            {
+                self.handle_key(key)
+            }
+            Event::Paste(text) => self.handle_paste(&text),
+            Event::Mouse(mouse) => self.handle_mouse(mouse),
+            _ => {}
+        }
+    }
+
+    pub fn handle_paste(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        match self.tab {
+            Tab::Roles => {
+                if let Some(draft) = self.role_draft.as_mut() {
+                    let field = draft.focus;
+                    if field == RoleField::SystemPrompt {
+                        draft.system_prompt.insert_str(text);
+                    } else if let Some(input) = draft.text_field_mut(field) {
+                        input.insert_str(text);
+                    }
+                } else if let Some(modal) = self.import_modal.as_mut()
+                    && modal.focus == ImportFocus::Path
+                {
+                    modal.path.insert_str(text);
+                }
+            }
+            Tab::Run => {
+                if let RunFocus::Field(field) = self.run_focus {
+                    if field == FieldId::Prompt {
+                        self.prompt.insert_str(text);
+                    } else if let Some(input) = self.text_field_mut(field) {
+                        input.insert_str(text);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn clear_active_selection(&mut self) {
+        if let Some(draft) = self.role_draft.as_mut() {
+            draft.system_prompt.clear_selection();
+            if let Some(input) = draft.text_field_mut(draft.focus) {
+                input.clear_selection();
+            }
+        }
+        if let Some(modal) = self.import_modal.as_mut() {
+            modal.path.clear_selection();
+        }
+        self.prompt.clear_selection();
+        if let RunFocus::Field(field) = self.run_focus
+            && let Some(input) = self.text_field_mut(field)
+        {
+            input.clear_selection();
+        }
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+        if ctrl {
+            match key.code {
+                KeyCode::Char('q') | KeyCode::Char('Q') => {
+                    self.quit();
+                    return;
+                }
+                KeyCode::Char('c') | KeyCode::Char('C') => {
+                    if self.active.is_some() {
+                        self.request_cancel();
+                    } else {
+                        self.quit();
+                    }
+                    return;
+                }
+                KeyCode::Char('r') | KeyCode::Char('R') => {
+                    self.start_run();
+                    return;
+                }
+                KeyCode::Char('x') | KeyCode::Char('X') => {
+                    self.request_cancel();
+                    return;
+                }
+                KeyCode::Char('l') | KeyCode::Char('L') => {
+                    self.clear_output();
+                    return;
+                }
+                KeyCode::Char('s') | KeyCode::Char('S') => {
+                    self.save_role_draft();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if !ctrl && !alt
+            && let KeyCode::F(n) = key.code
+                && (1..=4).contains(&n) {
+                    self.tab = Tab::all()[n as usize - 1];
+                    return;
+                }
+
+        if alt && !ctrl
+            && let KeyCode::Char(c) = key.code
+                && ('1'..='4').contains(&c) {
+                    self.tab = Tab::all()[c as usize - '1' as usize];
+                    return;
+                }
+
+        match key.code {
+            KeyCode::Tab => {
+                self.focus_next();
+                return;
+            }
+            KeyCode::BackTab => {
+                self.focus_prev();
+                return;
+            }
+            _ => {}
+        }
+
+        match self.tab {
+            Tab::Backends => self.handle_backends_key(key),
+            Tab::Roles => self.handle_roles_key(key),
+            Tab::Run => self.handle_run_key(key),
+            Tab::History => self.handle_history_key(key),
+        }
+    }
+
+    fn focus_next(&mut self) {
+        self.clear_active_selection();
+        match self.tab {
+            Tab::Run => self.run_focus = self.run_focus.next(),
+            Tab::Roles => {
+                if let Some(draft) = self.role_draft.as_mut() {
+                    draft.focus = draft.focus.step(1);
+                } else if let Some(picker) = self.template_picker.as_mut() {
+                    picker.detail_focus = !picker.detail_focus;
+                } else if let Some(modal) = self.import_modal.as_mut() {
+                    modal.focus = modal.focus.next();
+                } else {
+                    self.roles_detail_focus = !self.roles_detail_focus;
+                }
+            }
+            Tab::History => self.history_detail_focus = !self.history_detail_focus,
+            Tab::Backends => self.tab = Tab::Roles,
+        }
+    }
+
+    fn focus_prev(&mut self) {
+        self.clear_active_selection();
+        match self.tab {
+            Tab::Run => self.run_focus = self.run_focus.prev(),
+            Tab::Roles => {
+                if let Some(draft) = self.role_draft.as_mut() {
+                    draft.focus = draft.focus.step(-1);
+                } else if let Some(picker) = self.template_picker.as_mut() {
+                    picker.detail_focus = !picker.detail_focus;
+                } else if let Some(modal) = self.import_modal.as_mut() {
+                    modal.focus = modal.focus.prev();
+                } else {
+                    self.roles_detail_focus = !self.roles_detail_focus;
+                }
+            }
+            Tab::History => self.history_detail_focus = !self.history_detail_focus,
+            Tab::Backends => self.tab = Tab::History,
+        }
+    }
+
+    fn handle_backends_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => self.backend_sel = self.backend_sel.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.backend_sel + 1 < self.backends.len() {
+                    self.backend_sel += 1;
+                }
+            }
+            KeyCode::Char('r') => {
+                self.refresh_backends();
+                self.set_status("Backends re-detected.", MsgKind::Info);
+            }
+            KeyCode::Enter => self.use_selected_backend(),
+            KeyCode::Char('q') | KeyCode::Esc => self.quit(),
+            _ => {}
+        }
+    }
+
+    fn handle_roles_key(&mut self, key: KeyEvent) {
+        if self.role_draft.is_some() {
+            self.handle_role_editor_key(key);
+            return;
+        }
+        if self.template_picker.is_some() {
+            self.handle_template_picker_key(key);
+            return;
+        }
+        if self.import_modal.is_some() {
+            self.handle_import_modal_key(key);
+            return;
+        }
+
+        if self.confirm_delete.is_some() {
+            match key.code {
+                KeyCode::Char('d') => self.request_delete_role(),
+                KeyCode::Esc | KeyCode::Char('n') => {
+                    self.confirm_delete = None;
+                    self.set_status("Delete cancelled.", MsgKind::Info);
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if self.roles_detail_focus {
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.roles_detail_scroll = self.roles_detail_scroll.saturating_sub(1)
+                }
+                KeyCode::Down | KeyCode::Char('j') => self.roles_detail_scroll += 1,
+                KeyCode::PageUp => self.roles_detail_scroll = self.roles_detail_scroll.saturating_sub(10),
+                KeyCode::PageDown => self.roles_detail_scroll += 10,
+                KeyCode::Home => self.roles_detail_scroll = 0,
+                KeyCode::End => self.roles_detail_scroll = 100_000,
+                KeyCode::Char('q') | KeyCode::Esc => self.quit(),
+                _ => {}
+            }
+            return;
+        }
+
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => self.role_sel = self.role_sel.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.role_sel + 1 < self.roles.len() {
+                    self.role_sel += 1;
+                }
+            }
+            KeyCode::Enter => self.use_selected_role(),
+            KeyCode::Char('n') => self.open_new_role(),
+            KeyCode::Char('t') => self.open_template_picker(),
+            KeyCode::Char('i') => self.open_import_modal(),
+            KeyCode::Char('e') => self.open_edit_role(),
+            KeyCode::Char('d') => self.request_delete_role(),
+            KeyCode::Char('q') | KeyCode::Esc => self.quit(),
+            _ => {}
+        }
+    }
+
+    fn handle_template_picker_key(&mut self, key: KeyEvent) {
+        let len = BackendKind::all().len();
+        enum Action {
+            None,
+            Close,
+            QuickAdd,
+            EditCopy,
+        }
+        let mut action = Action::None;
+
+        if let Some(picker) = self.template_picker.as_mut() {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => action = Action::Close,
+                KeyCode::Left => {
+                    picker.backend_idx = (picker.backend_idx + len - 1) % len;
+                }
+                KeyCode::Right | KeyCode::Char(' ') => {
+                    picker.backend_idx = (picker.backend_idx + 1) % len;
+                }
+                KeyCode::Char('a') => action = Action::QuickAdd,
+                KeyCode::Enter => action = Action::EditCopy,
+                _ if picker.detail_focus => match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        picker.detail_scroll = picker.detail_scroll.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => picker.detail_scroll += 1,
+                    KeyCode::PageUp => {
+                        picker.detail_scroll = picker.detail_scroll.saturating_sub(10);
+                    }
+                    KeyCode::PageDown => picker.detail_scroll += 10,
+                    KeyCode::Home => picker.detail_scroll = 0,
+                    KeyCode::End => picker.detail_scroll = 100_000,
+                    _ => {}
+                },
+                KeyCode::Up | KeyCode::Char('k') => {
+                    picker.selected = picker.selected.saturating_sub(1);
+                    picker.detail_scroll = 0;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if picker.selected + 1 < picker.templates.len() {
+                        picker.selected += 1;
+                        picker.detail_scroll = 0;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        match action {
+            Action::None => {}
+            Action::Close => {
+                self.template_picker = None;
+                self.set_status("Closed built-in templates.", MsgKind::Info);
+            }
+            Action::QuickAdd => self.add_selected_template(),
+            Action::EditCopy => self.edit_selected_template(),
+        }
+    }
+
+    fn handle_import_modal_key(&mut self, key: KeyEvent) {
+        let len = BackendKind::all().len();
+        enum Action {
+            None,
+            Close,
+            Scan,
+            ImportOne,
+            ImportAll,
+            EditOne,
+        }
+        let mut action = Action::None;
+
+        if let Some(modal) = self.import_modal.as_mut() {
+            if key.code == KeyCode::Esc {
+                action = Action::Close;
+            } else {
+                match modal.focus {
+                    ImportFocus::Path => match key.code {
+                        KeyCode::Enter => action = Action::Scan,
+                        KeyCode::Down => {
+                            modal.path.clear_selection();
+                            modal.focus = ImportFocus::Backend;
+                        }
+                        _ => handle_textinput_key(&mut modal.path, key),
+                    },
+                    ImportFocus::Backend => match key.code {
+                        KeyCode::Left => {
+                            modal.backend_idx = (modal.backend_idx + len - 1) % len;
+                            let backend = modal.backend();
+                            for cand in &mut modal.candidates {
+                                if !cand.explicit_backend {
+                                    cand.role.backend = backend;
+                                }
+                            }
+                        }
+                        KeyCode::Right | KeyCode::Char(' ') => {
+                            modal.backend_idx = (modal.backend_idx + 1) % len;
+                            let backend = modal.backend();
+                            for cand in &mut modal.candidates {
+                                if !cand.explicit_backend {
+                                    cand.role.backend = backend;
+                                }
+                            }
+                        }
+                        KeyCode::Up => modal.focus = ImportFocus::Path,
+                        KeyCode::Down => modal.focus = ImportFocus::List,
+                        KeyCode::Enter => {
+                            if modal.candidates.is_empty() {
+                                action = Action::Scan;
+                            } else {
+                                modal.focus = ImportFocus::List;
+                            }
+                        }
+                        _ => {}
+                    },
+                    ImportFocus::List => match key.code {
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            modal.selected = modal.selected.saturating_sub(1);
+                            modal.preview_scroll = 0;
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            if modal.selected + 1 < modal.candidates.len() {
+                                modal.selected += 1;
+                                modal.preview_scroll = 0;
+                            }
+                        }
+                        KeyCode::Left => {
+                            modal.backend_idx = (modal.backend_idx + len - 1) % len;
+                            let backend = modal.backend();
+                            for cand in &mut modal.candidates {
+                                if !cand.explicit_backend {
+                                    cand.role.backend = backend;
+                                }
+                            }
+                        }
+                        KeyCode::Right => {
+                            modal.backend_idx = (modal.backend_idx + 1) % len;
+                            let backend = modal.backend();
+                            for cand in &mut modal.candidates {
+                                if !cand.explicit_backend {
+                                    cand.role.backend = backend;
+                                }
+                            }
+                        }
+                        KeyCode::Char('r') => action = Action::Scan,
+                        KeyCode::Char('a') => action = Action::ImportOne,
+                        KeyCode::Char('A') => action = Action::ImportAll,
+                        KeyCode::Enter => action = Action::EditOne,
+                        KeyCode::Char('q') => action = Action::Close,
+                        _ => {}
+                    },
+                    ImportFocus::Preview => match key.code {
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            modal.preview_scroll = modal.preview_scroll.saturating_sub(1);
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => modal.preview_scroll += 1,
+                        KeyCode::PageUp => {
+                            modal.preview_scroll = modal.preview_scroll.saturating_sub(10);
+                        }
+                        KeyCode::PageDown => modal.preview_scroll += 10,
+                        KeyCode::Home => modal.preview_scroll = 0,
+                        KeyCode::End => modal.preview_scroll = 100_000,
+                        KeyCode::Char('a') => action = Action::ImportOne,
+                        KeyCode::Char('A') => action = Action::ImportAll,
+                        KeyCode::Enter => action = Action::EditOne,
+                        KeyCode::Char('q') => action = Action::Close,
+                        _ => {}
+                    },
+                }
+            }
+        }
+
+        match action {
+            Action::None => {}
+            Action::Close => {
+                self.import_modal = None;
+                self.set_status("Closed role import.", MsgKind::Info);
+            }
+            Action::Scan => self.scan_import_path(),
+            Action::ImportOne => self.import_selected_candidate(),
+            Action::ImportAll => self.import_all_candidates(),
+            Action::EditOne => self.edit_selected_candidate(),
+        }
+    }
+
+    fn handle_role_editor_key(&mut self, key: KeyEvent) {
+        let mut cancel = false;
+
+        {
+            let Some(draft) = self.role_draft.as_mut() else {
+                return;
+            };
+            let field = draft.focus;
+
+            match key.code {
+                KeyCode::Esc => cancel = true,
+                KeyCode::Tab => {
+                    draft.system_prompt.clear_selection();
+                    if let Some(input) = draft.text_field_mut(field) {
+                        input.clear_selection();
+                    }
+                    draft.focus = field.step(1);
+                }
+                KeyCode::BackTab => {
+                    draft.system_prompt.clear_selection();
+                    if let Some(input) = draft.text_field_mut(field) {
+                        input.clear_selection();
+                    }
+                    draft.focus = field.step(-1);
+                }
+                _ => {
+                    if field.is_selector() {
+                        match key.code {
+                            KeyCode::Left => draft.cycle_selector(field, -1),
+                            KeyCode::Right | KeyCode::Char(' ') => {
+                                draft.cycle_selector(field, 1)
+                            }
+                            KeyCode::Up => draft.focus = field.step(-1),
+                            KeyCode::Down | KeyCode::Enter => draft.focus = field.step(1),
+                            _ => {}
+                        }
+                    } else if field == RoleField::SystemPrompt {
+                        handle_textarea_key(&mut draft.system_prompt, key);
+                    } else {
+                        match key.code {
+                            KeyCode::Enter | KeyCode::Down => {
+                                if let Some(input) = draft.text_field_mut(field) {
+                                    input.clear_selection();
+                                }
+                                draft.focus = field.step(1);
+                            }
+                            KeyCode::Up => {
+                                if let Some(input) = draft.text_field_mut(field) {
+                                    input.clear_selection();
+                                }
+                                draft.focus = field.step(-1);
+                            }
+                            _ => {
+                                if let Some(input) = draft.text_field_mut(field) {
+                                    handle_textinput_key(input, key);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if cancel {
+            self.role_draft = None;
+            self.set_status("Role editing cancelled.", MsgKind::Info);
+        }
+    }
+
+    fn handle_history_key(&mut self, key: KeyEvent) {
+        if self.history_detail_focus {
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.history_detail_scroll = self.history_detail_scroll.saturating_sub(1)
+                }
+                KeyCode::Down | KeyCode::Char('j') => self.history_detail_scroll += 1,
+                KeyCode::PageUp => {
+                    self.history_detail_scroll = self.history_detail_scroll.saturating_sub(10)
+                }
+                KeyCode::PageDown => self.history_detail_scroll += 10,
+                KeyCode::Home => self.history_detail_scroll = 0,
+                KeyCode::End => self.history_detail_scroll = 100_000,
+                KeyCode::Char('q') | KeyCode::Esc => self.quit(),
+                _ => {}
+            }
+            return;
+        }
+
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => self.history_sel = self.history_sel.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.history_sel + 1 < self.history.len() {
+                    self.history_sel += 1;
+                }
+            }
+            KeyCode::Char('s') => self.continue_selected_session(),
+            KeyCode::Char('w') => self.write_selected_result(),
+            KeyCode::Char('q') | KeyCode::Esc => self.quit(),
+            _ => {}
+        }
+    }
+
+    fn handle_run_key(&mut self, key: KeyEvent) {
+        match self.run_focus {
+            RunFocus::Field(field) => self.handle_field_key(field, key),
+            RunFocus::Activity => self.handle_activity_key(key),
+            RunFocus::Result => self.handle_result_key(key),
+        }
+    }
+
+    fn handle_field_key(&mut self, field: FieldId, key: KeyEvent) {
+        if field.is_selector() {
+            match key.code {
+                KeyCode::Left => self.cycle_selector(field, -1),
+                KeyCode::Right | KeyCode::Char(' ') => self.cycle_selector(field, 1),
+                KeyCode::Up => self.run_focus = self.run_focus.prev(),
+                KeyCode::Down | KeyCode::Enter => self.run_focus = self.run_focus.next(),
+                _ => {}
+            }
+            return;
+        }
+
+        if field == FieldId::Prompt {
+            handle_textarea_key(&mut self.prompt, key);
+            return;
+        }
+
+        match key.code {
+            KeyCode::Enter | KeyCode::Down => {
+                self.clear_active_selection();
+                self.run_focus = self.run_focus.next();
+            }
+            KeyCode::Up => {
+                self.clear_active_selection();
+                self.run_focus = self.run_focus.prev();
+            }
+            _ => {
+                if let Some(input) = self.text_field_mut(field) {
+                    handle_textinput_key(input, key);
+                }
+            }
+        }
+    }
+
+    fn handle_activity_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => self.activity_back = self.activity_back.saturating_add(1),
+            KeyCode::Down | KeyCode::Char('j') => self.activity_back = self.activity_back.saturating_sub(1),
+            KeyCode::PageUp => self.activity_back = self.activity_back.saturating_add(10),
+            KeyCode::PageDown => self.activity_back = self.activity_back.saturating_sub(10),
+            KeyCode::Home => self.activity_back = 100_000,
+            KeyCode::End => self.activity_back = 0,
+            KeyCode::Char('q') | KeyCode::Esc => self.quit(),
+            _ => {}
+        }
+    }
+
+    fn handle_result_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => self.result_scroll = self.result_scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => self.result_scroll += 1,
+            KeyCode::PageUp => self.result_scroll = self.result_scroll.saturating_sub(10),
+            KeyCode::PageDown => self.result_scroll += 10,
+            KeyCode::Home => self.result_scroll = 0,
+            KeyCode::End => self.result_scroll = 100_000,
+            KeyCode::Char('q') | KeyCode::Esc => self.quit(),
+            _ => {}
+        }
+    }
+
+    fn handle_mouse(&mut self, mouse: MouseEvent) {
+        let up = match mouse.kind {
+            MouseEventKind::ScrollUp => true,
+            MouseEventKind::ScrollDown => false,
+            _ => return,
+        };
+        let inside = |r: Option<Rect>| {
+            r.map(|r| {
+                mouse.column >= r.x
+                    && mouse.column < r.x.saturating_add(r.width)
+                    && mouse.row >= r.y
+                    && mouse.row < r.y.saturating_add(r.height)
+            })
+            .unwrap_or(false)
+        };
+        let delta: i32 = if up { -3 } else { 3 };
+
+        match self.tab {
+            Tab::Run => {
+                if inside(self.hits.result) {
+                    self.scroll_result(delta);
+                } else {
+                    self.scroll_activity(-delta);
+                }
+            }
+            Tab::Roles if inside(self.hits.roles_detail) => {
+                self.roles_detail_scroll = apply_delta(self.roles_detail_scroll, delta);
+            }
+            Tab::History if inside(self.hits.history_detail) => {
+                self.history_detail_scroll = apply_delta(self.history_detail_scroll, delta);
+            }
+            _ => {}
+        }
+    }
+
+    fn scroll_activity(&mut self, delta: i32) {
+        self.activity_back = apply_delta(self.activity_back, -delta);
+    }
+
+    fn scroll_result(&mut self, delta: i32) {
+        self.result_scroll = apply_delta(self.result_scroll, delta);
+    }
+
+    // ----- actions ----------------------------------------------------------
+
+    pub fn refresh_backends(&mut self) {
+        self.backends = detect_all_backends();
+        if self.backend_sel >= self.backends.len() {
+            self.backend_sel = self.backends.len().saturating_sub(1);
+        }
+    }
+
+    pub fn clear_output(&mut self) {
+        self.activity.clear();
+        self.activity_back = 0;
+        self.result = None;
+        self.result_prompt.clear();
+        self.result_scroll = 0;
+        self.partial_out.clear();
+        self.partial_err.clear();
+        self.set_status("Output cleared.", MsgKind::Info);
+    }
+
+    fn use_selected_role(&mut self) {
+        let selected = self
+            .roles
+            .get(self.role_sel)
+            .map(|(name, _)| name.clone());
+        let Some(name) = selected else {
+            self.set_status(
+                "No roles configured — add [agents.<name>] to agentmux.toml.",
+                MsgKind::Warn,
+            );
+            return;
+        };
+        self.role_idx = self.role_sel + 1;
+        self.backend_idx = 0;
+        self.tab = Tab::Run;
+        self.run_focus = RunFocus::Field(FieldId::Prompt);
+        self.set_status(
+            format!("Role '{name}' selected — write a prompt, then Ctrl+R."),
+            MsgKind::Info,
+        );
+    }
+
+    fn use_selected_backend(&mut self) {
+        let Some(info) = self.backends.get(self.backend_sel) else {
+            return;
+        };
+        let backend = info.backend;
+        let available = info.available;
+        self.backend_idx = BackendKind::all()
+            .iter()
+            .position(|b| *b == backend)
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        self.tab = Tab::Run;
+        self.run_focus = RunFocus::Field(FieldId::Prompt);
+        if available {
+            self.set_status(
+                format!("Backend '{backend}' selected — write a prompt, then Ctrl+R."),
+                MsgKind::Info,
+            );
+        } else {
+            self.set_status(
+                format!("Backend '{backend}' is not installed on PATH."),
+                MsgKind::Warn,
+            );
+        }
+    }
+
+    // ----- role editor, templates & markdown import -------------------------
+
+    fn default_backend_idx(&self) -> usize {
+        self.backends
+            .iter()
+            .find(|b| b.available)
+            .and_then(|info| BackendKind::all().iter().position(|b| *b == info.backend))
+            .unwrap_or(0)
+    }
+
+    fn open_draft_from_role(
+        &mut self,
+        original: Option<String>,
+        name: &str,
+        role: &AgentRoleConfig,
+    ) {
+        self.roles_detail_focus = false;
+        self.confirm_delete = None;
+        self.template_picker = None;
+        self.import_modal = None;
+        self.role_draft = Some(RoleDraft {
+            original,
+            name: TextInput::new(name),
+            description: TextInput::new(role.description.as_deref().unwrap_or("")),
+            backend_idx: BackendKind::all()
+                .iter()
+                .position(|b| *b == role.backend)
+                .unwrap_or(0),
+            model: TextInput::new(role.model.as_deref().unwrap_or("")),
+            cli_agent: TextInput::new(role.cli_agent.as_deref().unwrap_or("")),
+            variant: TextInput::new(role.variant.as_deref().unwrap_or("")),
+            perm_idx: role
+                .permission
+                .and_then(|p| PERMISSIONS.iter().position(|x| *x == p))
+                .map(|i| i + 1)
+                .unwrap_or(0),
+            timeout: TextInput::new(&role.timeout_sec.map(|t| t.to_string()).unwrap_or_default()),
+            isolate_idx: match role.isolate_state {
+                None => 0,
+                Some(true) => 1,
+                Some(false) => 2,
+            },
+            prompt_file: TextInput::new(
+                &role
+                    .prompt_file
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+            ),
+            system_prompt: TextArea::from_text(role.system_prompt.as_deref().unwrap_or("")),
+            focus: RoleField::Name,
+        });
+    }
+
+    /// Open the built-in role templates picker.
+    pub fn open_template_picker(&mut self) {
+        self.roles_detail_focus = false;
+        self.confirm_delete = None;
+        self.role_draft = None;
+        self.import_modal = None;
+        let backend_idx = self.default_backend_idx();
+        self.template_picker = Some(TemplatePicker {
+            templates: builtin_templates(),
+            selected: 0,
+            backend_idx,
+            detail_focus: false,
+            detail_scroll: 0,
+        });
+        self.set_status(
+            "Built-in templates — ←→ backend · a add directly · Enter edit before saving · Esc close.",
+            MsgKind::Info,
+        );
+    }
+
+    pub fn add_selected_template(&mut self) {
+        let Some(picker) = self.template_picker.as_ref() else {
+            return;
+        };
+        let Some(tpl) = picker.templates.get(picker.selected) else {
+            return;
+        };
+        let backend = picker.backend();
+        let name = unique_role_name(tpl.name, &self.cfg.agents);
+        let role = tpl.to_role_config(backend);
+        self.cfg.agents.insert(name.clone(), role);
+        self.rebuild_roles();
+        self.template_picker = None;
+        match self.persist_config() {
+            Ok(path) => {
+                self.select_role(&name);
+                self.set_status(
+                    format!(
+                        "Added built-in role '{name}' ({backend}) to {}",
+                        path.display()
+                    ),
+                    MsgKind::Ok,
+                );
+            }
+            Err(err) => self.set_status(format!("Could not write config: {err}"), MsgKind::Error),
+        }
+    }
+
+    pub fn edit_selected_template(&mut self) {
+        let Some(picker) = self.template_picker.as_ref() else {
+            return;
+        };
+        let Some(tpl) = picker.templates.get(picker.selected) else {
+            return;
+        };
+        let backend = picker.backend();
+        let suggested = unique_role_name(tpl.name, &self.cfg.agents);
+        let role = tpl.to_role_config(backend);
+        self.open_draft_from_role(None, &suggested, &role);
+        self.set_status(
+            format!("Template '{suggested}' loaded into editor — Ctrl+S saves, Esc cancels."),
+            MsgKind::Info,
+        );
+    }
+
+    /// Open the Markdown (`.md` file or folder) role importer.
+    pub fn open_import_modal(&mut self) {
+        self.roles_detail_focus = false;
+        self.confirm_delete = None;
+        self.role_draft = None;
+        self.template_picker = None;
+        let backend_idx = self.default_backend_idx();
+        self.import_modal = Some(ImportModal {
+            path: TextInput::default(),
+            backend_idx,
+            focus: ImportFocus::Path,
+            candidates: Vec::new(),
+            selected: 0,
+            preview_scroll: 0,
+            error: None,
+        });
+        self.set_status(
+            "Import .md role(s) — paste or type a .md file/folder path and press Enter to scan.",
+            MsgKind::Info,
+        );
+    }
+
+    pub fn scan_import_path(&mut self) {
+        let (raw_path, default_backend) = match self.import_modal.as_ref() {
+            Some(modal) => (modal.path.value(), modal.backend()),
+            None => return,
+        };
+
+        match load_roles_from_path(&raw_path, default_backend) {
+            Ok(found) => {
+                let count = found.len();
+                if let Some(modal) = self.import_modal.as_mut() {
+                    modal.candidates = found;
+                    modal.selected = 0;
+                    modal.preview_scroll = 0;
+                    modal.error = None;
+                    modal.focus = ImportFocus::List;
+                }
+                self.set_status(
+                    format!(
+                        "Found {count} Markdown role(s) — a import selected · A import all · Enter edit."
+                    ),
+                    MsgKind::Ok,
+                );
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if let Some(modal) = self.import_modal.as_mut() {
+                    modal.candidates.clear();
+                    modal.selected = 0;
+                    modal.error = Some(msg.clone());
+                }
+                self.set_status(msg, MsgKind::Error);
+            }
+        }
+    }
+
+    pub fn import_selected_candidate(&mut self) {
+        let (cand, remaining) = match self.import_modal.as_ref() {
+            Some(modal) => match modal.candidates.get(modal.selected) {
+                Some(c) => (c.clone(), modal.candidates.len()),
+                None => {
+                    self.set_status("No scanned role selected — scan a path first.", MsgKind::Warn);
+                    return;
+                }
+            },
+            None => return,
+        };
+
+        let name = unique_role_name(&cand.name, &self.cfg.agents);
+        self.cfg.agents.insert(name.clone(), cand.role);
+        self.rebuild_roles();
+        if remaining <= 1 {
+            self.import_modal = None;
+        }
+        match self.persist_config() {
+            Ok(path) => {
+                self.select_role(&name);
+                self.set_status(
+                    format!("Imported role '{name}' to {}", path.display()),
+                    MsgKind::Ok,
+                );
+            }
+            Err(err) => self.set_status(format!("Could not write config: {err}"), MsgKind::Error),
+        }
+    }
+
+    pub fn import_all_candidates(&mut self) {
+        let candidates = match self.import_modal.as_ref() {
+            Some(modal) if !modal.candidates.is_empty() => modal.candidates.clone(),
+            _ => {
+                self.set_status("No scanned roles to import — scan a path first.", MsgKind::Warn);
+                return;
+            }
+        };
+
+        let mut added_names = Vec::with_capacity(candidates.len());
+        for cand in candidates {
+            let name = unique_role_name(&cand.name, &self.cfg.agents);
+            self.cfg.agents.insert(name.clone(), cand.role);
+            added_names.push(name);
+        }
+        self.rebuild_roles();
+        self.import_modal = None;
+
+        match self.persist_config() {
+            Ok(path) => {
+                if let Some(first) = added_names.first() {
+                    self.select_role(first);
+                }
+                self.set_status(
+                    format!(
+                        "Imported {} role(s) ({}) to {}",
+                        added_names.len(),
+                        added_names.join(", "),
+                        path.display()
+                    ),
+                    MsgKind::Ok,
+                );
+            }
+            Err(err) => self.set_status(format!("Could not write config: {err}"), MsgKind::Error),
+        }
+    }
+
+    pub fn edit_selected_candidate(&mut self) {
+        let cand = match self.import_modal.as_ref() {
+            Some(modal) => modal.candidates.get(modal.selected).cloned(),
+            None => None,
+        };
+        let Some(cand) = cand else {
+            self.set_status("No scanned role selected — scan a path first.", MsgKind::Warn);
+            return;
+        };
+        let suggested = unique_role_name(&cand.name, &self.cfg.agents);
+        self.open_draft_from_role(None, &suggested, &cand.role);
+        self.set_status(
+            format!("Imported role '{suggested}' loaded into editor — Ctrl+S saves, Esc cancels."),
+            MsgKind::Info,
+        );
+    }
+
+    /// Open an empty role form.
+    pub fn open_new_role(&mut self) {
+        self.roles_detail_focus = false;
+        self.confirm_delete = None;
+        self.template_picker = None;
+        self.import_modal = None;
+        let backend_idx = self.default_backend_idx();
+        self.role_draft = Some(RoleDraft {
+            original: None,
+            name: TextInput::default(),
+            description: TextInput::default(),
+            backend_idx,
+            model: TextInput::default(),
+            cli_agent: TextInput::default(),
+            variant: TextInput::default(),
+            perm_idx: 0,
+            timeout: TextInput::default(),
+            isolate_idx: 0,
+            prompt_file: TextInput::default(),
+            system_prompt: TextArea::default(),
+            focus: RoleField::Name,
+        });
+        self.set_status(
+            "New role — Tab to move between fields, Ctrl+S saves, Esc cancels.",
+            MsgKind::Info,
+        );
+    }
+
+    /// Load the selected role into the editor.
+    pub fn open_edit_role(&mut self) {
+        let selected = self.roles.get(self.role_sel).cloned();
+        let Some((name, role)) = selected else {
+            self.set_status("No role selected — press n to create one.", MsgKind::Warn);
+            return;
+        };
+        self.open_draft_from_role(Some(name.clone()), &name, &role);
+        self.set_status(
+            format!("Editing role '{name}' — Ctrl+S saves, Esc cancels."),
+            MsgKind::Info,
+        );
+    }
+
+    /// Validate the open draft and write it to the config file.
+    pub fn save_role_draft(&mut self) {
+        let Some(draft) = self.role_draft.take() else {
+            return;
+        };
+
+        let (name, role) = match self.build_role(&draft) {
+            Ok(built) => built,
+            Err(msg) => {
+                self.role_draft = Some(draft);
+                self.set_status(msg, MsgKind::Error);
+                return;
+            }
+        };
+
+        if let Some(original) = draft
+            .original
+            .as_ref()
+            .filter(|original| original.as_str() != name)
+        {
+            self.cfg.agents.remove(original);
+        }
+        self.cfg.agents.insert(name.clone(), role);
+        self.rebuild_roles();
+
+        match self.persist_config() {
+            Ok(path) => {
+                self.select_role(&name);
+                match self.prompt_file_warning(&name) {
+                    Some(warning) => self.set_status(
+                        format!("Saved '{name}' to {} — {warning}", path.display()),
+                        MsgKind::Warn,
+                    ),
+                    None => self.set_status(
+                        format!("Saved role '{name}' to {}", path.display()),
+                        MsgKind::Ok,
+                    ),
+                }
+            }
+            Err(err) => self.set_status(format!("Could not write config: {err}"), MsgKind::Error),
+        }
+    }
+
+    fn build_role(&self, draft: &RoleDraft) -> Result<(String, AgentRoleConfig), String> {
+        let name = draft.name.value().trim().to_string();
+        if name.is_empty() {
+            return Err("Role name cannot be empty.".to_string());
+        }
+        if !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err("Role name may only contain letters, digits, '-' and '_'.".to_string());
+        }
+        if draft.original.as_deref() != Some(name.as_str()) && self.cfg.agents.contains_key(&name) {
+            return Err(format!("A role named '{name}' already exists."));
+        }
+
+        let timeout = match draft.timeout.value().trim() {
+            "" => None,
+            raw => match raw.parse::<u64>() {
+                Ok(v) if v >= 5 => Some(v),
+                Ok(_) => return Err("Timeout must be at least 5 seconds.".to_string()),
+                Err(_) => return Err("Timeout must be a whole number of seconds.".to_string()),
+            },
+        };
+
+        let system_prompt = draft.system_prompt.text();
+        let backends = BackendKind::all();
+        let role = AgentRoleConfig {
+            description: non_empty(draft.description.value()),
+            backend: backends[draft.backend_idx.min(backends.len() - 1)],
+            model: non_empty(draft.model.value()),
+            cli_agent: non_empty(draft.cli_agent.value()),
+            variant: non_empty(draft.variant.value()),
+            permission: draft
+                .perm_idx
+                .checked_sub(1)
+                .and_then(|i| PERMISSIONS.get(i).copied()),
+            prompt_file: non_empty(draft.prompt_file.value()).map(PathBuf::from),
+            system_prompt: if system_prompt.trim().is_empty() {
+                None
+            } else {
+                Some(system_prompt)
+            },
+            timeout_sec: timeout,
+            isolate_state: match draft.isolate_idx {
+                1 => Some(true),
+                2 => Some(false),
+                _ => None,
+            },
+        };
+        Ok((name, role))
+    }
+
+    /// Delete the selected role; the first press only arms the confirmation.
+    pub fn request_delete_role(&mut self) {
+        let selected = self.roles.get(self.role_sel).map(|(name, _)| name.clone());
+        let Some(name) = selected else {
+            self.set_status("No role to delete — press n to create one.", MsgKind::Warn);
+            return;
+        };
+
+        if self.confirm_delete.as_deref() != Some(name.as_str()) {
+            self.confirm_delete = Some(name.clone());
+            self.set_status(
+                format!("Press d again to delete '{name}' — Esc cancels."),
+                MsgKind::Warn,
+            );
+            return;
+        }
+
+        self.confirm_delete = None;
+        self.cfg.agents.remove(&name);
+        self.rebuild_roles();
+        match self.persist_config() {
+            Ok(path) => self.set_status(
+                format!("Deleted role '{name}' ({})", path.display()),
+                MsgKind::Ok,
+            ),
+            Err(err) => self.set_status(format!("Could not write config: {err}"), MsgKind::Error),
+        }
+    }
+
+    fn prompt_file_warning(&self, name: &str) -> Option<String> {
+        let role = self.cfg.agents.get(name)?;
+        self.cfg
+            .resolve_role_prompt(role)
+            .err()
+            .map(|e| format!("prompt file problem: {e}"))
+    }
+
+    fn config_save_path(&self) -> PathBuf {
+        if let Some(path) = &self.cfg.loaded_from {
+            return path.clone();
+        }
+        if let Ok(env) = std::env::var("AGENTMUX_CONFIG") {
+            let trimmed = env.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join("agentmux.toml")
+    }
+
+    /// Write the configuration to disk and reload it so the in-memory config
+    /// path and prompt base directory match the file.
+    fn persist_config(&mut self) -> Result<PathBuf, String> {
+        let path = self.config_save_path();
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let text = toml::to_string_pretty(&self.cfg).map_err(|e| e.to_string())?;
+        std::fs::write(&path, text).map_err(|e| e.to_string())?;
+        if let Ok(reloaded) = AppConfig::load(Some(&path)) {
+            self.cfg = reloaded;
+            self.rebuild_roles();
+        }
+        Ok(path)
+    }
+
+    fn rebuild_roles(&mut self) {
+        self.roles = self
+            .cfg
+            .agents
+            .iter()
+            .map(|(name, role)| (name.clone(), role.clone()))
+            .collect();
+        self.role_sel = self.role_sel.min(self.roles.len().saturating_sub(1));
+        if self.role_idx > self.roles.len() {
+            self.role_idx = 0;
+        }
+        self.roles_detail_scroll = 0;
+    }
+
+    fn select_role(&mut self, name: &str) {
+        if let Some(idx) = self.roles.iter().position(|(n, _)| n == name) {
+            self.role_sel = idx;
+            self.roles_detail_scroll = 0;
+        }
+    }
+
+    fn continue_selected_session(&mut self) {
+        let selected = self.history.get(self.history_sel).map(|entry| {
+            (
+                entry.label.clone(),
+                entry.backend,
+                entry.session_id.clone(),
+            )
+        });
+        let Some((label, backend, session_id)) = selected else {
+            self.set_status("No runs yet.", MsgKind::Warn);
+            return;
+        };
+        let Some(session_id) = session_id else {
+            self.set_status("Selected run has no session id.", MsgKind::Warn);
+            return;
+        };
+
+        self.session.set_value(&session_id);
+        self.role_idx = self
+            .roles
+            .iter()
+            .position(|(name, _)| *name == label)
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        if self.role_idx == 0 {
+            self.backend_idx = BackendKind::all()
+                .iter()
+                .position(|b| *b == backend)
+                .map(|i| i + 1)
+                .unwrap_or(0);
+        }
+        self.tab = Tab::Run;
+        self.run_focus = RunFocus::Field(FieldId::Prompt);
+        self.set_status(
+            format!("Session {session_id} loaded — write a follow-up prompt, then Ctrl+R."),
+            MsgKind::Info,
+        );
+    }
+
+    fn write_selected_result(&mut self) {
+        let entry = self.history.get(self.history_sel).cloned();
+        let Some(entry) = entry else {
+            self.set_status("No runs yet.", MsgKind::Warn);
+            return;
+        };
+        let cwd = self.cwd.value();
+        let dir = if cwd.trim().is_empty() {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        } else {
+            PathBuf::from(cwd.trim())
+        };
+        let file_name = format!(
+            "agentmux-run-{:02}-{}.md",
+            entry.index,
+            sanitize_label(&entry.label)
+        );
+        let path = dir.join(file_name);
+        let body = format!(
+            "# agentmux run #{}\n\n- label: {}\n- backend: {}\n- model: {}\n- status: {}\n- elapsed_ms: {}\n- session_id: {}\n\n## Prompt\n\n{}\n\n## Result\n\n{}\n",
+            entry.index,
+            entry.label,
+            entry.backend,
+            entry.model.as_deref().unwrap_or("(default)"),
+            entry.status,
+            entry.elapsed_ms,
+            entry.session_id.as_deref().unwrap_or("-"),
+            entry.prompt,
+            entry.result
+        );
+        match std::fs::write(&path, body) {
+            Ok(()) => self.set_status(format!("Wrote {}", path.display()), MsgKind::Ok),
+            Err(e) => self.set_status(format!("Write failed: {e}"), MsgKind::Error),
+        }
+    }
+
+    /// Validate the form and spawn the selected backend as a background task.
+    pub fn start_run(&mut self) {
+        if self.active.is_some() {
+            self.set_status("A run is already active (Ctrl+X to cancel).", MsgKind::Warn);
+            return;
+        }
+
+        let prompt = self.prompt.text();
+        if prompt.trim().is_empty() {
+            self.set_status("Prompt is empty.", MsgKind::Warn);
+            self.tab = Tab::Run;
+            self.run_focus = RunFocus::Field(FieldId::Prompt);
+            return;
+        }
+
+        let cwd = self.cwd.value();
+        let cwd = if cwd.trim().is_empty() {
+            std::env::current_dir()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| ".".to_string())
+        } else {
+            cwd.trim().to_string()
+        };
+
+        let files: Vec<String> = self
+            .files
+            .value()
+            .split([',', ' ', ';'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+
+        let model = self.model.value();
+        let session = self.session.value();
+
+        let args = RunAgentArgs {
+            agent: self.role_name(),
+            backend: self.backend_choice(),
+            prompt: prompt.clone(),
+            cwd: cwd.clone(),
+            model: if model.trim().is_empty() {
+                None
+            } else {
+                Some(model.trim().to_string())
+            },
+            cli_agent: None,
+            variant: None,
+            permission: self.permission_choice(),
+            files,
+            session_id: if session.trim().is_empty() {
+                None
+            } else {
+                Some(session.trim().to_string())
+            },
+            timeout_sec: None,
+            isolate_state: None,
+        };
+
+        let mut req = match resolve_run_request(&self.cfg, args) {
+            Ok(req) => req,
+            Err(msg) => {
+                self.set_status(msg, MsgKind::Error);
+                return;
+            }
+        };
+
+        let label = req
+            .agent_name
+            .clone()
+            .unwrap_or_else(|| req.backend.to_string());
+        let backend = req.backend;
+        let model_label = req.model.clone().unwrap_or_else(|| "(default)".to_string());
+
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<ProcessEvent>();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        req.events = Some(event_tx);
+        req.cancel = Some(cancel_rx);
+
+        let forward_tx = self.run_tx.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = event_rx.recv().await {
+                if forward_tx.send(RunEvent::Output(ev)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let done_tx = self.run_tx.clone();
+        tokio::spawn(async move {
+            let result = execute_backend(req).await.map_err(|e| format!("{e:#}"));
+            let _ = done_tx.send(RunEvent::Finished(result));
+        });
+
+        self.cancel_tx = Some(cancel_tx);
+        self.active = Some(ActiveRun {
+            label: label.clone(),
+            backend,
+            prompt,
+            started: Instant::now(),
+            cancel_requested: false,
+        });
+
+        self.activity.clear();
+        self.activity_back = 0;
+        self.result = None;
+        self.result_prompt.clear();
+        self.result_scroll = 0;
+        self.partial_out.clear();
+        self.partial_err.clear();
+        self.push_activity(
+            ActivityKind::Info,
+            format!("▶ {label} · {backend} · {model_label} · cwd={cwd}"),
+        );
+        self.tab = Tab::Run;
+        self.set_status(format!("Running {label}…"), MsgKind::Info);
+    }
+
+    pub fn request_cancel(&mut self) {
+        let Some(active) = self.active.as_mut() else {
+            self.set_status("No active run.", MsgKind::Info);
+            return;
+        };
+        if active.cancel_requested {
+            return;
+        }
+        active.cancel_requested = true;
+        if let Some(tx) = &self.cancel_tx {
+            let _ = tx.send(true);
+        }
+        self.push_activity(ActivityKind::Warn, "cancel requested…");
+        self.set_status("Cancelling run…", MsgKind::Warn);
+    }
+
+    /// Apply one event coming from a running subagent.
+    pub fn handle_run_event(&mut self, event: RunEvent) {
+        match event {
+            RunEvent::Output(ProcessEvent::Stdout(chunk)) => self.ingest_stdout(&chunk),
+            RunEvent::Output(ProcessEvent::Stderr(chunk)) => self.ingest_stderr(&chunk),
+            RunEvent::Finished(result) => self.finish_run(result),
+        }
+    }
+
+    fn ingest_stdout(&mut self, chunk: &str) {
+        self.partial_out.push_str(chunk);
+        while let Some(idx) = self.partial_out.find('\n') {
+            let line: String = self.partial_out.drain(..=idx).collect();
+            if let Some((kind, text)) = summarize_stdout_line(&line) {
+                self.push_activity(kind, text);
+            }
+        }
+        if self.partial_out.len() > 64 * 1024 {
+            self.partial_out.clear();
+        }
+    }
+
+    fn ingest_stderr(&mut self, chunk: &str) {
+        self.partial_err.push_str(chunk);
+        while let Some(idx) = self.partial_err.find('\n') {
+            let line: String = self.partial_err.drain(..=idx).collect();
+            if let Some((kind, text)) = summarize_stderr_line(&line) {
+                self.push_activity(kind, text);
+            }
+        }
+        if self.partial_err.len() > 64 * 1024 {
+            self.partial_err.clear();
+        }
+    }
+
+    fn flush_partials(&mut self) {
+        let out = std::mem::take(&mut self.partial_out);
+        if let Some((kind, text)) = summarize_stdout_line(&out) {
+            self.push_activity(kind, text);
+        }
+        let err = std::mem::take(&mut self.partial_err);
+        if let Some((kind, text)) = summarize_stderr_line(&err) {
+            self.push_activity(kind, text);
+        }
+    }
+
+    fn finish_run(&mut self, result: Result<RunResult, String>) {
+        let active = self.active.take();
+        let cancelled = active.as_ref().map(|a| a.cancel_requested).unwrap_or(false);
+        let prompt = active.as_ref().map(|a| a.prompt.clone()).unwrap_or_default();
+        let label = active
+            .as_ref()
+            .map(|a| a.label.clone())
+            .unwrap_or_else(|| "run".to_string());
+        self.cancel_tx = None;
+        self.flush_partials();
+
+        let (status, backend, model, session_id, elapsed_ms, text) = match result {
+            Ok(mut res) => {
+                if cancelled {
+                    res.status = "cancelled".to_string();
+                }
+                (
+                    res.status.clone(),
+                    res.backend,
+                    res.model.clone(),
+                    res.session_id.clone(),
+                    res.execution_time_ms,
+                    res.result.clone(),
+                )
+            }
+            Err(err) => (
+                "error".to_string(),
+                self.effective_backend().unwrap_or(BackendKind::Opencode),
+                None,
+                None,
+                0,
+                err,
+            ),
+        };
+
+        let kind = match status.as_str() {
+            "success" => ActivityKind::Info,
+            "timeout" | "cancelled" => ActivityKind::Warn,
+            _ => ActivityKind::Error,
+        };
+        self.push_activity(
+            kind,
+            format!(
+                "── {status} · {:.1}s{} ──",
+                elapsed_ms as f64 / 1000.0,
+                session_id
+                    .as_deref()
+                    .map(|s| format!(" · session {s}"))
+                    .unwrap_or_default()
+            ),
+        );
+
+        self.result = Some(RunResult {
+            status: status.clone(),
+            backend,
+            agent: None,
+            model: model.clone(),
+            result: text.clone(),
+            session_id: session_id.clone(),
+            exit_code: None,
+            execution_time_ms: elapsed_ms,
+            stderr_excerpt: None,
+        });
+        self.result_prompt = prompt.clone();
+        self.result_scroll = 0;
+
+        self.history.push(HistoryEntry {
+            index: self.history.len() + 1,
+            label,
+            backend,
+            model,
+            status: status.clone(),
+            elapsed_ms,
+            session_id,
+            prompt,
+            result: text,
+        });
+        self.history_sel = self.history.len() - 1;
+
+        let msg_kind = match status.as_str() {
+            "success" => MsgKind::Ok,
+            "timeout" | "cancelled" => MsgKind::Warn,
+            _ => MsgKind::Error,
+        };
+        self.set_status(
+            format!("Run finished: {status} ({:.1}s)", elapsed_ms as f64 / 1000.0),
+            msg_kind,
+        );
+    }
+}
+
+fn handle_textarea_key(area: &mut TextArea, key: KeyEvent) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+    if ctrl {
+        match key.code {
+            KeyCode::Char('a' | 'A') => area.select_all(),
+            KeyCode::Char('d' | 'D') => area.clear(),
+            KeyCode::Char('w' | 'W' | 'h' | 'H') | KeyCode::Backspace => area.delete_word_back(),
+            KeyCode::Delete => area.delete_word_forward(),
+            KeyCode::Char('u' | 'U') => area.delete_to_line_start(),
+            KeyCode::Char('k' | 'K') => area.delete_to_line_end(),
+            KeyCode::Left => area.word_left(),
+            KeyCode::Right => area.word_right(),
+            KeyCode::Home => area.jump_top(),
+            KeyCode::End => area.jump_bottom(),
+            _ => {}
+        }
+        return;
+    }
+
+    if alt {
+        match key.code {
+            KeyCode::Backspace => area.delete_word_back(),
+            KeyCode::Char('d' | 'D') | KeyCode::Delete => area.delete_word_forward(),
+            KeyCode::Left | KeyCode::Char('b' | 'B') => area.word_left(),
+            KeyCode::Right | KeyCode::Char('f' | 'F') => area.word_right(),
+            _ => {}
+        }
+        return;
+    }
+
+    match key.code {
+        KeyCode::Char(c) => area.insert_char(c),
+        KeyCode::Enter => area.insert_newline(),
+        KeyCode::Backspace => area.backspace(),
+        KeyCode::Delete => area.delete(),
+        KeyCode::Left => area.left(),
+        KeyCode::Right => area.right(),
+        KeyCode::Up => area.up(),
+        KeyCode::Down => area.down(),
+        KeyCode::PageUp => area.page_up(10),
+        KeyCode::PageDown => area.page_down(10),
+        KeyCode::Home => area.home(),
+        KeyCode::End => area.end(),
+        _ => {}
+    }
+}
+
+fn handle_textinput_key(input: &mut TextInput, key: KeyEvent) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+    if ctrl {
+        match key.code {
+            KeyCode::Char('a' | 'A') => input.select_all(),
+            KeyCode::Char('d' | 'D') => input.clear(),
+            KeyCode::Char('w' | 'W' | 'h' | 'H') | KeyCode::Backspace => input.delete_word_back(),
+            KeyCode::Delete => input.delete_word_forward(),
+            KeyCode::Char('u' | 'U') => input.delete_to_start(),
+            KeyCode::Char('k' | 'K') => input.delete_to_end(),
+            KeyCode::Left => input.word_left(),
+            KeyCode::Right => input.word_right(),
+            KeyCode::Home => input.home(),
+            KeyCode::End => input.end(),
+            _ => {}
+        }
+        return;
+    }
+
+    if alt {
+        match key.code {
+            KeyCode::Backspace => input.delete_word_back(),
+            KeyCode::Char('d' | 'D') | KeyCode::Delete => input.delete_word_forward(),
+            KeyCode::Left | KeyCode::Char('b' | 'B') => input.word_left(),
+            KeyCode::Right | KeyCode::Char('f' | 'F') => input.word_right(),
+            _ => {}
+        }
+        return;
+    }
+
+    match key.code {
+        KeyCode::Char(c) => input.insert(c),
+        KeyCode::Backspace => input.backspace(),
+        KeyCode::Delete => input.delete(),
+        KeyCode::Left => input.left(),
+        KeyCode::Right => input.right(),
+        KeyCode::Home => input.home(),
+        KeyCode::End => input.end(),
+        _ => {}
+    }
+}
+
+fn apply_delta(value: usize, delta: i32) -> usize {
+    if delta >= 0 {
+        value.saturating_add(delta as usize)
+    } else {
+        value.saturating_sub(delta.unsigned_abs() as usize)
+    }
+}
+
+fn non_empty(value: String) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn sanitize_label(label: &str) -> String {
+    let cleaned: String = label
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "run".to_string()
+    } else {
+        trimmed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_app() -> App {
+        let cfg = AppConfig::default();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        App::new(cfg, tx)
+    }
+
+    #[test]
+    fn selector_cycles_and_wraps() {
+        let mut app = test_app();
+        app.backend_idx = 1;
+        app.cycle_selector(FieldId::Backend, 1);
+        assert_eq!(app.backend_idx, 2);
+        app.cycle_selector(FieldId::Backend, -3);
+        assert_eq!(app.backend_idx, 5);
+        app.cycle_selector(FieldId::Permission, 1);
+        assert_eq!(app.permission_choice(), Some(PermissionMode::ReadOnly));
+        app.cycle_selector(FieldId::Permission, -1);
+        assert_eq!(app.permission_choice(), None);
+    }
+
+    #[test]
+    fn empty_prompt_does_not_start_a_run() {
+        let mut app = test_app();
+        app.start_run();
+        assert!(app.active.is_none());
+        assert_eq!(app.tab, Tab::Run);
+        assert_eq!(app.run_focus, RunFocus::Field(FieldId::Prompt));
+    }
+
+    #[test]
+    fn focus_order_covers_fields_and_panes() {
+        let mut focus = RunFocus::Field(FieldId::Role);
+        for _ in 0..8 {
+            focus = focus.next();
+        }
+        assert_eq!(focus, RunFocus::Activity);
+        focus = focus.next();
+        assert_eq!(focus, RunFocus::Result);
+        focus = focus.next();
+        assert_eq!(focus, RunFocus::Field(FieldId::Role));
+        assert_eq!(focus.prev(), RunFocus::Result);
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn arrows_navigate_fields_and_only_left_right_change_selectors() {
+        let mut app = test_app();
+        app.tab = Tab::Run;
+        app.run_focus = RunFocus::Field(FieldId::Backend);
+        let before = app.backend_idx;
+
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.run_focus, RunFocus::Field(FieldId::Model));
+        assert_eq!(app.backend_idx, before, "Down must not change the selector");
+
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.run_focus, RunFocus::Field(FieldId::Backend));
+
+        app.handle_key(key(KeyCode::Right));
+        assert_ne!(app.backend_idx, before);
+
+        app.handle_key(key(KeyCode::Left));
+        assert_eq!(app.backend_idx, before);
+    }
+
+    #[test]
+    fn role_editor_arrows_navigate_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_config_path(dir.path().join("agentmux.toml"));
+        app.tab = Tab::Roles;
+        app.open_new_role();
+        app.role_draft.as_mut().unwrap().focus = RoleField::Backend;
+        let before = app.role_draft.as_ref().unwrap().backend_idx;
+
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.role_draft.as_ref().unwrap().focus, RoleField::Model);
+        assert_eq!(
+            app.role_draft.as_ref().unwrap().backend_idx,
+            before,
+            "Down must not change the selector"
+        );
+
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.role_draft.as_ref().unwrap().focus, RoleField::Backend);
+
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.role_draft.as_ref().unwrap().focus, RoleField::Model);
+
+        app.handle_key(key(KeyCode::Up));
+        app.handle_key(key(KeyCode::Right));
+        assert_ne!(app.role_draft.as_ref().unwrap().backend_idx, before);
+    }
+
+    #[test]
+    fn finished_run_is_recorded_in_history() {
+        let mut app = test_app();
+        app.active = Some(ActiveRun {
+            label: "reviewer".to_string(),
+            backend: BackendKind::Opencode,
+            prompt: "check this".to_string(),
+            started: Instant::now(),
+            cancel_requested: false,
+        });
+        let result = RunResult {
+            status: "success".to_string(),
+            backend: BackendKind::Opencode,
+            agent: None,
+            model: Some("opencode/big-pickle".to_string()),
+            result: "all good".to_string(),
+            session_id: Some("ses_1".to_string()),
+            exit_code: Some(0),
+            execution_time_ms: 1234,
+            stderr_excerpt: None,
+        };
+        app.handle_run_event(RunEvent::Finished(Ok(result)));
+
+        assert!(app.active.is_none());
+        assert_eq!(app.history.len(), 1);
+        let entry = &app.history[0];
+        assert_eq!(entry.index, 1);
+        assert_eq!(entry.label, "reviewer");
+        assert_eq!(entry.status, "success");
+        assert_eq!(entry.session_id.as_deref(), Some("ses_1"));
+        assert_eq!(app.result.as_ref().unwrap().result, "all good");
+    }
+
+    #[test]
+    fn cancelled_run_overrides_status() {
+        let mut app = test_app();
+        app.active = Some(ActiveRun {
+            label: "run".to_string(),
+            backend: BackendKind::Kilo,
+            prompt: "p".to_string(),
+            started: Instant::now(),
+            cancel_requested: true,
+        });
+        let result = RunResult {
+            status: "error".to_string(),
+            backend: BackendKind::Kilo,
+            agent: None,
+            model: None,
+            result: String::new(),
+            session_id: None,
+            exit_code: None,
+            execution_time_ms: 10,
+            stderr_excerpt: None,
+        };
+        app.handle_run_event(RunEvent::Finished(Ok(result)));
+        assert_eq!(app.history[0].status, "cancelled");
+    }
+
+    #[test]
+    fn stdout_chunks_are_split_into_activity_lines() {
+        let mut app = test_app();
+        app.handle_run_event(RunEvent::Output(ProcessEvent::Stdout(
+            "{\"type\":\"text\",\"part\":{\"text\":\"hi\"}}\npartial".to_string(),
+        )));
+        assert_eq!(app.activity.len(), 1);
+        assert_eq!(app.activity[0].text, "hi");
+        app.handle_run_event(RunEvent::Output(ProcessEvent::Stdout(
+            " line\n".to_string(),
+        )));
+        assert_eq!(app.activity.len(), 2);
+        assert_eq!(app.activity[1].text, "partial line");
+    }
+
+    fn app_with_config_path(path: PathBuf) -> App {
+        let cfg = AppConfig {
+            loaded_from: Some(path),
+            ..Default::default()
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        App::new(cfg, tx)
+    }
+
+    #[test]
+    fn saving_a_new_role_writes_the_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agentmux.toml");
+        let mut app = app_with_config_path(path.clone());
+
+        app.open_new_role();
+        let draft = app.role_draft.as_mut().unwrap();
+        draft.name.set_value("reviewer");
+        draft.description.set_value("Read-only reviewer");
+        draft.model.set_value("opencode/big-pickle");
+        draft.perm_idx = 1;
+        draft.timeout.set_value("90");
+        app.save_role_draft();
+
+        assert!(app.role_draft.is_none());
+        assert_eq!(app.roles.len(), 1);
+        assert!(path.is_file());
+
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("[defaults]"), "got:\n{written}");
+        assert!(written.contains("[agents.reviewer]"), "got:\n{written}");
+        assert!(
+            written.contains("model = \"opencode/big-pickle\""),
+            "got:\n{written}"
+        );
+
+        let reloaded = AppConfig::load(Some(&path)).unwrap();
+        let role = reloaded.agents.get("reviewer").unwrap();
+        assert_eq!(role.backend, BackendKind::Opencode);
+        assert_eq!(role.model.as_deref(), Some("opencode/big-pickle"));
+        assert_eq!(role.description.as_deref(), Some("Read-only reviewer"));
+        assert_eq!(role.permission, Some(PermissionMode::ReadOnly));
+        assert_eq!(role.timeout_sec, Some(90));
+        assert!(role.system_prompt.is_none());
+        assert!(role.prompt_file.is_none());
+    }
+
+    #[test]
+    fn duplicate_and_invalid_role_names_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agentmux.toml");
+        let mut app = app_with_config_path(path);
+
+        app.open_new_role();
+        app.role_draft.as_mut().unwrap().name.set_value("reviewer");
+        app.save_role_draft();
+        assert_eq!(app.roles.len(), 1);
+
+        app.open_new_role();
+        app.role_draft.as_mut().unwrap().name.set_value("reviewer");
+        app.save_role_draft();
+        assert!(app.role_draft.is_some(), "draft must stay open on error");
+        assert_eq!(app.roles.len(), 1);
+
+        app.role_draft.as_mut().unwrap().name.set_value("bad name!");
+        app.save_role_draft();
+        assert!(app.role_draft.is_some());
+
+        app.role_draft.as_mut().unwrap().name.set_value("");
+        app.save_role_draft();
+        assert!(app.role_draft.is_some());
+    }
+
+    #[test]
+    fn invalid_timeout_keeps_the_draft_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_config_path(dir.path().join("agentmux.toml"));
+
+        app.open_new_role();
+        let draft = app.role_draft.as_mut().unwrap();
+        draft.name.set_value("fast");
+        draft.timeout.set_value("2");
+        app.save_role_draft();
+        assert!(app.role_draft.is_some());
+
+        app.role_draft.as_mut().unwrap().timeout.set_value("abc");
+        app.save_role_draft();
+        assert!(app.role_draft.is_some());
+
+        app.role_draft.as_mut().unwrap().timeout.set_value("30");
+        app.save_role_draft();
+        assert!(app.role_draft.is_none());
+        assert_eq!(app.roles[0].1.timeout_sec, Some(30));
+    }
+
+    #[test]
+    fn editing_a_role_renames_and_updates_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agentmux.toml");
+        let mut app = app_with_config_path(path);
+
+        app.open_new_role();
+        app.role_draft.as_mut().unwrap().name.set_value("old");
+        app.save_role_draft();
+
+        app.open_edit_role();
+        let draft = app.role_draft.as_mut().unwrap();
+        draft.name.set_value("new");
+        draft.backend_idx = 1; // kilo
+        draft.system_prompt = TextArea::from_text("You are a reviewer.");
+        app.save_role_draft();
+
+        assert_eq!(app.roles.len(), 1);
+        assert_eq!(app.roles[0].0, "new");
+        assert_eq!(app.roles[0].1.backend, BackendKind::Kilo);
+        assert_eq!(
+            app.roles[0].1.system_prompt.as_deref(),
+            Some("You are a reviewer.")
+        );
+    }
+
+    #[test]
+    fn delete_requires_a_second_press() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agentmux.toml");
+        let mut app = app_with_config_path(path.clone());
+
+        app.open_new_role();
+        app.role_draft.as_mut().unwrap().name.set_value("temp");
+        app.save_role_draft();
+        assert_eq!(app.roles.len(), 1);
+
+        app.request_delete_role();
+        assert_eq!(app.roles.len(), 1);
+        assert!(app.confirm_delete.is_some());
+
+        app.request_delete_role();
+        assert!(app.roles.is_empty());
+        assert!(app.confirm_delete.is_none());
+
+        let reloaded = AppConfig::load(Some(&path)).unwrap();
+        assert!(reloaded.agents.is_empty());
+    }
+
+    #[test]
+    fn system_prompt_supports_bracketed_paste_select_all_and_fast_delete() {
+        let mut app = test_app();
+        app.tab = Tab::Roles;
+        app.open_new_role();
+        app.role_draft.as_mut().unwrap().focus = RoleField::SystemPrompt;
+
+        // Bracketed paste inserts huge multi-line text in one event.
+        app.handle_event(Event::Paste(
+            "Line one alpha beta\r\nLine two gamma delta\nLine three epsilon".to_string(),
+        ));
+        let sp = &app.role_draft.as_ref().unwrap().system_prompt;
+        assert_eq!(sp.line_count(), 3);
+        assert!(sp.text().ends_with("epsilon"));
+
+        // Ctrl+W deletes one word backward.
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert!(app
+            .role_draft
+            .as_ref()
+            .unwrap()
+            .system_prompt
+            .text()
+            .ends_with("Line three "));
+
+        // Ctrl+A selects all, Backspace wipes the whole system prompt instantly.
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert!(app.role_draft.as_ref().unwrap().system_prompt.is_all_selected());
+        app.handle_key(key(KeyCode::Backspace));
+        assert_eq!(app.role_draft.as_ref().unwrap().system_prompt.text(), "");
+
+        // Paste again and clear in a single keystroke via Ctrl+D.
+        app.handle_event(Event::Paste("another long prompt\nwith lines".to_string()));
+        assert_eq!(app.role_draft.as_ref().unwrap().system_prompt.line_count(), 2);
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert_eq!(app.role_draft.as_ref().unwrap().system_prompt.text(), "");
+    }
+
+    #[test]
+    fn run_prompt_and_role_editor_tab_navigation_work() {
+        let mut app = test_app();
+        app.tab = Tab::Run;
+        app.run_focus = RunFocus::Field(FieldId::Prompt);
+
+        app.handle_event(Event::Paste("hello world\nsecond line".to_string()));
+        assert_eq!(app.prompt.line_count(), 2);
+        app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL));
+        assert_eq!(app.prompt.text(), "hello world\nsecond ");
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        app.handle_key(key(KeyCode::Delete));
+        assert_eq!(app.prompt.text(), "");
+
+        app.tab = Tab::Roles;
+        app.open_new_role();
+        assert_eq!(app.role_draft.as_ref().unwrap().focus, RoleField::Name);
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.role_draft.as_ref().unwrap().focus, RoleField::Description);
+        app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.role_draft.as_ref().unwrap().focus, RoleField::Name);
+    }
+
+    #[test]
+    fn template_picker_can_quick_add_and_open_in_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agentmux.toml");
+        let mut app = app_with_config_path(path.clone());
+        app.tab = Tab::Roles;
+
+        app.handle_key(key(KeyCode::Char('t')));
+        assert!(app.template_picker.is_some());
+
+        // Quick-add first built-in template ("reviewer")
+        app.handle_key(key(KeyCode::Char('a')));
+        assert!(app.template_picker.is_none());
+        assert_eq!(app.roles.len(), 1);
+        assert_eq!(app.roles[0].0, "reviewer");
+        let reloaded = AppConfig::load(Some(&path)).unwrap();
+        assert!(reloaded.agents.contains_key("reviewer"));
+
+        // Open picker again and press Enter -> loads unique copy ("reviewer-2") into editor
+        app.handle_key(key(KeyCode::Char('t')));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.template_picker.is_none());
+        let draft = app.role_draft.as_ref().unwrap();
+        assert_eq!(draft.name.value(), "reviewer-2");
+        assert!(!draft.system_prompt.is_empty());
+    }
+
+    #[test]
+    fn import_modal_scans_md_folder_and_imports_roles() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("agentmux.toml");
+        let md_dir = dir.path().join("md_roles");
+        std::fs::create_dir_all(&md_dir).unwrap();
+        std::fs::write(
+            md_dir.join("auditor.md"),
+            "---\nname: auditor\ndescription: Security audit\npermission: read-only\n---\nAudit auth flows.\n",
+        )
+        .unwrap();
+        std::fs::write(md_dir.join("helper.md"), "# Helper\nAssist quickly.\n").unwrap();
+
+        let mut app = app_with_config_path(cfg_path.clone());
+        app.tab = Tab::Roles;
+
+        app.handle_key(key(KeyCode::Char('i')));
+        assert!(app.import_modal.is_some());
+
+        // Paste directory path and press Enter to scan.
+        app.handle_event(Event::Paste(md_dir.to_string_lossy().into_owned()));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.import_modal.as_ref().unwrap().candidates.len(), 2);
+        assert_eq!(app.import_modal.as_ref().unwrap().focus, ImportFocus::List);
+
+        // Import all candidates with Shift+A.
+        app.handle_key(key(KeyCode::Char('A')));
+        assert!(app.import_modal.is_none());
+        assert_eq!(app.roles.len(), 2);
+
+        let reloaded = AppConfig::load(Some(&cfg_path)).unwrap();
+        assert!(reloaded.agents.contains_key("auditor"));
+        assert!(reloaded.agents.contains_key("helper"));
+    }
+}
