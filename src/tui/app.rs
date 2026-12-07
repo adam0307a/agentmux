@@ -20,6 +20,11 @@ use crate::process::ProcessEvent;
 use crate::roles::{
     ImportedRole, RoleTemplate, builtin_templates, load_roles_from_path, unique_role_name,
 };
+use crate::sessions::{
+    IdeKind, IdeSession, discover_sessions, export_session_context, extract_clean_markdown,
+};
+
+use super::StartupAttach;
 
 use super::activity::{ActivityKind, summarize_stderr_line, summarize_stdout_line};
 use super::text::{TextArea, TextInput};
@@ -486,6 +491,119 @@ impl FilePicker {
     }
 }
 
+/// Interactive `Ctrl+G` modal for picking a local Antigravity / Claude Code / Codex session.
+#[derive(Debug, Clone)]
+pub struct SessionPicker {
+    pub filter: Option<IdeKind>,
+    pub all_sessions: Vec<IdeSession>,
+    pub filtered: Vec<usize>,
+    pub selected: usize,
+    pub list_scroll: usize,
+    pub preview_focus: bool,
+    pub preview_scroll: usize,
+    pub preview_cache_id: Option<String>,
+    pub preview_text: String,
+}
+
+impl SessionPicker {
+    pub fn open(filter: Option<IdeKind>) -> Self {
+        let all_sessions = discover_sessions(None, 80);
+        let mut picker = Self {
+            filter,
+            all_sessions,
+            filtered: Vec::new(),
+            selected: 0,
+            list_scroll: 0,
+            preview_focus: false,
+            preview_scroll: 0,
+            preview_cache_id: None,
+            preview_text: String::new(),
+        };
+        picker.rebuild_filtered();
+        picker
+    }
+
+    pub fn refresh(&mut self) {
+        self.all_sessions = discover_sessions(None, 80);
+        self.preview_cache_id = None;
+        self.rebuild_filtered();
+    }
+
+    pub fn cycle_filter(&mut self, delta: isize) {
+        const OPTIONS: [Option<IdeKind>; 4] = [
+            None,
+            Some(IdeKind::Antigravity),
+            Some(IdeKind::Claude),
+            Some(IdeKind::Codex),
+        ];
+        let cur = OPTIONS.iter().position(|o| *o == self.filter).unwrap_or(0);
+        let next = (cur as isize + delta).rem_euclid(OPTIONS.len() as isize) as usize;
+        self.filter = OPTIONS[next];
+        self.rebuild_filtered();
+    }
+
+    pub fn rebuild_filtered(&mut self) {
+        self.filtered = self
+            .all_sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| self.filter.is_none_or(|f| s.ide == f))
+            .map(|(i, _)| i)
+            .collect();
+        self.selected = 0;
+        self.list_scroll = 0;
+        self.preview_scroll = 0;
+        self.refresh_preview();
+    }
+
+    pub fn selected_session(&self) -> Option<&IdeSession> {
+        let idx = *self.filtered.get(self.selected)?;
+        self.all_sessions.get(idx)
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        if self.filtered.is_empty() {
+            self.selected = 0;
+            return;
+        }
+        let max_idx = self.filtered.len() - 1;
+        let next = (self.selected as isize + delta).clamp(0, max_idx as isize) as usize;
+        if next != self.selected {
+            self.selected = next;
+            self.preview_scroll = 0;
+            self.refresh_preview();
+        }
+    }
+
+    pub fn ensure_list_visible(&mut self, height: usize) {
+        if height == 0 {
+            return;
+        }
+        if self.selected < self.list_scroll {
+            self.list_scroll = self.selected;
+        } else if self.selected >= self.list_scroll + height {
+            self.list_scroll = self.selected + 1 - height;
+        }
+    }
+
+    pub fn refresh_preview(&mut self) {
+        let Some(sess) = self.selected_session().cloned() else {
+            self.preview_cache_id = None;
+            self.preview_text = "No matching local IDE sessions found.".to_string();
+            return;
+        };
+        let key = format!("{}:{}", sess.ide.slug(), sess.id);
+        if self.preview_cache_id.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        self.preview_text = match extract_clean_markdown(&sess, 6_000) {
+            Ok(md) => md,
+            Err(err) => format!("Failed to preview session: {err}"),
+        };
+        self.preview_cache_id = Some(key);
+    }
+}
+
 /// Rectangles from the last frame, used for mouse wheel hit-testing.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HitAreas {
@@ -521,6 +639,7 @@ pub struct App {
     pub cwd: TextInput,
     pub files: TextInput,
     pub file_picker: Option<FilePicker>,
+    pub session_picker: Option<SessionPicker>,
     pub session: TextInput,
     pub prompt: TextArea,
     pub run_focus: RunFocus,
@@ -585,6 +704,7 @@ impl App {
             cwd: TextInput::new(&cwd),
             files: TextInput::default(),
             file_picker: None,
+            session_picker: None,
             session: TextInput::default(),
             prompt: TextArea::default(),
             run_focus: RunFocus::Field(FieldId::Prompt),
@@ -605,6 +725,28 @@ impl App {
             status: None,
             hits: HitAreas::default(),
         }
+    }
+
+    /// Apply IDE session context or Cwd override supplied via CLI `agentmux attach`.
+    pub fn apply_startup_attach(&mut self, attach: StartupAttach) {
+        if let Some(cwd) = attach.cwd {
+            self.cwd.set_value(&cwd.to_string_lossy());
+        }
+        if !attach.context_file.as_os_str().is_empty() {
+            let path = attach.context_file.to_string_lossy().replace('\\', "/");
+            self.attach_files(&[path]);
+            if !attach.ide_label.is_empty() {
+                self.set_status(
+                    format!(
+                        "Attached {} session {} (clean context, 0 IDE credits).",
+                        attach.ide_label, attach.short_id
+                    ),
+                    MsgKind::Ok,
+                );
+            }
+        }
+        self.tab = Tab::Run;
+        self.run_focus = RunFocus::Field(FieldId::Prompt);
     }
 
     // ----- selector helpers -------------------------------------------------
@@ -846,12 +988,21 @@ impl App {
                     self.save_role_draft();
                     return;
                 }
-                KeyCode::Char('v') | KeyCode::Char('V') if self.tab == Tab::Run => {
+                KeyCode::Char('g') | KeyCode::Char('G') => {
+                    self.open_session_picker();
+                    return;
+                }
+                KeyCode::Char('v') | KeyCode::Char('V') if self.tab == Tab::Run && self.session_picker.is_none() => {
                     self.paste_clipboard_image_or_text();
                     return;
                 }
                 _ => {}
             }
+        }
+
+        if self.session_picker.is_some() {
+            self.handle_session_picker_key(key);
+            return;
         }
 
         if alt && !ctrl && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
@@ -1478,6 +1629,99 @@ impl App {
                 self.history_detail_scroll = apply_delta(self.history_detail_scroll, delta);
             }
             _ => {}
+        }
+    }
+
+    fn open_session_picker(&mut self) {
+        self.file_picker = None;
+        self.session_picker = Some(SessionPicker::open(None));
+    }
+
+    fn handle_session_picker_key(&mut self, key: KeyEvent) {
+        enum Action {
+            None,
+            Close,
+            AttachClean,
+            AttachRaw,
+        }
+        let mut action = Action::None;
+
+        if let Some(picker) = self.session_picker.as_mut() {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => action = Action::Close,
+                KeyCode::Tab | KeyCode::BackTab => {
+                    picker.preview_focus = !picker.preview_focus;
+                }
+                KeyCode::Left => picker.cycle_filter(-1),
+                KeyCode::Right | KeyCode::Char(' ') => picker.cycle_filter(1),
+                KeyCode::Char('r') => picker.refresh(),
+                KeyCode::Enter => action = Action::AttachClean,
+                KeyCode::Char('R') => action = Action::AttachRaw,
+                _ if picker.preview_focus => match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        picker.preview_scroll = picker.preview_scroll.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => picker.preview_scroll += 1,
+                    KeyCode::PageUp => {
+                        picker.preview_scroll = picker.preview_scroll.saturating_sub(10);
+                    }
+                    KeyCode::PageDown => picker.preview_scroll += 10,
+                    KeyCode::Home => picker.preview_scroll = 0,
+                    KeyCode::End => picker.preview_scroll = 100_000,
+                    _ => {}
+                },
+                KeyCode::Up | KeyCode::Char('k') => picker.move_selection(-1),
+                KeyCode::Down | KeyCode::Char('j') => picker.move_selection(1),
+                KeyCode::PageUp => picker.move_selection(-8),
+                KeyCode::PageDown => picker.move_selection(8),
+                _ => {}
+            }
+        }
+
+        match action {
+            Action::None => {}
+            Action::Close => {
+                self.session_picker = None;
+            }
+            Action::AttachClean => self.attach_selected_ide_session(false),
+            Action::AttachRaw => self.attach_selected_ide_session(true),
+        }
+    }
+
+    fn attach_selected_ide_session(&mut self, raw: bool) {
+        let Some(sess) = self
+            .session_picker
+            .as_ref()
+            .and_then(|p| p.selected_session().cloned())
+        else {
+            self.session_picker = None;
+            return;
+        };
+        match export_session_context(&sess, raw) {
+            Ok(path) => {
+                let path_str = path.to_string_lossy().replace('\\', "/");
+                if let Some(cwd) = &sess.cwd
+                    && Path::new(cwd).is_dir()
+                {
+                    self.cwd.set_value(cwd);
+                }
+                self.attach_files(&[path_str]);
+                self.session_picker = None;
+                self.tab = Tab::Run;
+                self.run_focus = RunFocus::Field(FieldId::Prompt);
+                let mode = if raw { "raw log" } else { "clean context" };
+                self.set_status(
+                    format!(
+                        "Attached {} session {} ({mode}, 0 IDE credits).",
+                        sess.ide.label(),
+                        sess.short_id
+                    ),
+                    MsgKind::Ok,
+                );
+            }
+            Err(err) => {
+                self.set_status(format!("Attach failed: {err}"), MsgKind::Error);
+            }
         }
     }
 

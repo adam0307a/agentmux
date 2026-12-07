@@ -1,0 +1,810 @@
+//! Local IDE session discovery and zero-LLM context extraction.
+//!
+//! Discovers recent sessions from Antigravity, Claude Code, and Codex on disk,
+//! extracts clean User/Assistant conversation turns locally in Rust (zero LLM
+//! calls, zero credits), and redacts common API keys/tokens before attaching
+//! the resulting Markdown context file to an `agentmux` worker run.
+
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, anyhow};
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::config::home_dir;
+
+/// Supported manager IDEs whose local session logs `agentmux` can attach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IdeKind {
+    Antigravity,
+    Claude,
+    Codex,
+}
+
+impl IdeKind {
+    pub const fn all() -> &'static [IdeKind] {
+        &[IdeKind::Antigravity, IdeKind::Claude, IdeKind::Codex]
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            IdeKind::Antigravity => "Antigravity",
+            IdeKind::Claude => "Claude Code",
+            IdeKind::Codex => "Codex",
+        }
+    }
+
+    pub const fn slug(self) -> &'static str {
+        match self {
+            IdeKind::Antigravity => "antigravity",
+            IdeKind::Claude => "claude",
+            IdeKind::Codex => "codex",
+        }
+    }
+}
+
+impl fmt::Display for IdeKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.slug())
+    }
+}
+
+impl FromStr for IdeKind {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "antigravity" | "agy" | "ag" => Ok(IdeKind::Antigravity),
+            "claude" | "claude-code" | "claudecode" | "cc" => Ok(IdeKind::Claude),
+            "codex" | "cx" => Ok(IdeKind::Codex),
+            other => Err(anyhow!(
+                "Unknown IDE '{other}'. Expected one of: antigravity, claude, codex"
+            )),
+        }
+    }
+}
+
+/// Summary of a discovered local IDE conversation session.
+#[derive(Debug, Clone, Serialize)]
+pub struct IdeSession {
+    pub ide: IdeKind,
+    pub id: String,
+    pub short_id: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    pub source_path: PathBuf,
+    pub modified_unix: u64,
+    pub size_bytes: u64,
+}
+
+/// One cleaned conversation turn extracted from a local JSONL transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Turn {
+    pub role: &'static str,
+    pub text: String,
+}
+
+/// Default character budget for extracted clean Markdown context (~7k tokens).
+pub const DEFAULT_CONTEXT_MAX_CHARS: usize = 28_000;
+
+/// Discover recent local IDE sessions sorted newest-first.
+pub fn discover_sessions(filter: Option<IdeKind>, limit: usize) -> Vec<IdeSession> {
+    let Some(home) = home_dir() else {
+        return Vec::new();
+    };
+    let mut sessions = Vec::new();
+    let kinds: &[IdeKind] = match filter {
+        Some(IdeKind::Antigravity) => &[IdeKind::Antigravity],
+        Some(IdeKind::Claude) => &[IdeKind::Claude],
+        Some(IdeKind::Codex) => &[IdeKind::Codex],
+        None => IdeKind::all(),
+    };
+
+    for &kind in kinds {
+        match kind {
+            IdeKind::Antigravity => sessions.extend(scan_antigravity_sessions(&home, 40)),
+            IdeKind::Claude => sessions.extend(scan_claude_sessions(&home, 40)),
+            IdeKind::Codex => sessions.extend(scan_codex_sessions(&home, 40)),
+        }
+    }
+
+    sessions.sort_by(|a, b| {
+        b.modified_unix
+            .cmp(&a.modified_unix)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    if limit > 0 && sessions.len() > limit {
+        sessions.truncate(limit);
+    }
+    sessions
+}
+
+/// Find a specific IDE session by ID, ID prefix, substring, or `"latest"` (default when omitted).
+pub fn find_session(ide: IdeKind, query: Option<&str>) -> Result<IdeSession> {
+    let sessions = discover_sessions(Some(ide), 120);
+    if sessions.is_empty() {
+        return Err(anyhow!(
+            "No local {} sessions found on this machine.",
+            ide.label()
+        ));
+    }
+
+    let q = query.map(str::trim).filter(|s| !s.is_empty());
+    let Some(q) = q else {
+        return Ok(sessions.into_iter().next().unwrap());
+    };
+    if q.eq_ignore_ascii_case("latest") || q.eq_ignore_ascii_case("last") {
+        return Ok(sessions.into_iter().next().unwrap());
+    }
+
+    let q_lower = q.to_ascii_lowercase();
+    if let Some(exact) = sessions
+        .iter()
+        .find(|s| s.id.eq_ignore_ascii_case(&q_lower))
+    {
+        return Ok(exact.clone());
+    }
+    if let Some(prefix) = sessions
+        .iter()
+        .find(|s| s.id.to_ascii_lowercase().starts_with(&q_lower))
+    {
+        return Ok(prefix.clone());
+    }
+    if let Some(sub) = sessions
+        .iter()
+        .find(|s| s.id.to_ascii_lowercase().contains(&q_lower))
+    {
+        return Ok(sub.clone());
+    }
+
+    let examples: Vec<String> = sessions
+        .iter()
+        .take(5)
+        .map(|s| format!("{} ({})", s.short_id, s.title))
+        .collect();
+    Err(anyhow!(
+        "No {} session matching '{q}'. Recent sessions:\n  - {}",
+        ide.label(),
+        examples.join("\n  - ")
+    ))
+}
+
+/// Export a clean, redacted Markdown context snapshot (or return the raw file when `raw == true`).
+pub fn export_session_context(session: &IdeSession, raw: bool) -> Result<PathBuf> {
+    if raw {
+        return Ok(session.source_path.clone());
+    }
+    let md = extract_clean_markdown(session, DEFAULT_CONTEXT_MAX_CHARS)?;
+    let filename = format!(
+        "agentmux-ide-ctx-{}-{}.md",
+        session.ide.slug(),
+        sanitize_file_part(&session.short_id)
+    );
+    let out_path = std::env::temp_dir().join(filename);
+    fs::write(&out_path, md)
+        .with_context(|| format!("Failed to write IDE context file {}", out_path.display()))?;
+    Ok(out_path)
+}
+
+/// Extract clean recent User/Assistant turns from a session file into Markdown (0 LLM calls).
+pub fn extract_clean_markdown(session: &IdeSession, max_chars: usize) -> Result<String> {
+    let content = fs::read_to_string(&session.source_path).with_context(|| {
+        format!(
+            "Failed to read session log {}",
+            session.source_path.display()
+        )
+    })?;
+    let turns = parse_turns(session.ide, &content);
+    Ok(format_turns_markdown(session, &turns, max_chars))
+}
+
+/// Format a human-friendly relative age string (`just now`, `4m ago`, `2h ago`, `3d ago`).
+pub fn format_relative_age(modified_unix: u64) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let diff = now.saturating_sub(modified_unix);
+    if diff < 60 {
+        "just now".to_string()
+    } else if diff < 3600 {
+        format!("{}m ago", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h ago", diff / 3600)
+    } else {
+        format!("{}d ago", diff / 86_400)
+    }
+}
+
+// ----- directory scanners ---------------------------------------------------
+
+fn scan_antigravity_sessions(home: &Path, max_scan: usize) -> Vec<IdeSession> {
+    let brain = home.join(".gemini").join("antigravity").join("brain");
+    let Ok(rd) = fs::read_dir(&brain) else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<(u64, u64, String, PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let log = dir
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        if let Ok(meta) = fs::metadata(&log)
+            && meta.is_file()
+        {
+            let mtime = file_mtime_unix(&meta);
+            let id = entry.file_name().to_string_lossy().into_owned();
+            candidates.push((mtime, meta.len(), id, log));
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.truncate(max_scan);
+
+    candidates
+        .into_iter()
+        .map(|(modified_unix, size_bytes, id, source_path)| {
+            let (title, cwd) = peek_session_summary(IdeKind::Antigravity, &source_path);
+            let short_id = short_id_of(&id);
+            IdeSession {
+                ide: IdeKind::Antigravity,
+                id,
+                short_id,
+                title,
+                cwd,
+                source_path,
+                modified_unix,
+                size_bytes,
+            }
+        })
+        .collect()
+}
+
+fn scan_claude_sessions(home: &Path, max_scan: usize) -> Vec<IdeSession> {
+    let projects = home.join(".claude").join("projects");
+    let Ok(proj_rd) = fs::read_dir(&projects) else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<(u64, u64, String, PathBuf)> = Vec::new();
+    for proj in proj_rd.flatten() {
+        let pdir = proj.path();
+        if !pdir.is_dir() {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(&pdir) else {
+            continue;
+        };
+        for entry in files.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            if let Ok(meta) = fs::metadata(&path)
+                && meta.is_file()
+                && meta.len() > 0
+            {
+                let id = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if id.is_empty() {
+                    continue;
+                }
+                candidates.push((file_mtime_unix(&meta), meta.len(), id, path));
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.truncate(max_scan);
+
+    candidates
+        .into_iter()
+        .map(|(modified_unix, size_bytes, id, source_path)| {
+            let (title, cwd) = peek_session_summary(IdeKind::Claude, &source_path);
+            let short_id = short_id_of(&id);
+            IdeSession {
+                ide: IdeKind::Claude,
+                id,
+                short_id,
+                title,
+                cwd,
+                source_path,
+                modified_unix,
+                size_bytes,
+            }
+        })
+        .collect()
+}
+
+fn scan_codex_sessions(home: &Path, max_scan: usize) -> Vec<IdeSession> {
+    let root = home.join(".codex").join("sessions");
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let mut files = Vec::new();
+    collect_jsonl_recursive(&root, 4, &mut files);
+    let mut candidates: Vec<(u64, u64, String, PathBuf)> = Vec::new();
+    for path in files {
+        if let Ok(meta) = fs::metadata(&path)
+            && meta.is_file()
+            && meta.len() > 0
+        {
+            let stem = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let id = extract_codex_id_from_stem(&stem);
+            candidates.push((file_mtime_unix(&meta), meta.len(), id, path));
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.truncate(max_scan);
+
+    candidates
+        .into_iter()
+        .map(|(modified_unix, size_bytes, id, source_path)| {
+            let (title, cwd) = peek_session_summary(IdeKind::Codex, &source_path);
+            let short_id = short_id_of(&id);
+            IdeSession {
+                ide: IdeKind::Codex,
+                id,
+                short_id,
+                title,
+                cwd,
+                source_path,
+                modified_unix,
+                size_bytes,
+            }
+        })
+        .collect()
+}
+
+fn collect_jsonl_recursive(dir: &Path, max_depth: usize, out: &mut Vec<PathBuf>) {
+    if max_depth == 0 {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_jsonl_recursive(&p, max_depth - 1, out);
+        } else if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            out.push(p);
+        }
+    }
+}
+
+fn extract_codex_id_from_stem(stem: &str) -> String {
+    // Filenames look like `rollout-2026-11-02T19-35-26-01a19d1d-8b90-7641-8b0b-5d9c2b2a1c6c`.
+    if stem.len() > 36 {
+        let tail = &stem[stem.len() - 36..];
+        if tail.chars().filter(|&c| c == '-').count() == 4 {
+            return tail.to_string();
+        }
+    }
+    stem.to_string()
+}
+
+fn file_mtime_unix(meta: &fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn short_id_of(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
+fn sanitize_file_part(s: &str) -> String {
+    let clean: String = s
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if clean.is_empty() {
+        "session".to_string()
+    } else {
+        clean
+    }
+}
+
+// ----- JSONL parsers --------------------------------------------------------
+
+fn peek_session_summary(ide: IdeKind, path: &Path) -> (String, Option<String>) {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return ("(unreadable session)".to_string(), None);
+    };
+    let mut cwd: Option<String> = None;
+    let mut first_user: Option<String> = None;
+    let mut last_user: Option<String> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if cwd.is_none() {
+            cwd = extract_cwd_from_record(ide, &v);
+        }
+        if let Some(turn) = parse_single_turn(ide, &v)
+            && turn.role == "User"
+        {
+            let clean = single_line_preview(&redact_secrets(&turn.text), 72);
+            if !clean.is_empty() {
+                if first_user.is_none() {
+                    first_user = Some(clean.clone());
+                }
+                last_user = Some(clean);
+            }
+        }
+    }
+
+    let title = last_user
+        .or(first_user)
+        .unwrap_or_else(|| "(no user messages yet)".to_string());
+    (title, cwd)
+}
+
+pub fn parse_turns(ide: IdeKind, raw: &str) -> Vec<Turn> {
+    let mut turns = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if let Some(turn) = parse_single_turn(ide, &v) {
+            turns.push(turn);
+        }
+    }
+    turns
+}
+
+fn extract_cwd_from_record(ide: IdeKind, v: &Value) -> Option<String> {
+    match ide {
+        IdeKind::Antigravity => None,
+        IdeKind::Claude => v
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        IdeKind::Codex => {
+            if v.get("type").and_then(Value::as_str) == Some("session_meta") {
+                v.get("payload")
+                    .and_then(|p| p.get("cwd"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn parse_single_turn(ide: IdeKind, v: &Value) -> Option<Turn> {
+    match ide {
+        IdeKind::Antigravity => parse_antigravity_turn(v),
+        IdeKind::Claude => parse_claude_turn(v),
+        IdeKind::Codex => parse_codex_turn(v),
+    }
+}
+
+fn parse_antigravity_turn(v: &Value) -> Option<Turn> {
+    let kind = v.get("type").and_then(Value::as_str)?;
+    match kind {
+        "USER_INPUT" => {
+            let content = v.get("content").and_then(Value::as_str)?;
+            let cleaned = strip_antigravity_user_wrappers(content);
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(Turn {
+                    role: "User",
+                    text: cleaned,
+                })
+            }
+        }
+        "PLANNER_RESPONSE" => {
+            let content = v.get("content").and_then(Value::as_str)?;
+            let trimmed = content.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(Turn {
+                    role: "Assistant",
+                    text: trimmed.to_string(),
+                })
+            }
+        }
+        _ => None,
+    }
+}
+
+fn strip_antigravity_user_wrappers(raw: &str) -> String {
+    // Prefer the explicit `<USER_REQUEST>...</USER_REQUEST>` block when present.
+    if let Some(start) = raw.find("<USER_REQUEST>") {
+        let after = &raw[start + "<USER_REQUEST>".len()..];
+        let body = match after.find("</USER_REQUEST>") {
+            Some(end) => &after[..end],
+            None => after,
+        };
+        let trimmed = body.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    // Skip pure system/context compaction messages without a user request.
+    let trimmed = raw.trim();
+    if trimmed.starts_with("<CONTEXT_SUMMARY>") || trimmed.starts_with("The following is a <SYSTEM_MESSAGE>") {
+        return String::new();
+    }
+    trimmed.to_string()
+}
+
+fn parse_claude_turn(v: &Value) -> Option<Turn> {
+    if v.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let kind = v.get("type").and_then(Value::as_str)?;
+    if kind != "user" && kind != "assistant" {
+        return None;
+    }
+    let msg = v.get("message")?;
+    let content = msg.get("content")?;
+    let text = extract_text_from_content_value(content);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(Turn {
+        role: if kind == "user" { "User" } else { "Assistant" },
+        text: trimmed.to_string(),
+    })
+}
+
+fn parse_codex_turn(v: &Value) -> Option<Turn> {
+    if v.get("type").and_then(Value::as_str) != Some("response_item") {
+        return None;
+    }
+    let payload = v.get("payload")?;
+    if payload.get("type").and_then(Value::as_str) != Some("message") {
+        return None;
+    }
+    let role = payload.get("role").and_then(Value::as_str)?;
+    if role != "user" && role != "assistant" {
+        return None;
+    }
+    let text = extract_text_from_content_value(payload.get("content")?);
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("<environment_context>")
+        || trimmed.starts_with("<permissions")
+        || trimmed.starts_with("# AGENTS.md instructions")
+    {
+        return None;
+    }
+    Some(Turn {
+        role: if role == "user" { "User" } else { "Assistant" },
+        text: trimmed.to_string(),
+    })
+}
+
+fn extract_text_from_content_value(val: &Value) -> String {
+    if let Some(s) = val.as_str() {
+        return s.to_string();
+    }
+    let Some(arr) = val.as_array() else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for item in arr {
+        let block_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+        if matches!(block_type, "text" | "input_text" | "output_text")
+            && let Some(t) = item.get("text").and_then(Value::as_str)
+            && !t.trim().is_empty()
+        {
+            parts.push(t.trim().to_string());
+        }
+    }
+    parts.join("\n")
+}
+
+// ----- formatting & secret redaction ----------------------------------------
+
+fn format_turns_markdown(session: &IdeSession, turns: &[Turn], max_chars: usize) -> String {
+    const MAX_SINGLE_TURN: usize = 3_600;
+
+    let mut header = format!(
+        "# IDE Session Context ({} · {})\n\n\
+         - Source IDE: {}\n\
+         - Session ID: {}\n",
+        session.ide.label(),
+        session.short_id,
+        session.ide.slug(),
+        session.id
+    );
+    if let Some(cwd) = &session.cwd {
+        header.push_str(&format!("- Workspace: {cwd}\n"));
+    }
+
+    if turns.is_empty() {
+        header.push_str("\n(No user/assistant text turns found in this session log.)\n");
+        return header;
+    }
+
+    // Keep the most recent turns within `max_chars` so worker models stay fast and focused.
+    let budget = max_chars.saturating_sub(header.len() + 256);
+    let mut kept_rev: Vec<String> = Vec::new();
+    let mut used = 0usize;
+
+    for turn in turns.iter().rev() {
+        let redacted = redact_secrets(&turn.text);
+        let body = truncate_chars(&redacted, MAX_SINGLE_TURN);
+        let block = format!("## {}\n{}\n\n", turn.role, body);
+        if used + block.len() > budget && !kept_rev.is_empty() {
+            break;
+        }
+        used += block.len();
+        kept_rev.push(block);
+    }
+
+    let kept_count = kept_rev.len();
+    header.push_str(&format!(
+        "- Turns included: {kept_count} of {} (most recent; tool outputs stripped; secrets redacted)\n\n---\n\n",
+        turns.len()
+    ));
+
+    kept_rev.reverse();
+    for block in kept_rev {
+        header.push_str(&block);
+    }
+    header
+}
+
+/// Deterministically redact common API keys and bearer tokens before passing context to external models.
+pub fn redact_secrets(input: &str) -> String {
+    const PREFIXES: [&str; 9] = [
+        "sk-or-v1-",
+        "sk-ant-",
+        "sk-proj-",
+        "sk-",
+        "gho_",
+        "ghp_",
+        "github_pat_",
+        "AIza",
+        "xoxb-",
+    ];
+
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        let mut matched: Option<(usize, usize)> = None;
+        for prefix in PREFIXES {
+            if let Some(idx) = rest.find(prefix) {
+                let after = &rest[idx + prefix.len()..];
+                let token_len = after
+                    .bytes()
+                    .take_while(|b| {
+                        b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'-' | b'.')
+                    })
+                    .count();
+                // Avoid redacting tiny false-positives like `sk-1`
+                if token_len >= 12 {
+                    let end = idx + prefix.len() + token_len;
+                    if matched.is_none_or(|(best_idx, _)| idx < best_idx) {
+                        matched = Some((idx, end));
+                    }
+                }
+            }
+        }
+        if let Some((start, end)) = matched {
+            out.push_str(&rest[..start]);
+            out.push_str("[REDACTED]");
+            rest = &rest[end..];
+        } else {
+            out.push_str(rest);
+            break;
+        }
+    }
+    out
+}
+
+fn single_line_preview(s: &str, max_chars: usize) -> String {
+    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_chars(&collapsed, max_chars)
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_antigravity_turns_and_redacts_api_keys() {
+        let raw = r#"{"step_index":0,"type":"USER_INPUT","content":"<USER_REQUEST>\nUse key sk-or-v1-1234567890abcdef1234567890abcdef please\n</USER_REQUEST>"}
+{"step_index":1,"type":"GENERIC","content":"giant raw tool output to skip"}
+{"step_index":2,"type":"PLANNER_RESPONSE","thinking":"hidden","content":"Done! Connected everything cleanly."}
+"#;
+        let turns = parse_turns(IdeKind::Antigravity, raw);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].role, "User");
+        assert_eq!(turns[1].role, "Assistant");
+
+        let session = IdeSession {
+            ide: IdeKind::Antigravity,
+            id: "0e27640e-0923-4bb6-b0b3-f25f188438f2".into(),
+            short_id: "0e27640e".into(),
+            title: "Use key".into(),
+            cwd: None,
+            source_path: PathBuf::from("transcript.jsonl"),
+            modified_unix: 0,
+            size_bytes: 0,
+        };
+        let md = format_turns_markdown(&session, &turns, 10_000);
+        assert!(md.contains("[REDACTED]"));
+        assert!(!md.contains("sk-or-v1-1234567890"));
+        assert!(md.contains("Done! Connected everything cleanly."));
+        assert!(!md.contains("giant raw tool output"));
+    }
+
+    #[test]
+    fn parses_claude_and_codex_turns() {
+        let claude = r#"{"type":"user","isSidechain":false,"cwd":"E:/agentmux","message":{"role":"user","content":"Review auth.rs"}}
+{"type":"assistant","isSidechain":false,"message":{"role":"assistant","content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"Looks solid."}]}}
+"#;
+        let cl_turns = parse_turns(IdeKind::Claude, claude);
+        assert_eq!(cl_turns.len(), 2);
+        assert_eq!(cl_turns[0].text, "Review auth.rs");
+        assert_eq!(cl_turns[1].text, "Looks solid.");
+
+        let codex = r#"{"type":"session_meta","payload":{"session_id":"abc-123","cwd":"E:/demo"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>skip</environment_context>"}]}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Explain main.rs"}]}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"main.rs parses CLI flags."}]}}
+"#;
+        let cx_turns = parse_turns(IdeKind::Codex, codex);
+        assert_eq!(cx_turns.len(), 2);
+        assert_eq!(cx_turns[0].text, "Explain main.rs");
+        assert_eq!(cx_turns[1].text, "main.rs parses CLI flags.");
+    }
+
+    #[test]
+    fn redacts_multiple_secret_formats() {
+        let s = "or=sk-or-v1-aaaaaaaaaaaaaaaaaaaa gh=gho_bbbbbbbbbbbbbbbbbbbb g=AIzaSyCCCCCCCCCCCCCCCC";
+        let r = redact_secrets(s);
+        assert_eq!(r, "or=[REDACTED] gh=[REDACTED] g=[REDACTED]");
+    }
+}

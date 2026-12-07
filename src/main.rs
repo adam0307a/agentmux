@@ -4,6 +4,7 @@ mod mcp;
 mod process;
 mod resolver;
 mod roles;
+mod sessions;
 #[cfg(feature = "tui")]
 mod tui;
 
@@ -17,6 +18,9 @@ use tracing_subscriber::EnvFilter;
 use crate::backends::{BackendKind, PermissionMode, detect_all_backends, execute_backend};
 use crate::config::AppConfig;
 use crate::mcp::server::{RunAgentArgs, resolve_run_request, serve_stdio};
+use crate::sessions::{
+    IdeKind, discover_sessions, export_session_context, find_session, format_relative_age,
+};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -90,6 +94,51 @@ enum Commands {
         /// Path to agentmux.toml / agents.toml
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Optional IDE whose session context to attach on startup (antigravity|claude|codex)
+        #[arg(long)]
+        attach: Option<IdeKind>,
+        /// Optional session ID or prefix when using --attach (defaults to latest)
+        #[arg(long)]
+        session: Option<String>,
+        /// Optional working directory override for the Run form
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Attach the raw session log instead of a clean redacted Markdown snapshot
+        #[arg(long)]
+        raw: bool,
+    },
+    /// Attach a local IDE session (Antigravity, Claude Code, Codex) and open the TUI on Run
+    Attach {
+        /// Source IDE (antigravity | claude | codex)
+        ide: IdeKind,
+        /// Optional session ID, ID prefix, or "latest" (defaults to latest)
+        session: Option<String>,
+        /// Path to agentmux.toml / agents.toml
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Optional working directory override for the Run form
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Attach the raw transcript file instead of a clean redacted Markdown snapshot
+        #[arg(long)]
+        raw: bool,
+        /// List recent sessions for this IDE instead of launching the TUI
+        #[arg(long)]
+        list: bool,
+        /// Output machine-readable JSON (with --list)
+        #[arg(long)]
+        json: bool,
+    },
+    /// List recent local IDE sessions (Antigravity, Claude Code, Codex)
+    Sessions {
+        /// Optional IDE filter (antigravity | claude | codex)
+        ide: Option<IdeKind>,
+        /// Maximum number of sessions to show
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -206,22 +255,113 @@ async fn main() -> Result<()> {
                 std::process::exit(result.exit_code.unwrap_or(1));
             }
         }
-        Some(Commands::Tui { config }) => {
+        Some(Commands::Tui {
+            config,
+            attach,
+            session,
+            cwd,
+            raw,
+        }) => {
             #[cfg(feature = "tui")]
             {
                 let cfg = AppConfig::load(config.as_deref())?;
-                crate::tui::run(cfg).await?;
+                let initial = if let Some(ide) = attach {
+                    let found = find_session(ide, session.as_deref())?;
+                    let ctx_path = export_session_context(&found, raw)?;
+                    Some(crate::tui::StartupAttach {
+                        ide_label: found.ide.label().to_string(),
+                        short_id: found.short_id,
+                        context_file: ctx_path,
+                        cwd: cwd.or_else(|| found.cwd.map(PathBuf::from)),
+                    })
+                } else {
+                    cwd.map(|c| crate::tui::StartupAttach {
+                        ide_label: String::new(),
+                        short_id: String::new(),
+                        context_file: PathBuf::new(),
+                        cwd: Some(c),
+                    })
+                };
+                crate::tui::run(cfg, initial).await?;
             }
             #[cfg(not(feature = "tui"))]
             {
-                let _ = config;
+                let _ = (config, attach, session, cwd, raw);
                 anyhow::bail!(
                     "This build was compiled without the `tui` feature. Rebuild with: cargo build --features tui"
                 );
             }
         }
+        Some(Commands::Attach {
+            ide,
+            session,
+            config,
+            cwd,
+            raw,
+            list,
+            json: as_json,
+        }) => {
+            if list {
+                let items = discover_sessions(Some(ide), 25);
+                print_sessions(&items, as_json)?;
+                return Ok(());
+            }
+            #[cfg(feature = "tui")]
+            {
+                let cfg = AppConfig::load(config.as_deref())?;
+                let found = find_session(ide, session.as_deref())?;
+                let ctx_path = export_session_context(&found, raw)?;
+                let initial = crate::tui::StartupAttach {
+                    ide_label: found.ide.label().to_string(),
+                    short_id: found.short_id,
+                    context_file: ctx_path,
+                    cwd: cwd.or_else(|| found.cwd.map(PathBuf::from)),
+                };
+                crate::tui::run(cfg, Some(initial)).await?;
+            }
+            #[cfg(not(feature = "tui"))]
+            {
+                let _ = (ide, session, config, cwd, raw);
+                anyhow::bail!(
+                    "This build was compiled without the `tui` feature. Rebuild with: cargo build --features tui"
+                );
+            }
+        }
+        Some(Commands::Sessions {
+            ide,
+            limit,
+            json: as_json,
+        }) => {
+            let items = discover_sessions(ide, limit);
+            print_sessions(&items, as_json)?;
+        }
     }
 
+    Ok(())
+}
+
+fn print_sessions(items: &[crate::sessions::IdeSession], as_json: bool) -> Result<()> {
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&json!({ "sessions": items }))?);
+        return Ok(());
+    }
+    if items.is_empty() {
+        println!("No local IDE sessions found (checked Antigravity, Claude Code, Codex).");
+        return Ok(());
+    }
+    println!(
+        "{:<13} {:<10} {:<9} TITLE",
+        "IDE", "SESSION", "UPDATED"
+    );
+    for s in items {
+        println!(
+            "{:<13} {:<10} {:<9} {}",
+            s.ide.slug(),
+            s.short_id,
+            format_relative_age(s.modified_unix),
+            s.title
+        );
+    }
     Ok(())
 }
 

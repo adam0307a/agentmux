@@ -97,6 +97,7 @@ Key bindings:
 | `Ctrl+A` / `Ctrl+D` | Select all text in the active input/prompt / clear the entire field instantly |
 | `Ctrl+Backspace` / `Ctrl+W` | Delete word backwards (`Ctrl+U` / `Ctrl+K` delete to start / end of line) |
 | `@` (in `Files` or `Prompt`) | Open live file & image picker for `Cwd` (fuzzy filter, `[IMG]` badges, `↑` `↓` select, `Enter`/`Tab` insert & attach, `Esc` close) |
+| `Ctrl+G` | Open **Attach IDE Session** picker (Antigravity, Claude Code, Codex) — extracts clean recent turns locally with zero LLM calls and automatic API-key redaction |
 | Drag & drop / `Alt+V` (`Ctrl+V`) | Drop files/images directly into `Prompt`/`Files`, or paste a clipboard screenshot (`Win+Shift+S`) as a temporary PNG attachment |
 | `Ctrl+R` or `F5` | Start a run |
 | `Ctrl+X` | Cancel the active run (kills the whole process tree) |
@@ -122,7 +123,9 @@ Saving writes the whole configuration back to the file it was loaded from; when 
 | `agentmux doctor [--json]` | Probe installed backends and shim resolution |
 | `agentmux list [--json]` | List configured roles |
 | `agentmux run --backend opencode "<prompt>"` | One-shot subagent run or quick Q&A from the shell (`-f <file>` attaches context) |
-| `agentmux tui` | Interactive terminal UI |
+| `agentmux tui [--attach antigravity]` | Interactive terminal UI (optionally pre-attaching an IDE session) |
+| `agentmux attach <antigravity\|claude\|codex> [id\|latest]` | Extract a clean redacted context snapshot locally (0 IDE credits) and open the TUI ready to ask follow-up questions |
+| `agentmux sessions [ide] [--json]` | List recent local IDE sessions with short IDs and titles |
 
 ## Connect to Your Manager IDE
 

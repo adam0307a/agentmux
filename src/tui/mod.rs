@@ -6,6 +6,7 @@ mod text;
 mod ui;
 
 use std::io;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -26,8 +27,17 @@ use app::{App, RunEvent};
 
 const TICK: Duration = Duration::from_millis(120);
 
+/// Optional IDE session context pre-attached via `agentmux attach <ide> [id]`.
+#[derive(Debug, Clone)]
+pub struct StartupAttach {
+    pub ide_label: String,
+    pub short_id: String,
+    pub context_file: PathBuf,
+    pub cwd: Option<PathBuf>,
+}
+
 /// Run the interactive terminal UI until the user quits.
-pub async fn run(cfg: AppConfig) -> Result<()> {
+pub async fn run(cfg: AppConfig, startup_attach: Option<StartupAttach>) -> Result<()> {
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
@@ -64,6 +74,9 @@ pub async fn run(cfg: AppConfig) -> Result<()> {
 
     let (run_tx, mut run_rx) = mpsc::unbounded_channel::<RunEvent>();
     let mut app = App::new(cfg, run_tx);
+    if let Some(attach) = startup_attach {
+        app.apply_startup_attach(attach);
+    }
 
     let result = event_loop(&mut terminal, &mut app, &mut term_rx, &mut run_rx).await;
 

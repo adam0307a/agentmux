@@ -7,6 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 use crate::backends::is_image_path;
+use crate::sessions::{IdeKind, format_relative_age};
 use super::activity::ActivityKind;
 use super::app::{
     App, FieldId, ImportFocus, MsgKind, PickerTarget, RoleField, RunFocus, Tab,
@@ -34,21 +35,25 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     draw_header(frame, rows[0], app);
     draw_tabs(frame, rows[1], app);
-    match app.tab {
-        Tab::Backends => draw_backends(frame, rows[2], app),
-        Tab::Roles => {
-            if app.role_draft.is_some() {
-                draw_role_editor(frame, rows[2], app);
-            } else if app.template_picker.is_some() {
-                draw_template_picker(frame, rows[2], app);
-            } else if app.import_modal.is_some() {
-                draw_import_modal(frame, rows[2], app);
-            } else {
-                draw_roles(frame, rows[2], app);
+    if app.session_picker.is_some() {
+        draw_session_picker(frame, rows[2], app);
+    } else {
+        match app.tab {
+            Tab::Backends => draw_backends(frame, rows[2], app),
+            Tab::Roles => {
+                if app.role_draft.is_some() {
+                    draw_role_editor(frame, rows[2], app);
+                } else if app.template_picker.is_some() {
+                    draw_template_picker(frame, rows[2], app);
+                } else if app.import_modal.is_some() {
+                    draw_import_modal(frame, rows[2], app);
+                } else {
+                    draw_roles(frame, rows[2], app);
+                }
             }
+            Tab::Run => draw_run(frame, rows[2], app),
+            Tab::History => draw_history(frame, rows[2], app),
         }
-        Tab::Run => draw_run(frame, rows[2], app),
-        Tab::History => draw_history(frame, rows[2], app),
     }
     draw_footer(frame, rows[3], app);
 }
@@ -150,37 +155,41 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
     if area.width == 0 {
         return;
     }
-    let hints = match app.tab {
-        Tab::Backends => {
-            "↑↓ select · r re-detect · Enter use backend · F1-F4 tabs · q quit"
-        }
-        Tab::Roles => {
-            if app.role_draft.is_some() {
-                "Tab/↑↓ field · Ctrl+A select all · Ctrl+W/Bksp word · Ctrl+D clear · Ctrl+S save · Esc cancel"
-            } else if app.template_picker.is_some() {
-                "↑↓ select · ←→ backend · a add now · Enter edit & save · Tab preview · Esc close"
-            } else if app.import_modal.is_some() {
-                "Tab section · Enter scan/edit · ←→ backend · a import one · A import all · Esc close"
-            } else if app.confirm_delete.is_some() {
-                "d confirm delete · Esc cancel"
-            } else {
-                "n new · t templates · i import .md · e edit · d delete · Enter use role · Tab detail · q quit"
+    let hints = if app.session_picker.is_some() {
+        "↑↓ select · ←→ IDE filter · Enter attach clean context · R raw log · r refresh · Tab preview · Esc close"
+    } else {
+        match app.tab {
+            Tab::Backends => {
+                "↑↓ select · r re-detect · Enter use backend · Ctrl+G attach IDE session · F1-F4 tabs · q quit"
             }
-        }
-        Tab::Run => {
-            if app.file_picker.is_some() {
-                "↑↓ select file/image · Enter/Tab insert · type to filter · Esc close"
-            } else if matches!(
-                app.run_focus,
-                RunFocus::Field(FieldId::Files | FieldId::Prompt)
-            ) {
-                "@ pick file · drag & drop file/image · Alt+V/Ctrl+V paste image · Ctrl+R run · Ctrl+Q quit"
-            } else {
-                "Tab/↑↓ field · Ctrl+A all · Ctrl+W/Bksp word · Ctrl+D clear · Ctrl+R run · Ctrl+X cancel · Ctrl+Q quit"
+            Tab::Roles => {
+                if app.role_draft.is_some() {
+                    "Tab/↑↓ field · Ctrl+A select all · Ctrl+W/Bksp word · Ctrl+D clear · Ctrl+S save · Esc cancel"
+                } else if app.template_picker.is_some() {
+                    "↑↓ select · ←→ backend · a add now · Enter edit & save · Tab preview · Esc close"
+                } else if app.import_modal.is_some() {
+                    "Tab section · Enter scan/edit · ←→ backend · a import one · A import all · Esc close"
+                } else if app.confirm_delete.is_some() {
+                    "d confirm delete · Esc cancel"
+                } else {
+                    "n new · t templates · i import .md · e edit · d delete · Ctrl+G IDE session · q quit"
+                }
             }
-        }
-        Tab::History => {
-            "↑↓ select · s continue session · w write file · Tab focus detail · q quit"
+            Tab::Run => {
+                if app.file_picker.is_some() {
+                    "↑↓ select file/image · Enter/Tab insert · type to filter · Esc close"
+                } else if matches!(
+                    app.run_focus,
+                    RunFocus::Field(FieldId::Files | FieldId::Prompt)
+                ) {
+                    "@ pick file · Ctrl+G IDE session · drag & drop · Alt+V/Ctrl+V image · Ctrl+R run"
+                } else {
+                    "Tab/↑↓ field · Ctrl+G IDE session · Ctrl+R run · Ctrl+X cancel · Ctrl+Q quit"
+                }
+            }
+            Tab::History => {
+                "↑↓ select · s continue session · w write file · Ctrl+G IDE session · Tab detail · q quit"
+            }
         }
     };
     let line = Line::from(Span::styled(
@@ -188,6 +197,149 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         Style::default().fg(DIM),
     ));
     frame.render_widget(Paragraph::new(line), area);
+}
+
+fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
+    let Some(picker) = app.session_picker.as_mut() else {
+        return;
+    };
+
+    let rows = Layout::vertical([Constraint::Length(3), Constraint::Min(6)]).split(area);
+
+    // Filter bar
+    let filter_block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Attach IDE Session Context (0 IDE credits · local parse & secret redaction) ")
+        .border_style(Style::default().fg(ACCENT));
+    let filter_inner = filter_block.inner(rows[0]);
+    frame.render_widget(filter_block, rows[0]);
+
+    let options: [(Option<IdeKind>, &str); 4] = [
+        (None, " All "),
+        (Some(IdeKind::Antigravity), " Antigravity "),
+        (Some(IdeKind::Claude), " Claude Code "),
+        (Some(IdeKind::Codex), " Codex "),
+    ];
+    let mut filter_spans = vec![Span::styled(" Filter (←/→): ", Style::default().fg(DIM))];
+    for (opt, label) in options {
+        let active = picker.filter == opt;
+        let style = if active {
+            Style::default()
+                .fg(Color::Black)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(DIM)
+        };
+        filter_spans.push(Span::styled(label, style));
+        filter_spans.push(Span::raw(" "));
+    }
+    filter_spans.push(Span::styled(
+        format!("  ({} sessions)", picker.filtered.len()),
+        Style::default().fg(DIM),
+    ));
+    frame.render_widget(Paragraph::new(Line::from(filter_spans)), filter_inner);
+
+    // Split: left session list, right clean context preview
+    let cols = Layout::horizontal([Constraint::Percentage(48), Constraint::Percentage(52)])
+        .split(rows[1]);
+
+    let list_block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Recent Sessions ")
+        .border_style(border_style(!picker.preview_focus));
+    let list_inner = list_block.inner(cols[0]);
+    frame.render_widget(list_block, cols[0]);
+
+    if list_inner.width > 0 && list_inner.height > 0 {
+        let visible = list_inner.height as usize;
+        picker.ensure_list_visible(visible);
+        let width = list_inner.width as usize;
+
+        let list_lines: Vec<Line> = if picker.filtered.is_empty() {
+            vec![Line::from(Span::styled(
+                " No local IDE sessions found. Press r to refresh or ←/→ to change filter.",
+                Style::default().fg(DIM),
+            ))]
+        } else {
+            picker
+                .filtered
+                .iter()
+                .enumerate()
+                .skip(picker.list_scroll)
+                .take(visible)
+                .filter_map(|(row_i, &sess_idx)| {
+                    let s = picker.all_sessions.get(sess_idx)?;
+                    let selected = row_i == picker.selected;
+                    let prefix = if selected { "▸ " } else { "  " };
+                    let age = format_relative_age(s.modified_unix);
+                    let tag = match s.ide {
+                        IdeKind::Antigravity => "AGY",
+                        IdeKind::Claude => "CLD",
+                        IdeKind::Codex => "CDX",
+                    };
+                    let meta = format!("{prefix}[{tag}] {} {:>7}  ", s.short_id, age);
+                    let title_w = width.saturating_sub(meta.chars().count());
+                    let title = truncate_end(&s.title, title_w);
+                    let row_bg = if selected {
+                        Style::default().bg(SELECT_BG)
+                    } else {
+                        Style::default()
+                    };
+                    let tag_fg = match s.ide {
+                        IdeKind::Antigravity => ACCENT,
+                        IdeKind::Claude => WARN,
+                        IdeKind::Codex => OK,
+                    };
+                    Some(Line::from(vec![
+                        Span::styled(prefix, row_bg.fg(ACCENT)),
+                        Span::styled(format!("[{tag}] "), row_bg.fg(tag_fg).add_modifier(Modifier::BOLD)),
+                        Span::styled(format!("{} ", s.short_id), row_bg.fg(Color::White)),
+                        Span::styled(format!("{age:>7}  "), row_bg.fg(DIM)),
+                        Span::styled(
+                            title,
+                            if selected {
+                                row_bg.fg(Color::White).add_modifier(Modifier::BOLD)
+                            } else {
+                                row_bg.fg(Color::Gray)
+                            },
+                        ),
+                    ]))
+                })
+                .collect()
+        };
+        frame.render_widget(Paragraph::new(list_lines), list_inner);
+    }
+
+    // Right: clean extracted context preview
+    let mut scroll = picker.preview_scroll;
+    let preview_lines: Vec<Line> = picker
+        .preview_text
+        .lines()
+        .map(|l| {
+            let style = if l.starts_with("## User") {
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+            } else if l.starts_with("## Assistant") {
+                Style::default().fg(OK).add_modifier(Modifier::BOLD)
+            } else if l.starts_with("# ") {
+                Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+            } else if l.starts_with("- ") || l == "---" {
+                Style::default().fg(DIM)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
+            Line::from(Span::styled(l.to_string(), style))
+        })
+        .collect();
+    render_scrollable(
+        frame,
+        cols[1],
+        " Clean Context Preview (Enter attach · R raw) ".to_string(),
+        preview_lines,
+        &mut scroll,
+        picker.preview_focus,
+    );
+    picker.preview_scroll = scroll;
 }
 
 // ----- Backends -------------------------------------------------------------
