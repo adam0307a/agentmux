@@ -2,16 +2,11 @@
 
 **Save your premium AI IDE credits.** Turn powerful manager environments (**Antigravity**, **Claude Desktop**, **Codex**, **Claude Code**, **Cursor**) into the **architect & lead coder**, while offloading simple and medium tasks to external coding CLI agents (**OpenCode**, **Kilo**, **Gemini CLI**, **Claude Code**, and **Codex**) through one single-binary Rust MCP server, CLI, and terminal UI.
 
-<p align="center">
-  <a href="https://github.com/adam0307a/agentmux/raw/main/docs/media/agentmux-promo.mp4">
-    <img src="docs/media/promo-poster.jpg" alt="Watch the agentmux 48-second promo video" width="100%" />
-  </a>
-  <br />
-  <sub>
-    Click the thumbnail above to watch the 48s promo video (<a href="docs/media/agentmux-promo.mp4"><code>docs/media/agentmux-promo.mp4</code></a> · 1080p with English voiceover).
-    Music: Sascha Ende, <a href="https://ende.app/en">ende.app</a> (CC BY 4.0).
-  </sub>
-</p>
+
+
+https://github.com/user-attachments/assets/ad7d42f1-98bb-4c5c-b5d9-1a0c66260a18
+
+
 
 ## The Core Idea: Manager IDE + Worker Subagents
 
