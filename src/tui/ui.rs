@@ -56,7 +56,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     draw_header(frame, rows[0], app);
     draw_tabs(frame, rows[1], app);
-    if app.skill_modal.is_some() {
+    if app.theme_modal.is_some() {
+        draw_theme_modal(frame, rows[2], app);
+    } else if app.skill_modal.is_some() {
         draw_skill_modal(frame, rows[2], app);
     } else if app.diff_modal.is_some() {
         draw_diff_modal(frame, rows[2], app);
@@ -235,7 +237,13 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         Block::default().style(Style::default().bg(th().bg_surface)),
         area,
     );
-    let pairs: &[(&str, &str)] = if app.skill_modal.is_some() {
+    let pairs: &[(&str, &str)] = if app.theme_modal.is_some() {
+        &[
+            ("↑↓/F7", "preview live"),
+            ("Enter", "apply & save"),
+            ("Esc", "cancel & revert"),
+        ]
+    } else if app.skill_modal.is_some() {
         &[
             ("↑↓", "select"),
             ("Enter/i", "install"),
@@ -862,6 +870,163 @@ fn backend_detail_lines(app: &App) -> Vec<Line<'static>> {
         )));
     }
     lines
+}
+
+fn draw_theme_modal(frame: &mut Frame, area: Rect, app: &mut App) {
+    let Some(modal) = app.theme_modal.as_mut() else {
+        return;
+    };
+    let preview_kind = ThemeKind::ALL
+        .get(modal.selected)
+        .copied()
+        .unwrap_or(app.theme);
+    let saved_original = modal.original;
+
+    let outer = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(th().border_focus))
+        .style(Style::default().bg(th().bg_canvas))
+        .title(Span::styled(
+            format!(
+                " Theme Picker ({} themes) — Live Preview (Enter save · Esc revert) ",
+                ThemeKind::ALL.len()
+            ),
+            Style::default()
+                .fg(th().accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner = outer.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(outer, area);
+    if inner.width < 12 || inner.height < 6 {
+        return;
+    }
+
+    let cols = Layout::horizontal([Constraint::Percentage(52), Constraint::Percentage(48)])
+        .split(inner);
+
+    let list_block = panel_block(
+        &format!(
+            " All Themes ({}/{}) ",
+            modal.selected + 1,
+            ThemeKind::ALL.len()
+        ),
+        true,
+    );
+    let list_inner = list_block.inner(cols[0]);
+    frame.render_widget(list_block, cols[0]);
+    app.hits.theme_list = Some(list_inner);
+
+    if list_inner.width > 4 && list_inner.height > 0 {
+        let visible = list_inner.height as usize;
+        if modal.selected < modal.list_scroll {
+            modal.list_scroll = modal.selected;
+        } else if modal.selected >= modal.list_scroll + visible {
+            modal.list_scroll = modal.selected + 1 - visible;
+        }
+        let w = list_inner.width as usize;
+        let list_lines: Vec<Line> = ThemeKind::ALL
+            .iter()
+            .enumerate()
+            .skip(modal.list_scroll)
+            .take(visible)
+            .map(|(i, &kind)| {
+                let p = kind.palette();
+                let selected = i == modal.selected;
+                let saved_tag = if kind == saved_original { " ✓" } else { "  " };
+                let pointer = if selected { "▸ " } else { "  " };
+                let bg_style = if selected {
+                    Style::default().bg(th().select_bg)
+                } else {
+                    Style::default().bg(th().bg_canvas)
+                };
+                let prefix_len = 2 + 2 + 8 + 1 + 19 + 1;
+                let tag_w = w.saturating_sub(prefix_len);
+                Line::from(vec![
+                    Span::styled(pointer, bg_style.fg(th().accent).add_modifier(Modifier::BOLD)),
+                    Span::styled(saved_tag, bg_style.fg(th().ok).add_modifier(Modifier::BOLD)),
+                    Span::styled("██", bg_style.fg(p.accent)),
+                    Span::styled("██", bg_style.fg(p.accent_alt)),
+                    Span::styled("██", bg_style.fg(p.ok)),
+                    Span::styled("██ ", bg_style.fg(p.warn)),
+                    Span::styled(
+                        format!("{:<19}", kind.display_name()),
+                        bg_style
+                            .fg(if selected { th().text } else { th().text_muted })
+                            .add_modifier(bold_if(selected)),
+                    ),
+                    Span::styled(
+                        truncate_end(kind.tagline(), tag_w),
+                        bg_style.fg(th().dim),
+                    ),
+                ])
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(list_lines), list_inner);
+    }
+
+    let preview_block = panel_block(
+        &format!(" Live Preview · {} ", preview_kind.display_name()),
+        false,
+    );
+    let preview_inner = preview_block.inner(cols[1]);
+    frame.render_widget(preview_block, cols[1]);
+    if preview_inner.width > 4 && preview_inner.height > 2 {
+        let mut plines = Vec::new();
+        plines.push(Line::from(""));
+        plines.extend(render_agentmux_logo(th().bg_canvas));
+        plines.push(Line::from(""));
+        plines.push(Line::from(vec![
+            Span::styled(
+                format!(" {} ", preview_kind.display_name()),
+                Style::default()
+                    .fg(th().ink_dark)
+                    .bg(th().accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  ", Style::default()),
+            Span::styled(preview_kind.tagline(), Style::default().fg(th().text_muted)),
+        ]));
+        plines.push(Line::from(""));
+        plines.push(Line::from(vec![
+            Span::styled(" Palette  ", Style::default().fg(th().dim)),
+            Span::styled(" ██ ", Style::default().fg(th().accent)),
+            Span::styled("Accent ", Style::default().fg(th().text_muted)),
+            Span::styled(" ██ ", Style::default().fg(th().accent_alt)),
+            Span::styled("Alt ", Style::default().fg(th().text_muted)),
+            Span::styled(" ██ ", Style::default().fg(th().accent_cyan)),
+            Span::styled("Cyan ", Style::default().fg(th().text_muted)),
+            Span::styled(" ██ ", Style::default().fg(th().ok)),
+            Span::styled("Ok ", Style::default().fg(th().text_muted)),
+            Span::styled(" ██ ", Style::default().fg(th().warn)),
+            Span::styled("Warn ", Style::default().fg(th().text_muted)),
+            Span::styled(" ██ ", Style::default().fg(th().err)),
+            Span::styled("Err", Style::default().fg(th().text_muted)),
+        ]));
+        plines.push(Line::from(""));
+        plines.push(Line::from(vec![
+            Span::styled(" ▶ ", Style::default().fg(th().accent).add_modifier(Modifier::BOLD)),
+            Span::styled("opencode · deepseek  ", Style::default().fg(th().text)),
+            Span::styled("✓ ready", Style::default().fg(th().ok)),
+        ]));
+        plines.push(Line::from(Span::styled(
+            "   ∴ thinking: inspecting pipeline & diff cleanly…",
+            Style::default().fg(th().dim).add_modifier(Modifier::ITALIC),
+        )));
+        plines.push(Line::from(Span::styled(
+            "   tool: read [completed] src/tui/theme.rs",
+            Style::default().fg(th().warn),
+        )));
+        plines.push(Line::from(""));
+        plines.push(Line::from(vec![
+            Span::styled(" Enter ", Style::default().fg(th().ink_dark).bg(th().ok).add_modifier(Modifier::BOLD)),
+            Span::styled(" apply & save   ", Style::default().fg(th().text_muted)),
+            Span::styled(" Esc ", Style::default().fg(th().ink_dark).bg(th().accent_alt).add_modifier(Modifier::BOLD)),
+            Span::styled(" cancel & revert", Style::default().fg(th().text_muted)),
+        ]));
+        frame.render_widget(Paragraph::new(plines), preview_inner);
+    }
 }
 
 fn draw_skill_modal(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -2852,5 +3017,17 @@ mod tests {
         // Any keypress clears the active highlight cleanly.
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.selection.is_none());
+    }
+
+    #[test]
+    fn theme_modal_renders_all_themes_and_preview() {
+        let mut app = test_app();
+        app.open_theme_modal();
+        let text = render(&mut app, 130, 40);
+        assert!(text.contains("Theme Picker (12 themes)"));
+        assert!(text.contains("Tokyo Night"));
+        assert!(text.contains("Dracula Vivid"));
+        assert!(text.contains("Matrix Phosphor"));
+        assert!(text.contains("Live Preview"));
     }
 }

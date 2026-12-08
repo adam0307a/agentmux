@@ -184,9 +184,9 @@ pub struct SkillTargetInfo {
     pub skill_path: PathBuf,
 }
 
-/// Normalize CRLF to LF so line-ending differences never mark an installed skill outdated.
+/// Normalize CRLF/CR to LF so line-ending differences never mark an installed skill outdated.
 fn normalize_eol(s: &str) -> String {
-    s.replace("\r\n", "\n")
+    s.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 /// Inspect a `SKILL.md` path and return whether it matches the embedded binary copy.
@@ -309,7 +309,7 @@ mod tests {
         assert_eq!(status_for_path(&claude.skill_path), SkillInstallStatus::Installed);
 
         // CRLF variant still counts as up-to-date.
-        let crlf = EMBEDDED_SKILL_MD.replace('\n', "\r\n");
+        let crlf = EMBEDDED_SKILL_MD.replace("\r\n", "\n").replace('\n', "\r\n");
         std::fs::write(&claude.skill_path, crlf).unwrap();
         assert_eq!(status_for_path(&claude.skill_path), SkillInstallStatus::Installed);
 

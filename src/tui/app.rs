@@ -804,7 +804,16 @@ pub struct HitAreas {
     pub diff_view: Option<Rect>,
     pub skill_list: Option<Rect>,
     pub skill_preview: Option<Rect>,
+    pub theme_list: Option<Rect>,
     pub selectable_panes: Vec<Rect>,
+}
+
+/// Interactive `F7` / `Ctrl+T` theme picker that live-previews on navigation and commits only on `Enter`.
+#[derive(Debug, Clone)]
+pub struct ThemeModal {
+    pub original: ThemeKind,
+    pub selected: usize,
+    pub list_scroll: usize,
 }
 
 /// Interactive skill manager modal opened from `F1 Backends` (`s`).
@@ -829,6 +838,7 @@ pub struct App {
     pub deepseek_default_model: Option<String>,
     pub skill_targets: Vec<SkillTargetInfo>,
     pub skill_modal: Option<SkillModal>,
+    pub theme_modal: Option<ThemeModal>,
 
     pub roles: Vec<(String, AgentRoleConfig)>,
     pub role_sel: usize,
@@ -922,6 +932,7 @@ impl App {
             deepseek_default_model: crate::backends::deepseek::detect_active_model_label(),
             skill_targets,
             skill_modal: None,
+            theme_modal: None,
             roles,
             role_sel: 0,
             roles_detail_focus: false,
@@ -1176,21 +1187,111 @@ impl App {
         self.tick = self.tick.wrapping_add(1);
     }
 
-    /// Cycle active TUI theme (`forward` = next, `false` = previous) and persist it.
-    pub fn cycle_theme(&mut self, forward: bool) {
-        self.theme = self.theme.cycle(forward);
-        if !cfg!(test) {
-            super::theme::save_theme(self.theme);
-        }
+    /// Open the live-preview theme picker (does not persist until `Enter`).
+    pub fn open_theme_modal(&mut self) {
+        let selected = ThemeKind::ALL
+            .iter()
+            .position(|&t| t == self.theme)
+            .unwrap_or(0);
+        self.theme_modal = Some(ThemeModal {
+            original: self.theme,
+            selected,
+            list_scroll: 0,
+        });
         self.set_status(
             format!(
-                "Theme: {} ({}/{})",
-                self.theme.display_name(),
-                self.theme.index_1_based(),
+                "Theme picker ({}) — ↑↓/F7 preview, Enter save, Esc revert.",
+                self.theme.display_name()
+            ),
+            MsgKind::Info,
+        );
+    }
+
+    /// Move selection inside the open theme picker and apply live preview without saving.
+    fn step_theme_modal(&mut self, delta: i32) {
+        let Some(modal) = self.theme_modal.as_mut() else {
+            return;
+        };
+        let len = ThemeKind::ALL.len() as i32;
+        let next = (modal.selected as i32 + delta).rem_euclid(len) as usize;
+        modal.selected = next;
+        let preview = ThemeKind::ALL[next];
+        self.theme = preview;
+        self.set_status(
+            format!(
+                "Preview: {} ({}/{}) — Enter to save, Esc to revert.",
+                preview.display_name(),
+                next + 1,
                 ThemeKind::ALL.len()
             ),
             MsgKind::Info,
         );
+    }
+
+    fn select_theme_modal_index(&mut self, idx: usize) {
+        if idx >= ThemeKind::ALL.len() {
+            return;
+        }
+        if let Some(modal) = self.theme_modal.as_mut() {
+            modal.selected = idx;
+            let preview = ThemeKind::ALL[idx];
+            self.theme = preview;
+            self.set_status(
+                format!(
+                    "Preview: {} ({}/{}) — Enter to save, Esc to revert.",
+                    preview.display_name(),
+                    idx + 1,
+                    ThemeKind::ALL.len()
+                ),
+                MsgKind::Info,
+            );
+        }
+    }
+
+    fn commit_theme_modal(&mut self) {
+        if let Some(modal) = self.theme_modal.take() {
+            let chosen = ThemeKind::ALL[modal.selected];
+            self.theme = chosen;
+            if !cfg!(test) {
+                super::theme::save_theme(chosen);
+            }
+            self.set_status(
+                format!(
+                    "Theme saved: {} ({}/{}).",
+                    chosen.display_name(),
+                    chosen.index_1_based(),
+                    ThemeKind::ALL.len()
+                ),
+                MsgKind::Ok,
+            );
+        }
+    }
+
+    fn cancel_theme_modal(&mut self) {
+        if let Some(modal) = self.theme_modal.take() {
+            self.theme = modal.original;
+            self.set_status(
+                format!("Theme unchanged: {}.", modal.original.display_name()),
+                MsgKind::Info,
+            );
+        }
+    }
+
+    fn handle_theme_modal_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        match key.code {
+            KeyCode::Enter => self.commit_theme_modal(),
+            KeyCode::Esc | KeyCode::Char('q') => self.cancel_theme_modal(),
+            KeyCode::Up | KeyCode::Char('k') => self.step_theme_modal(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.step_theme_modal(1),
+            KeyCode::Home => self.select_theme_modal_index(0),
+            KeyCode::End => self.select_theme_modal_index(ThemeKind::ALL.len() - 1),
+            KeyCode::F(7) if shift => self.step_theme_modal(-1),
+            KeyCode::F(7) => self.step_theme_modal(1),
+            KeyCode::Char('t' | 'T') if ctrl => self.step_theme_modal(1),
+            _ => {}
+        }
     }
 
     pub fn quit(&mut self) {
@@ -1330,7 +1431,11 @@ impl App {
                     return;
                 }
                 KeyCode::Char('t') | KeyCode::Char('T') => {
-                    self.cycle_theme(true);
+                    if self.theme_modal.is_some() {
+                        self.step_theme_modal(1);
+                    } else {
+                        self.open_theme_modal();
+                    }
                     return;
                 }
                 KeyCode::Char('n') | KeyCode::Char('N')
@@ -1363,9 +1468,13 @@ impl App {
             return;
         }
 
+        if self.theme_modal.is_some() {
+            self.handle_theme_modal_key(key);
+            return;
+        }
+
         if !ctrl && !alt && key.code == KeyCode::F(7) {
-            let forward = !key.modifiers.contains(KeyModifiers::SHIFT);
-            self.cycle_theme(forward);
+            self.open_theme_modal();
             return;
         }
 
@@ -2098,6 +2207,19 @@ impl App {
 
         // Handle clicks inside modals, pickers, and drag-to-select panes.
         if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+            if let Some(modal) = self.theme_modal.as_ref() {
+                if let Some(rect) = self.hits.theme_list
+                    && inside(Some(rect))
+                {
+                    let row_offset = (mouse.row - rect.y) as usize;
+                    let idx = modal.list_scroll + row_offset;
+                    if idx < ThemeKind::ALL.len() {
+                        self.select_theme_modal_index(idx);
+                    }
+                }
+                self.selection = None;
+                return;
+            }
             if let Some(modal) = self.skill_modal.as_mut() {
                 if let Some(rect) = self.hits.skill_list
                     && inside(Some(rect))
@@ -2178,6 +2300,11 @@ impl App {
         };
         self.selection = None;
         let delta: i32 = if up { -3 } else { 3 };
+
+        if self.theme_modal.is_some() {
+            self.step_theme_modal(if up { -1 } else { 1 });
+            return;
+        }
 
         if let Some(modal) = self.skill_modal.as_mut() {
             if inside(self.hits.skill_preview) {
@@ -4279,14 +4406,33 @@ mod tests {
         let mut app = test_app();
         assert_eq!(app.theme, ThemeKind::TokyoNight);
 
+        // First F7 opens the picker on the current theme without changing/committing yet.
         app.handle_key(key(KeyCode::F(7)));
+        assert!(app.theme_modal.is_some());
+        assert_eq!(app.theme, ThemeKind::TokyoNight);
+
+        // Navigating updates live preview without losing original until Enter or Esc.
+        app.handle_key(key(KeyCode::Down));
         assert_eq!(app.theme, ThemeKind::CatppuccinMocha);
-
-        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        app.handle_key(key(KeyCode::F(7)));
         assert_eq!(app.theme, ThemeKind::GruvboxWarm);
-
         app.handle_key(KeyEvent::new(KeyCode::F(7), KeyModifiers::SHIFT));
         assert_eq!(app.theme, ThemeKind::CatppuccinMocha);
+
+        // Esc reverts back to original theme and closes modal.
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.theme_modal.is_none());
+        assert_eq!(app.theme, ThemeKind::TokyoNight);
+
+        // Ctrl+T opens picker -> preview Matrix Phosphor via Up -> Enter saves & closes.
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        app.handle_key(key(KeyCode::Up)); // wraps to MonokaiPro
+        app.handle_key(key(KeyCode::Up)); // MatrixPhosphor
+        assert_eq!(app.theme, ThemeKind::MatrixPhosphor);
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.theme_modal.is_none());
+        assert_eq!(app.theme, ThemeKind::MatrixPhosphor);
+        assert!(app.status.as_ref().unwrap().text.contains("Theme saved"));
     }
 
     #[test]

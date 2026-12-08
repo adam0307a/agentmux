@@ -17,17 +17,29 @@ pub enum ThemeKind {
     NordFrost,
     CyberpunkObsidian,
     RosePineMoon,
+    DraculaVivid,
+    KanagawaWave,
+    EverforestDark,
+    SolarizedMidnight,
+    MatrixPhosphor,
+    MonokaiPro,
 }
 
 impl ThemeKind {
     /// Ordered list of all selectable themes.
-    pub const ALL: [ThemeKind; 6] = [
+    pub const ALL: [ThemeKind; 12] = [
         ThemeKind::TokyoNight,
         ThemeKind::CatppuccinMocha,
         ThemeKind::GruvboxWarm,
         ThemeKind::NordFrost,
         ThemeKind::CyberpunkObsidian,
         ThemeKind::RosePineMoon,
+        ThemeKind::DraculaVivid,
+        ThemeKind::KanagawaWave,
+        ThemeKind::EverforestDark,
+        ThemeKind::SolarizedMidnight,
+        ThemeKind::MatrixPhosphor,
+        ThemeKind::MonokaiPro,
     ];
 
     /// Short human-readable label displayed in the header and status bar.
@@ -39,6 +51,30 @@ impl ThemeKind {
             ThemeKind::NordFrost => "Nord Frost",
             ThemeKind::CyberpunkObsidian => "Cyberpunk Obsidian",
             ThemeKind::RosePineMoon => "Rose Pine Moon",
+            ThemeKind::DraculaVivid => "Dracula Vivid",
+            ThemeKind::KanagawaWave => "Kanagawa Wave",
+            ThemeKind::EverforestDark => "Everforest Dark",
+            ThemeKind::SolarizedMidnight => "Solarized Midnight",
+            ThemeKind::MatrixPhosphor => "Matrix Phosphor",
+            ThemeKind::MonokaiPro => "Monokai Pro",
+        }
+    }
+
+    /// Crisp 1-line description shown inside the interactive Theme Picker.
+    pub fn tagline(self) -> &'static str {
+        match self {
+            ThemeKind::TokyoNight => "Midnight indigo + electric blue & violet",
+            ThemeKind::CatppuccinMocha => "Soft dark mocha + pastel lavender & sky",
+            ThemeKind::GruvboxWarm => "Retro charcoal + amber orange & warm gold",
+            ThemeKind::NordFrost => "Arctic slate + glacier cyan & muted sage",
+            ThemeKind::CyberpunkObsidian => "Deep obsidian + neon cyan & hot magenta",
+            ThemeKind::RosePineMoon => "Twilight plum + rose gold & misty iris",
+            ThemeKind::DraculaVivid => "Vampire slate + vivid purple & mint green",
+            ThemeKind::KanagawaWave => "Sumi ink + Edo wave blue & sakura blossom",
+            ThemeKind::EverforestDark => "Deep pine forest + mossy green & warm sand",
+            ThemeKind::SolarizedMidnight => "Abyssal ocean teal + crisp cyan & solar gold",
+            ThemeKind::MatrixPhosphor => "Pitch-black terminal + CRT phosphor emerald",
+            ThemeKind::MonokaiPro => "Warm graphite + coral pink, sun gold & mint",
         }
     }
 
@@ -51,6 +87,12 @@ impl ThemeKind {
             ThemeKind::NordFrost => "nord-frost",
             ThemeKind::CyberpunkObsidian => "cyberpunk-obsidian",
             ThemeKind::RosePineMoon => "rose-pine-moon",
+            ThemeKind::DraculaVivid => "dracula-vivid",
+            ThemeKind::KanagawaWave => "kanagawa-wave",
+            ThemeKind::EverforestDark => "everforest-dark",
+            ThemeKind::SolarizedMidnight => "solarized-midnight",
+            ThemeKind::MatrixPhosphor => "matrix-phosphor",
+            ThemeKind::MonokaiPro => "monokai-pro",
         }
     }
 
@@ -72,6 +114,7 @@ impl ThemeKind {
     }
 
     /// Cycles to the next (`forward == true`) or previous (`forward == false`) theme.
+    #[cfg(test)]
     pub fn cycle(self, forward: bool) -> Self {
         let len = Self::ALL.len();
         let idx = Self::ALL.iter().position(|&t| t == self).unwrap_or(0);
@@ -218,6 +261,138 @@ impl ThemeKind {
                 logo_mux: Color::Rgb(196, 167, 231),
                 logo_mux_sh: Color::Rgb(96, 80, 118),
             },
+            ThemeKind::DraculaVivid => Theme {
+                bg_canvas: Color::Rgb(40, 42, 54),
+                bg_surface: Color::Rgb(29, 31, 41),
+                bg_elevated: Color::Rgb(52, 55, 70),
+                border_dim: Color::Rgb(68, 71, 90),
+                border_focus: Color::Rgb(189, 147, 249),
+                accent: Color::Rgb(189, 147, 249),
+                accent_alt: Color::Rgb(255, 121, 198),
+                accent_cyan: Color::Rgb(139, 233, 253),
+                text: Color::Rgb(248, 248, 242),
+                text_muted: Color::Rgb(189, 195, 215),
+                dim: Color::Rgb(98, 114, 164),
+                ok: Color::Rgb(80, 250, 123),
+                warn: Color::Rgb(241, 250, 140),
+                err: Color::Rgb(255, 85, 85),
+                select_bg: Color::Rgb(68, 71, 90),
+                ink_dark: Color::Rgb(25, 26, 35),
+                logo_agent: Color::Rgb(189, 147, 249),
+                logo_agent_sh: Color::Rgb(92, 68, 130),
+                logo_mux: Color::Rgb(255, 121, 198),
+                logo_mux_sh: Color::Rgb(126, 54, 96),
+            },
+            ThemeKind::KanagawaWave => Theme {
+                bg_canvas: Color::Rgb(31, 31, 40),
+                bg_surface: Color::Rgb(22, 22, 29),
+                bg_elevated: Color::Rgb(42, 42, 55),
+                border_dim: Color::Rgb(54, 54, 70),
+                border_focus: Color::Rgb(126, 156, 216),
+                accent: Color::Rgb(126, 156, 216),
+                accent_alt: Color::Rgb(149, 127, 184),
+                accent_cyan: Color::Rgb(127, 180, 202),
+                text: Color::Rgb(220, 215, 186),
+                text_muted: Color::Rgb(166, 166, 156),
+                dim: Color::Rgb(114, 113, 105),
+                ok: Color::Rgb(152, 187, 108),
+                warn: Color::Rgb(230, 195, 132),
+                err: Color::Rgb(228, 104, 118),
+                select_bg: Color::Rgb(45, 79, 103),
+                ink_dark: Color::Rgb(22, 22, 29),
+                logo_agent: Color::Rgb(126, 156, 216),
+                logo_agent_sh: Color::Rgb(58, 74, 108),
+                logo_mux: Color::Rgb(210, 126, 153),
+                logo_mux_sh: Color::Rgb(104, 62, 76),
+            },
+            ThemeKind::EverforestDark => Theme {
+                bg_canvas: Color::Rgb(45, 53, 59),
+                bg_surface: Color::Rgb(35, 42, 46),
+                bg_elevated: Color::Rgb(55, 65, 69),
+                border_dim: Color::Rgb(79, 88, 88),
+                border_focus: Color::Rgb(167, 192, 128),
+                accent: Color::Rgb(167, 192, 128),
+                accent_alt: Color::Rgb(131, 192, 146),
+                accent_cyan: Color::Rgb(127, 187, 179),
+                text: Color::Rgb(211, 198, 170),
+                text_muted: Color::Rgb(157, 169, 160),
+                dim: Color::Rgb(122, 132, 120),
+                ok: Color::Rgb(167, 192, 128),
+                warn: Color::Rgb(219, 188, 127),
+                err: Color::Rgb(230, 126, 128),
+                select_bg: Color::Rgb(66, 80, 71),
+                ink_dark: Color::Rgb(35, 42, 46),
+                logo_agent: Color::Rgb(167, 192, 128),
+                logo_agent_sh: Color::Rgb(80, 96, 62),
+                logo_mux: Color::Rgb(131, 192, 146),
+                logo_mux_sh: Color::Rgb(62, 94, 72),
+            },
+            ThemeKind::SolarizedMidnight => Theme {
+                bg_canvas: Color::Rgb(0, 43, 54),
+                bg_surface: Color::Rgb(0, 32, 41),
+                bg_elevated: Color::Rgb(7, 54, 66),
+                border_dim: Color::Rgb(36, 78, 90),
+                border_focus: Color::Rgb(38, 139, 210),
+                accent: Color::Rgb(38, 139, 210),
+                accent_alt: Color::Rgb(108, 113, 196),
+                accent_cyan: Color::Rgb(42, 161, 152),
+                text: Color::Rgb(238, 232, 213),
+                text_muted: Color::Rgb(147, 161, 161),
+                dim: Color::Rgb(88, 110, 117),
+                ok: Color::Rgb(133, 153, 0),
+                warn: Color::Rgb(181, 137, 0),
+                err: Color::Rgb(220, 50, 47),
+                select_bg: Color::Rgb(12, 74, 90),
+                ink_dark: Color::Rgb(0, 32, 41),
+                logo_agent: Color::Rgb(42, 161, 152),
+                logo_agent_sh: Color::Rgb(18, 78, 76),
+                logo_mux: Color::Rgb(38, 139, 210),
+                logo_mux_sh: Color::Rgb(18, 68, 104),
+            },
+            ThemeKind::MatrixPhosphor => Theme {
+                bg_canvas: Color::Rgb(8, 14, 10),
+                bg_surface: Color::Rgb(4, 8, 5),
+                bg_elevated: Color::Rgb(14, 26, 18),
+                border_dim: Color::Rgb(24, 66, 36),
+                border_focus: Color::Rgb(0, 230, 118),
+                accent: Color::Rgb(0, 230, 118),
+                accent_alt: Color::Rgb(118, 255, 3),
+                accent_cyan: Color::Rgb(105, 240, 174),
+                text: Color::Rgb(200, 247, 212),
+                text_muted: Color::Rgb(108, 176, 130),
+                dim: Color::Rgb(54, 108, 70),
+                ok: Color::Rgb(0, 230, 118),
+                warn: Color::Rgb(178, 255, 89),
+                err: Color::Rgb(255, 92, 92),
+                select_bg: Color::Rgb(16, 46, 26),
+                ink_dark: Color::Rgb(4, 8, 5),
+                logo_agent: Color::Rgb(0, 230, 118),
+                logo_agent_sh: Color::Rgb(0, 96, 48),
+                logo_mux: Color::Rgb(118, 255, 3),
+                logo_mux_sh: Color::Rgb(52, 112, 8),
+            },
+            ThemeKind::MonokaiPro => Theme {
+                bg_canvas: Color::Rgb(45, 42, 46),
+                bg_surface: Color::Rgb(34, 31, 34),
+                bg_elevated: Color::Rgb(58, 54, 59),
+                border_dim: Color::Rgb(91, 89, 92),
+                border_focus: Color::Rgb(255, 216, 102),
+                accent: Color::Rgb(255, 216, 102),
+                accent_alt: Color::Rgb(255, 97, 136),
+                accent_cyan: Color::Rgb(120, 220, 232),
+                text: Color::Rgb(252, 252, 250),
+                text_muted: Color::Rgb(193, 192, 192),
+                dim: Color::Rgb(114, 112, 114),
+                ok: Color::Rgb(169, 220, 118),
+                warn: Color::Rgb(252, 152, 103),
+                err: Color::Rgb(255, 97, 136),
+                select_bg: Color::Rgb(64, 62, 65),
+                ink_dark: Color::Rgb(34, 31, 34),
+                logo_agent: Color::Rgb(255, 97, 136),
+                logo_agent_sh: Color::Rgb(122, 46, 66),
+                logo_mux: Color::Rgb(255, 216, 102),
+                logo_mux_sh: Color::Rgb(124, 104, 48),
+            },
         }
     }
 }
@@ -309,9 +484,11 @@ mod tests {
             cur = cur.cycle(true);
         }
         assert_eq!(cur, ThemeKind::TokyoNight);
-        assert_eq!(visited.len(), 6);
-        assert_eq!(ThemeKind::TokyoNight.cycle(false), ThemeKind::RosePineMoon);
+        assert_eq!(visited.len(), 12);
+        assert_eq!(ThemeKind::TokyoNight.cycle(false), ThemeKind::MonokaiPro);
         assert_eq!(ThemeKind::from_slug("unknown-theme"), None);
+        assert_eq!(ThemeKind::from_slug("dracula-vivid"), Some(ThemeKind::DraculaVivid));
+        assert_eq!(ThemeKind::from_slug("matrix phosphor"), Some(ThemeKind::MatrixPhosphor));
     }
 
     #[test]

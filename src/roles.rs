@@ -303,10 +303,13 @@ pub fn parse_markdown_role(
     let normalized = clean.replace("\r\n", "\n").replace('\r', "\n");
     let (frontmatter, body) = split_frontmatter(&normalized);
 
-    let file_stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "imported-role".to_string());
+    let raw_name_owned = path.to_string_lossy();
+    let filename = raw_name_owned.rsplit(['/', '\\']).next().unwrap_or("");
+    let file_stem = match filename.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem.to_string(),
+        _ if !filename.is_empty() => filename.to_string(),
+        _ => "imported-role".to_string(),
+    };
 
     let raw_name = frontmatter
         .get("name")
