@@ -101,12 +101,12 @@ fn draw_tabs(frame: &mut Frame, area: Rect, app: &App) {
     if area.width == 0 {
         return;
     }
-    let cols = Layout::horizontal([Constraint::Min(30), Constraint::Percentage(55)]).split(area);
+    let cols = Layout::horizontal([Constraint::Min(44), Constraint::Percentage(50)]).split(area);
 
     let mut spans = Vec::new();
     for (i, tab) in Tab::all().iter().enumerate() {
         let active = *tab == app.tab;
-        let label = format!(" {} {} ", i + 1, tab.title());
+        let label = format!(" F{} {} ", i + 1, tab.title());
         let style = if active {
             Style::default()
                 .fg(Color::Black)
