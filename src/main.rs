@@ -271,6 +271,7 @@ async fn main() -> Result<()> {
                     Some(crate::tui::StartupAttach {
                         ide_label: found.ide.label().to_string(),
                         short_id: found.short_id,
+                        title: found.title,
                         context_file: ctx_path,
                         cwd: cwd.or_else(|| found.cwd.map(PathBuf::from)),
                     })
@@ -278,6 +279,7 @@ async fn main() -> Result<()> {
                     cwd.map(|c| crate::tui::StartupAttach {
                         ide_label: String::new(),
                         short_id: String::new(),
+                        title: String::new(),
                         context_file: PathBuf::new(),
                         cwd: Some(c),
                     })
@@ -314,6 +316,7 @@ async fn main() -> Result<()> {
                 let initial = crate::tui::StartupAttach {
                     ide_label: found.ide.label().to_string(),
                     short_id: found.short_id,
+                    title: found.title,
                     context_file: ctx_path,
                     cwd: cwd.or_else(|| found.cwd.map(PathBuf::from)),
                 };

@@ -156,7 +156,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
     let hints = if app.session_picker.is_some() {
-        "↑↓ select · ←→ IDE filter · Enter attach clean context · R raw log · r refresh · Tab preview · Esc close"
+        "Type to search · ↑↓ select · F2/Alt+←→ IDE filter · Enter attach · Alt+Enter raw · Ctrl+R refresh · Tab preview · Esc clear/close"
     } else {
         match app.tab {
             Tab::Backends => {
@@ -204,9 +204,9 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
         return;
     };
 
-    let rows = Layout::vertical([Constraint::Length(3), Constraint::Min(6)]).split(area);
+    let rows = Layout::vertical([Constraint::Length(4), Constraint::Min(6)]).split(area);
 
-    // Filter bar
+    // Top bar: IDE filter pills + live search input
     let filter_block = Block::default()
         .borders(Borders::ALL)
         .title(" Attach IDE Session Context (0 IDE credits · local parse & secret redaction) ")
@@ -214,13 +214,16 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
     let filter_inner = filter_block.inner(rows[0]);
     frame.render_widget(filter_block, rows[0]);
 
+    let top_rows =
+        Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(filter_inner);
+
     let options: [(Option<IdeKind>, &str); 4] = [
         (None, " All "),
         (Some(IdeKind::Antigravity), " Antigravity "),
         (Some(IdeKind::Claude), " Claude Code "),
         (Some(IdeKind::Codex), " Codex "),
     ];
-    let mut filter_spans = vec![Span::styled(" Filter (←/→): ", Style::default().fg(DIM))];
+    let mut filter_spans = vec![Span::styled(" Filter (F2 / Alt+←→): ", Style::default().fg(DIM))];
     for (opt, label) in options {
         let active = picker.filter == opt;
         let style = if active {
@@ -235,10 +238,19 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
         filter_spans.push(Span::raw(" "));
     }
     filter_spans.push(Span::styled(
-        format!("  ({} sessions)", picker.filtered.len()),
+        format!("  ({}/{})", picker.filtered.len(), picker.all_sessions.len()),
         Style::default().fg(DIM),
     ));
-    frame.render_widget(Paragraph::new(Line::from(filter_spans)), filter_inner);
+    frame.render_widget(Paragraph::new(Line::from(filter_spans)), top_rows[0]);
+
+    // Live search bar
+    render_text_row(
+        frame,
+        top_rows[1],
+        " Search",
+        &picker.search,
+        !picker.preview_focus,
+    );
 
     // Split: left session list, right clean context preview
     let cols = Layout::horizontal([Constraint::Percentage(48), Constraint::Percentage(52)])
@@ -997,7 +1009,7 @@ fn draw_file_picker(frame: &mut Frame, area: Rect, app: &mut App) {
     };
     let top_y = match target {
         PickerTarget::Files => area.y.saturating_add(7),
-        PickerTarget::Prompt { .. } => area.y.saturating_add(9),
+        PickerTarget::Prompt { .. } => area.y.saturating_add(10),
     };
     let avail_h = area.bottom().saturating_sub(top_y);
     if avail_h < 3 || area.width < 20 {
@@ -1085,11 +1097,11 @@ fn draw_form(frame: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
 
-    let mut constraints = vec![Constraint::Length(1); 7];
+    let mut constraints = vec![Constraint::Length(1); 8];
     constraints.push(Constraint::Min(3));
     let rows = Layout::vertical(constraints).split(inner);
 
-    for (i, field) in FieldId::ALL.iter().take(7).enumerate() {
+    for (i, field) in FieldId::ALL.iter().take(8).enumerate() {
         let row = rows[i];
         if row.height == 0 {
             continue;
@@ -1098,6 +1110,8 @@ fn draw_form(frame: &mut Frame, area: Rect, app: &mut App) {
         if field.is_selector() {
             let value = selector_value(app, *field);
             render_selector_row(frame, row, field.label(), &value, focused);
+        } else if *field == FieldId::IdeContext {
+            render_ide_context_row(frame, row, field.label(), app.ide_context.as_ref(), focused);
         } else {
             let input = match field {
                 FieldId::Model => &app.model,
@@ -1110,7 +1124,40 @@ fn draw_form(frame: &mut Frame, area: Rect, app: &mut App) {
         }
     }
 
-    render_prompt(frame, rows[7], app);
+    render_prompt(frame, rows[8], app);
+}
+
+fn render_ide_context_row(
+    frame: &mut Frame,
+    row: Rect,
+    label: &str,
+    ctx: Option<&super::app::AttachedIdeContext>,
+    focused: bool,
+) {
+    let width = (row.width as usize).saturating_sub(LABEL_W);
+    let (text, style) = match ctx {
+        Some(c) => (
+            format!("[{}] {} · {}", c.ide_label, c.short_id, c.title),
+            if focused {
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(OK)
+            },
+        ),
+        None => (
+            "(none · Ctrl+G)".to_string(),
+            if focused {
+                Style::default().fg(ACCENT)
+            } else {
+                Style::default().fg(DIM)
+            },
+        ),
+    };
+    let line = Line::from(vec![
+        Span::styled(format!("{label:<LABEL_W$}"), label_style(focused)),
+        Span::styled(truncate_end(&text, width), style),
+    ]);
+    frame.render_widget(Paragraph::new(line).style(row_style(focused)), row);
 }
 
 fn selector_value(app: &App, field: FieldId) -> String {

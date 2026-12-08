@@ -70,11 +70,12 @@ pub enum FieldId {
     Cwd,
     Files,
     Session,
+    IdeContext,
     Prompt,
 }
 
 impl FieldId {
-    pub const ALL: [FieldId; 8] = [
+    pub const ALL: [FieldId; 9] = [
         FieldId::Role,
         FieldId::Backend,
         FieldId::Model,
@@ -82,6 +83,7 @@ impl FieldId {
         FieldId::Cwd,
         FieldId::Files,
         FieldId::Session,
+        FieldId::IdeContext,
         FieldId::Prompt,
     ];
 
@@ -94,6 +96,7 @@ impl FieldId {
             FieldId::Cwd => "Cwd",
             FieldId::Files => "Files",
             FieldId::Session => "Session",
+            FieldId::IdeContext => "IDE Ctx",
             FieldId::Prompt => "Prompt",
         }
     }
@@ -337,7 +340,7 @@ pub enum RunFocus {
 }
 
 impl RunFocus {
-    fn stops() -> [RunFocus; 10] {
+    fn stops() -> [RunFocus; 11] {
         [
             RunFocus::Field(FieldId::Role),
             RunFocus::Field(FieldId::Backend),
@@ -346,6 +349,7 @@ impl RunFocus {
             RunFocus::Field(FieldId::Cwd),
             RunFocus::Field(FieldId::Files),
             RunFocus::Field(FieldId::Session),
+            RunFocus::Field(FieldId::IdeContext),
             RunFocus::Field(FieldId::Prompt),
             RunFocus::Activity,
             RunFocus::Result,
@@ -491,10 +495,20 @@ impl FilePicker {
     }
 }
 
-/// Interactive `Ctrl+G` modal for picking a local Antigravity / Claude Code / Codex session.
+/// Attached local IDE session context shown in its own `IDE Ctx` row (keeping `Files` clean).
+#[derive(Debug, Clone)]
+pub struct AttachedIdeContext {
+    pub ide_label: String,
+    pub short_id: String,
+    pub title: String,
+    pub context_path: PathBuf,
+}
+
+/// Interactive `Ctrl+G` modal for searching & picking a local Antigravity / Claude Code / Codex session.
 #[derive(Debug, Clone)]
 pub struct SessionPicker {
     pub filter: Option<IdeKind>,
+    pub search: TextInput,
     pub all_sessions: Vec<IdeSession>,
     pub filtered: Vec<usize>,
     pub selected: usize,
@@ -507,9 +521,13 @@ pub struct SessionPicker {
 
 impl SessionPicker {
     pub fn open(filter: Option<IdeKind>) -> Self {
-        let all_sessions = discover_sessions(None, 80);
+        Self::from_sessions(filter, discover_sessions(None, 120))
+    }
+
+    pub fn from_sessions(filter: Option<IdeKind>, all_sessions: Vec<IdeSession>) -> Self {
         let mut picker = Self {
             filter,
+            search: TextInput::default(),
             all_sessions,
             filtered: Vec::new(),
             selected: 0,
@@ -524,7 +542,7 @@ impl SessionPicker {
     }
 
     pub fn refresh(&mut self) {
-        self.all_sessions = discover_sessions(None, 80);
+        self.all_sessions = discover_sessions(None, 120);
         self.preview_cache_id = None;
         self.rebuild_filtered();
     }
@@ -543,11 +561,29 @@ impl SessionPicker {
     }
 
     pub fn rebuild_filtered(&mut self) {
+        let q = self.search.value().trim().to_lowercase();
+        let terms: Vec<&str> = q.split_whitespace().collect();
         self.filtered = self
             .all_sessions
             .iter()
             .enumerate()
-            .filter(|(_, s)| self.filter.is_none_or(|f| s.ide == f))
+            .filter(|(_, s)| {
+                if !self.filter.is_none_or(|f| s.ide == f) {
+                    return false;
+                }
+                if terms.is_empty() {
+                    return true;
+                }
+                let hay = format!(
+                    "{} {} {} {} {}",
+                    s.title.to_lowercase(),
+                    s.id.to_lowercase(),
+                    s.ide.slug(),
+                    s.ide.label().to_lowercase(),
+                    s.cwd.as_deref().unwrap_or("").to_lowercase()
+                );
+                terms.iter().all(|t| hay.contains(t))
+            })
             .map(|(i, _)| i)
             .collect();
         self.selected = 0;
@@ -640,6 +676,7 @@ pub struct App {
     pub files: TextInput,
     pub file_picker: Option<FilePicker>,
     pub session_picker: Option<SessionPicker>,
+    pub ide_context: Option<AttachedIdeContext>,
     pub session: TextInput,
     pub prompt: TextArea,
     pub run_focus: RunFocus,
@@ -705,6 +742,7 @@ impl App {
             files: TextInput::default(),
             file_picker: None,
             session_picker: None,
+            ide_context: None,
             session: TextInput::default(),
             prompt: TextArea::default(),
             run_focus: RunFocus::Field(FieldId::Prompt),
@@ -733,17 +771,24 @@ impl App {
             self.cwd.set_value(&cwd.to_string_lossy());
         }
         if !attach.context_file.as_os_str().is_empty() {
-            let path = attach.context_file.to_string_lossy().replace('\\', "/");
-            self.attach_files(&[path]);
-            if !attach.ide_label.is_empty() {
-                self.set_status(
-                    format!(
-                        "Attached {} session {} (clean context, 0 IDE credits).",
-                        attach.ide_label, attach.short_id
-                    ),
-                    MsgKind::Ok,
-                );
-            }
+            let label = if attach.ide_label.is_empty() {
+                "IDE".to_string()
+            } else {
+                attach.ide_label.clone()
+            };
+            self.ide_context = Some(AttachedIdeContext {
+                ide_label: label.clone(),
+                short_id: attach.short_id.clone(),
+                title: attach.title,
+                context_path: attach.context_file,
+            });
+            self.set_status(
+                format!(
+                    "Attached {label} session {} (IDE Ctx · 0 IDE credits).",
+                    attach.short_id
+                ),
+                MsgKind::Ok,
+            );
         }
         self.tab = Tab::Run;
         self.run_focus = RunFocus::Field(FieldId::Prompt);
@@ -895,6 +940,11 @@ impl App {
         if text.is_empty() {
             return;
         }
+        if let Some(picker) = self.session_picker.as_mut() {
+            picker.search.insert_str(text);
+            picker.rebuild_filtered();
+            return;
+        }
         match self.tab {
             Tab::Roles => {
                 if let Some(draft) = self.role_draft.as_mut() {
@@ -957,8 +1007,11 @@ impl App {
     pub fn handle_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        // On Windows international/Turkish keyboards, AltGr sends CONTROL | ALT
+        // along with a printable character (such as `@`, `\`, `[`, `]`, `{`, `}`).
+        let is_altgr_char = ctrl && alt && matches!(key.code, KeyCode::Char(c) if !c.is_control());
 
-        if ctrl {
+        if ctrl && !alt {
             match key.code {
                 KeyCode::Char('q') | KeyCode::Char('Q') => {
                     self.quit();
@@ -972,7 +1025,7 @@ impl App {
                     }
                     return;
                 }
-                KeyCode::Char('r') | KeyCode::Char('R') => {
+                KeyCode::Char('r') | KeyCode::Char('R') if self.session_picker.is_none() => {
                     self.start_run();
                     return;
                 }
@@ -992,7 +1045,9 @@ impl App {
                     self.open_session_picker();
                     return;
                 }
-                KeyCode::Char('v') | KeyCode::Char('V') if self.tab == Tab::Run && self.session_picker.is_none() => {
+                KeyCode::Char('v') | KeyCode::Char('V')
+                    if self.tab == Tab::Run && self.session_picker.is_none() =>
+                {
                     self.paste_clipboard_image_or_text();
                     return;
                 }
@@ -1005,7 +1060,8 @@ impl App {
             return;
         }
 
-        if alt && !ctrl && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
+        if alt && !ctrl && !is_altgr_char
+            && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
             && self.tab == Tab::Run
         {
             self.paste_clipboard_image_or_text();
@@ -1484,6 +1540,27 @@ impl App {
             return;
         }
 
+        if field == FieldId::IdeContext {
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+            match key.code {
+                KeyCode::Enter | KeyCode::Char(' ') => self.open_session_picker(),
+                KeyCode::Backspace | KeyCode::Delete => {
+                    if self.ide_context.take().is_some() {
+                        self.set_status("IDE session context detached.", MsgKind::Info);
+                    }
+                }
+                KeyCode::Char('d' | 'D') if ctrl => {
+                    if self.ide_context.take().is_some() {
+                        self.set_status("IDE session context detached.", MsgKind::Info);
+                    }
+                }
+                KeyCode::Up => self.run_focus = self.run_focus.prev(),
+                KeyCode::Down => self.run_focus = self.run_focus.next(),
+                _ => {}
+            }
+            return;
+        }
+
         if matches!(field, FieldId::Files | FieldId::Prompt) && self.file_picker.is_some() {
             let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
             match key.code {
@@ -1645,18 +1722,28 @@ impl App {
             AttachRaw,
         }
         let mut action = Action::None;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
 
         if let Some(picker) = self.session_picker.as_mut() {
             match key.code {
-                KeyCode::Esc | KeyCode::Char('q') => action = Action::Close,
+                KeyCode::Esc => {
+                    if !picker.search.value().is_empty() {
+                        picker.search.clear();
+                        picker.rebuild_filtered();
+                    } else {
+                        action = Action::Close;
+                    }
+                }
                 KeyCode::Tab | KeyCode::BackTab => {
                     picker.preview_focus = !picker.preview_focus;
                 }
-                KeyCode::Left => picker.cycle_filter(-1),
-                KeyCode::Right | KeyCode::Char(' ') => picker.cycle_filter(1),
-                KeyCode::Char('r') => picker.refresh(),
+                KeyCode::F(2) => picker.cycle_filter(1),
+                KeyCode::Left if alt => picker.cycle_filter(-1),
+                KeyCode::Right if alt => picker.cycle_filter(1),
+                KeyCode::Char('r' | 'R') if ctrl => picker.refresh(),
+                KeyCode::Enter if alt => action = Action::AttachRaw,
                 KeyCode::Enter => action = Action::AttachClean,
-                KeyCode::Char('R') => action = Action::AttachRaw,
                 _ if picker.preview_focus => match key.code {
                     KeyCode::Up | KeyCode::Char('k') => {
                         picker.preview_scroll = picker.preview_scroll.saturating_sub(1);
@@ -1668,13 +1755,22 @@ impl App {
                     KeyCode::PageDown => picker.preview_scroll += 10,
                     KeyCode::Home => picker.preview_scroll = 0,
                     KeyCode::End => picker.preview_scroll = 100_000,
+                    KeyCode::Char('q') => action = Action::Close,
                     _ => {}
                 },
-                KeyCode::Up | KeyCode::Char('k') => picker.move_selection(-1),
-                KeyCode::Down | KeyCode::Char('j') => picker.move_selection(1),
+                KeyCode::Up => picker.move_selection(-1),
+                KeyCode::Down => picker.move_selection(1),
+                KeyCode::Char('p' | 'P') if ctrl => picker.move_selection(-1),
+                KeyCode::Char('n' | 'N') if ctrl => picker.move_selection(1),
                 KeyCode::PageUp => picker.move_selection(-8),
                 KeyCode::PageDown => picker.move_selection(8),
-                _ => {}
+                _ => {
+                    let before = picker.search.value();
+                    handle_textinput_key(&mut picker.search, key);
+                    if picker.search.value() != before {
+                        picker.rebuild_filtered();
+                    }
+                }
             }
         }
 
@@ -1699,20 +1795,24 @@ impl App {
         };
         match export_session_context(&sess, raw) {
             Ok(path) => {
-                let path_str = path.to_string_lossy().replace('\\', "/");
                 if let Some(cwd) = &sess.cwd
                     && Path::new(cwd).is_dir()
                 {
                     self.cwd.set_value(cwd);
                 }
-                self.attach_files(&[path_str]);
+                self.ide_context = Some(AttachedIdeContext {
+                    ide_label: sess.ide.label().to_string(),
+                    short_id: sess.short_id.clone(),
+                    title: sess.title.clone(),
+                    context_path: path,
+                });
                 self.session_picker = None;
                 self.tab = Tab::Run;
                 self.run_focus = RunFocus::Field(FieldId::Prompt);
                 let mode = if raw { "raw log" } else { "clean context" };
                 self.set_status(
                     format!(
-                        "Attached {} session {} ({mode}, 0 IDE credits).",
+                        "Attached {} session {} to IDE Ctx ({mode}, 0 IDE credits).",
                         sess.ide.label(),
                         sess.short_id
                     ),
@@ -1771,13 +1871,22 @@ impl App {
     }
 
     fn paste_clipboard_image_or_text(&mut self) {
+        let cwd = self.effective_cwd();
+        // 1. Check Windows Explorer copied files (`Ctrl+C` on any file/image in Explorer).
+        if let Ok(files) = read_clipboard_file_drop_list(&cwd)
+            && !files.is_empty()
+        {
+            self.attach_files(&files);
+            return;
+        }
+        // 2. Check screenshot / bitmap image (`Win+Shift+S` / PrintScreen).
         match read_clipboard_image_to_temp_png() {
             Ok(Some(png_path)) => {
                 let s = png_path.to_string_lossy().replace('\\', "/");
                 self.attach_files(&[s]);
             }
             Ok(None) => {
-                // Fall back to clipboard text if the terminal forwarded Ctrl+V as a key event.
+                // 3. Fall back to clipboard text (also auto-attaches copied file paths!).
                 if let Some(text) = read_clipboard_text()
                     && !text.is_empty()
                 {
@@ -1785,7 +1894,7 @@ impl App {
                     return;
                 }
                 self.set_status(
-                    "No image in clipboard (capture with Win+Shift+S, then press Alt+V / Ctrl+V).",
+                    "Clipboard empty (copy a file/image in Explorer or Win+Shift+S, then Alt+V / Ctrl+V).",
                     MsgKind::Warn,
                 );
             }
@@ -2530,7 +2639,13 @@ impl App {
             cwd.trim().to_string()
         };
 
-        let files = parse_attached_files(&self.files.value());
+        let mut files = parse_attached_files(&self.files.value());
+        if let Some(ctx) = &self.ide_context {
+            let ctx_path = ctx.context_path.to_string_lossy().replace('\\', "/");
+            if !ctx_path.is_empty() && !files.iter().any(|f| f == &ctx_path) {
+                files.insert(0, ctx_path);
+            }
+        }
 
         let model = self.model.value();
         let session = self.session.value();
@@ -2773,6 +2888,15 @@ impl App {
 fn handle_textarea_key(area: &mut TextArea, key: KeyEvent) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
+    // Windows AltGr (Turkish Q `@`, `\`, `[`, `]`, `{`, `}`, `|`, `~`) sends CONTROL | ALT.
+    if ctrl && alt {
+        if let KeyCode::Char(c) = key.code
+            && !c.is_control()
+        {
+            area.insert_char(c);
+        }
+        return;
+    }
 
     if ctrl {
         match key.code {
@@ -2822,6 +2946,15 @@ fn handle_textarea_key(area: &mut TextArea, key: KeyEvent) {
 fn handle_textinput_key(input: &mut TextInput, key: KeyEvent) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
+    // Windows AltGr (Turkish Q `@`, `\`, `[`, `]`, `{`, `}`, `|`, `~`) sends CONTROL | ALT.
+    if ctrl && alt {
+        if let KeyCode::Char(c) = key.code
+            && !c.is_control()
+        {
+            input.insert(c);
+        }
+        return;
+    }
 
     if ctrl {
         match key.code {
@@ -2935,7 +3068,7 @@ mod tests {
     #[test]
     fn focus_order_covers_fields_and_panes() {
         let mut focus = RunFocus::Field(FieldId::Role);
-        for _ in 0..8 {
+        for _ in 0..FieldId::ALL.len() {
             focus = focus.next();
         }
         assert_eq!(focus, RunFocus::Activity);
@@ -3429,6 +3562,89 @@ mod tests {
             vec!["My Screen Shot.png", "notes.md"]
         );
     }
+
+    #[test]
+    fn altgr_at_key_opens_file_picker_in_prompt_and_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("demo.png"), b"png").unwrap();
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(AppConfig::default(), tx);
+        app.tab = Tab::Run;
+        app.cwd.set_value(&dir.path().to_string_lossy());
+        app.run_focus = RunFocus::Field(FieldId::Prompt);
+
+        // Windows Turkish Q keyboard sends AltGr+Q as '@' with CONTROL | ALT
+        let altgr_at = KeyEvent::new(
+            KeyCode::Char('@'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        app.handle_key(altgr_at);
+        assert!(app.file_picker.is_some());
+        assert_eq!(
+            app.file_picker.as_ref().unwrap().selected_file(),
+            Some("demo.png")
+        );
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.prompt.text(), "@demo.png");
+        assert_eq!(parse_attached_files(&app.files.value()), vec!["demo.png"]);
+    }
+
+    #[test]
+    fn session_picker_searches_and_attaches_to_ide_context_without_touching_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_a = dir.path().join("a.jsonl");
+        let log_b = dir.path().join("b.jsonl");
+        std::fs::write(
+            &log_a,
+            "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>\\nBuild auth middleware\\n</USER_REQUEST>\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &log_b,
+            "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>\\nDesign landing video\\n</USER_REQUEST>\"}\n",
+        )
+        .unwrap();
+
+        let sessions = vec![
+            IdeSession {
+                ide: IdeKind::Antigravity,
+                id: "aaaa1111-0000".into(),
+                short_id: "aaaa1111".into(),
+                title: "Build auth middleware".into(),
+                cwd: None,
+                source_path: log_a,
+                modified_unix: 200,
+                size_bytes: 100,
+            },
+            IdeSession {
+                ide: IdeKind::Claude,
+                id: "bbbb2222-0000".into(),
+                short_id: "bbbb2222".into(),
+                title: "Design landing video".into(),
+                cwd: None,
+                source_path: log_b,
+                modified_unix: 100,
+                size_bytes: 100,
+            },
+        ];
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(AppConfig::default(), tx);
+        app.session_picker = Some(SessionPicker::from_sessions(None, sessions));
+
+        for c in ['v', 'i', 'd', 'e', 'o'] {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        assert_eq!(app.session_picker.as_ref().unwrap().filtered.len(), 1);
+        app.handle_key(key(KeyCode::Enter));
+
+        assert!(app.session_picker.is_none());
+        assert!(app.files.value().is_empty(), "Files field must stay clean");
+        let ctx = app.ide_context.as_ref().expect("ide_context should be set");
+        assert_eq!(ctx.short_id, "bbbb2222");
+        assert!(ctx.context_path.is_file());
+    }
 }
 
 /// Parse comma/space/semicolon-separated attached file paths while preserving quoted paths with spaces.
@@ -3552,7 +3768,8 @@ fn resolve_existing_file(raw: &str, cwd: &Path) -> Option<String> {
     if raw.is_empty() {
         return None;
     }
-    let p = PathBuf::from(raw);
+    let cleaned = decode_file_uri(raw);
+    let p = PathBuf::from(&cleaned);
     let candidate = if p.is_absolute() {
         p
     } else {
@@ -3568,6 +3785,49 @@ fn resolve_existing_file(raw: &str, cwd: &Path) -> Option<String> {
         }
     }
     Some(candidate.to_string_lossy().replace('\\', "/"))
+}
+
+fn decode_file_uri(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    let without_scheme = if let Some(rest) = trimmed.strip_prefix("file:///") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("file://") {
+        rest
+    } else {
+        return trimmed.to_string();
+    };
+    without_scheme.replace("%20", " ")
+}
+
+/// Read files copied via Ctrl+C in Windows Explorer (`Clipboard::GetFileDropList`).
+fn read_clipboard_file_drop_list(cwd: &Path) -> Result<Vec<String>, String> {
+    #[cfg(windows)]
+    {
+        let script = "Add-Type -AssemblyName System.Windows.Forms; \
+                      $list = [System.Windows.Forms.Clipboard]::GetFileDropList(); \
+                      if ($null -ne $list -and $list.Count -gt 0) { $list | ForEach-Object { Write-Output $_ } }";
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
+            .output()
+            .map_err(|e| format!("failed to read clipboard files: {e}"))?;
+        if !output.status.success() {
+            return Ok(Vec::new());
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut resolved = Vec::new();
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            if let Some(r) = resolve_existing_file(trimmed, cwd) {
+                resolved.push(r);
+            }
+        }
+        Ok(resolved)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cwd;
+        Ok(Vec::new())
+    }
 }
 
 /// Save a clipboard screenshot/image to a temporary PNG file without external dependencies.

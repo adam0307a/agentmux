@@ -32,6 +32,7 @@ const TICK: Duration = Duration::from_millis(120);
 pub struct StartupAttach {
     pub ide_label: String,
     pub short_id: String,
+    pub title: String,
     pub context_file: PathBuf,
     pub cwd: Option<PathBuf>,
 }

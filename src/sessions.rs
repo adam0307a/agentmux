@@ -114,6 +114,9 @@ pub fn discover_sessions(filter: Option<IdeKind>, limit: usize) -> Vec<IdeSessio
         }
     }
 
+    // Filter out empty internal/subagent folders that contain no real user messages.
+    sessions.retain(|s| s.title != "(no user messages yet)");
+
     sessions.sort_by(|a, b| {
         b.modified_unix
             .cmp(&a.modified_unix)
