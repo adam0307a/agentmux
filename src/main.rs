@@ -7,6 +7,7 @@ mod roles;
 mod sessions;
 #[cfg(feature = "tui")]
 mod tui;
+mod worktree;
 
 use std::path::PathBuf;
 
@@ -85,6 +86,12 @@ enum Commands {
         timeout: Option<u64>,
         #[arg(long)]
         no_isolate: bool,
+        /// Ordered fallback backends tried automatically on failure (comma-separated or repeatable)
+        #[arg(long, value_delimiter = ',')]
+        fallback: Vec<BackendKind>,
+        /// Run in an isolated temporary git worktree and print the unified diff without touching cwd
+        #[arg(long)]
+        worktree: bool,
         #[arg(long)]
         json: bool,
         #[arg(required = true)]
@@ -222,6 +229,8 @@ async fn main() -> Result<()> {
             session,
             timeout,
             no_isolate,
+            fallback,
+            worktree,
             json: as_json,
             prompt,
         }) => {
@@ -245,6 +254,8 @@ async fn main() -> Result<()> {
                     session_id: session,
                     timeout_sec: timeout,
                     isolate_state: if no_isolate { Some(false) } else { None },
+                    fallback,
+                    worktree,
                 },
             )
             .map_err(anyhow::Error::msg)?;
@@ -254,6 +265,18 @@ async fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&result)?);
             } else {
                 println!("{}", result.result);
+                if let Some(wt) = &result.worktree {
+                    eprintln!(
+                        "\n[agentmux worktree] {} file(s) changed (+{} -{}) at {}",
+                        wt.files_changed, wt.insertions, wt.deletions, wt.worktree_path
+                    );
+                    if !wt.stat.is_empty() {
+                        eprintln!("{}", wt.stat);
+                    }
+                }
+                if let Some(orig) = result.fallback_from {
+                    eprintln!("[agentmux] fallback: {} -> {}", orig, result.backend);
+                }
                 if let Some(sid) = result.session_id {
                     eprintln!("[agentmux] status={} session_id={} elapsed_ms={}", result.status, sid, result.execution_time_ms);
                 }

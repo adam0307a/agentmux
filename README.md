@@ -16,9 +16,19 @@ https://github.com/user-attachments/assets/c5c97afc-8b25-4b47-bae2-16e06173ca92
 
 ## 30-Second Quick Start (No MCP, No Config Files)
 
-### 1. Download a single binary (or build from source)
+### 1. One-line install (Windows, macOS & Linux)
 
-Grab the prebuilt binary (~2 MB) for **Windows (x86_64)**, **macOS (Apple Silicon & Intel)**, or **Linux (x86_64 & ARM64)** from [GitHub Releases](https://github.com/adam0307a/agentmux/releases/latest), or build locally:
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/adam0307a/agentmux/main/scripts/install.ps1 | iex
+```
+
+**macOS / Linux:**
+```bash
+curl -fsSL https://raw.githubusercontent.com/adam0307a/agentmux/main/scripts/install.sh | sh
+```
+
+Or download a prebuilt binary (~2 MB) manually from [GitHub Releases](https://github.com/adam0307a/agentmux/releases/latest), or build from source:
 
 ```bash
 cargo build --release
@@ -58,6 +68,8 @@ Top-tier AI IDEs like **Antigravity**, **Claude Desktop**, **Claude Code**, **Co
 
 - **Zero-config start:** Works out of the box with `agentmux tui` — MCP and `agentmux.toml` are completely optional.
 - **Zero-credit IDE session bridge (`Ctrl+G`):** Extracts clean recent turns from **Antigravity**, **Claude Code**, and **Codex** logs locally (with automatic secret/API-key redaction) so cheaper workers have full context.
+- **Safe `git worktree` isolation + TUI Diff Review (`F6`):** Toggle `Worktree: on` (or `--worktree` / MCP `worktree: true`) to run edit tasks in a detached temporary worktree, inspect the color-coded unified diff in the TUI, and press **`a` Apply** or **`x` Discard** — your main working copy is never touched until you approve.
+- **Automatic fallback chains:** Configure `fallback = ["kilo", "cline", "deepseek"]` in `agentmux.toml` (or `--fallback kilo,cline`) so if a free-tier model hits a rate limit or fails, `agentmux` automatically retries on the next installed CLI with zero interruption.
 - **7 CLI backends in one ~2 MB Rust binary:** Route tasks to `opencode`, `kilo`, `gemini`, `claude`, `codex`, `cline`, or `deepseek` (`dsh`) with zero Node/Python wrapper overhead.
 - **Pure-Rust `ratatui` TUI (~5–15 MB RAM):** Backends status, built-in role templates (`qa`, `reviewer`, `investigator`, `implementer`, `security-auditor`, `test-writer`, `architect`, `refactorer`, `doc-writer`), `.md` role import, live JSON activity stream, and session history — works over SSH on Windows, macOS, and Linux.
 - **Windows-first reliability:** Unwraps npm/Desktop `.cmd` shims directly to native executables or `node.exe <script>` without spawning `cmd.exe`, closes `stdin = null` to prevent pipe deadlocks, kills full process trees on timeout/cancel, and isolates OpenCode state per run to avoid desktop DB locks.
@@ -94,7 +106,7 @@ Top-tier AI IDEs like **Antigravity**, **Claude Desktop**, **Claude Code**, **Co
 | --- | --- |
 | `agentmux tui [--attach antigravity]` | Interactive terminal UI (recommended starting point — no config required) |
 | `agentmux attach <antigravity\|claude\|codex> [id\|latest]` | Extract a clean redacted local session snapshot (0 IDE credits) and open the TUI ready for follow-up questions |
-| `agentmux run --backend <name> "<prompt>"` | One-shot subagent run or quick Q&A from the shell (`-f <file>` attaches context) |
+| `agentmux run --backend <name> [--fallback a,b] [--worktree] "<prompt>"` | One-shot subagent run or quick Q&A from the shell (`-f <file>`, automatic fallback chain, isolated `git worktree` diff) |
 | `agentmux doctor [--json]` | Detect installed CLI backends (`opencode`, `kilo`, `gemini`, `claude`, `codex`, `cline`, `deepseek`) |
 | `agentmux sessions [ide] [--json]` | List recent local IDE sessions with short IDs and titles |
 | `agentmux list [--json]` | List configured roles (if using `agentmux.toml`) |
@@ -157,7 +169,7 @@ Even without `agentmux.toml`, MCP `run_agent` works out of the box when your IDE
 **MCP Tools exposed by `agentmux serve`:**
 - `list_backends` — Detects installed CLI backends and how each binary/shim is resolved.
 - `list_agents` — Lists configured worker roles from `agentmux.toml`.
-- `run_agent` — Delegates a task to a configured `agent` role and/or explicit `backend` (`model`, `permission`: `read-only` / `safe-edit` / `yolo`, `files`, `session_id`, `timeout_sec`).
+- `run_agent` — Delegates a task to a configured `agent` role and/or explicit `backend` (`model`, `permission`: `read-only` / `safe-edit` / `yolo`, `files`, `session_id`, `fallback`, `worktree`, `timeout_sec`).
 
 </details>
 

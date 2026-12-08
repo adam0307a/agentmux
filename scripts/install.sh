@@ -1,0 +1,88 @@
+#!/usr/bin/env sh
+# Install or update agentmux (single-binary Rust TUI/CLI/MCP orchestrator) on macOS / Linux.
+# Usage: curl -fsSL https://raw.githubusercontent.com/adam0307a/agentmux/main/scripts/install.sh | sh
+set -eu
+
+REPO="adam0307a/agentmux"
+INSTALL_DIR="${AGENTMUX_INSTALL_DIR:-$HOME/.local/bin}"
+
+OS="$(uname -s)"
+ARCH="$(uname -m)"
+
+case "$OS" in
+  Darwin) OS_TAG="macos" ;;
+  Linux)  OS_TAG="linux" ;;
+  *)
+    echo "Unsupported OS: $OS (download manually from https://github.com/$REPO/releases)" >&2
+    exit 1
+    ;;
+esac
+
+case "$ARCH" in
+  x86_64|amd64)  ARCH_TAG="x86_64" ;;
+  arm64|aarch64) ARCH_TAG="aarch64" ;;
+  *)
+    echo "Unsupported architecture: $ARCH" >&2
+    exit 1
+    ;;
+esac
+
+TARGET="${OS_TAG}-${ARCH_TAG}"
+
+echo "Fetching latest agentmux release from GitHub..."
+TAG="$(curl -fsSL -H "User-Agent: agentmux-installer" "https://api.github.com/repos/$REPO/releases/latest" \
+  | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+
+if [ -z "$TAG" ]; then
+  echo "Failed to determine latest release tag." >&2
+  exit 1
+fi
+
+ARCHIVE="agentmux-${TAG}-${TARGET}.tar.gz"
+URL="https://github.com/$REPO/releases/download/$TAG/$ARCHIVE"
+SUMS_URL="https://github.com/$REPO/releases/download/$TAG/SHA256SUMS.txt"
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
+
+echo "Downloading $ARCHIVE ($TAG)..."
+curl -fsSL "$URL" -o "$TMP_DIR/$ARCHIVE"
+
+if curl -fsSL "$SUMS_URL" -o "$TMP_DIR/SHA256SUMS.txt" 2>/dev/null; then
+  EXPECTED="$(grep " $ARCHIVE\$" "$TMP_DIR/SHA256SUMS.txt" | awk '{print $1}' || true)"
+  if [ -n "$EXPECTED" ]; then
+    if command -v sha256sum >/dev/null 2>&1; then
+      ACTUAL="$(sha256sum "$TMP_DIR/$ARCHIVE" | awk '{print $1}')"
+    elif command -v shasum >/dev/null 2>&1; then
+      ACTUAL="$(shasum -a 256 "$TMP_DIR/$ARCHIVE" | awk '{print $1}')"
+    else
+      ACTUAL=""
+    fi
+    if [ -n "$ACTUAL" ] && [ "$ACTUAL" != "$EXPECTED" ]; then
+      echo "SHA256 mismatch for $ARCHIVE (expected $EXPECTED, got $ACTUAL)" >&2
+      exit 1
+    fi
+    [ -n "$ACTUAL" ] && echo "SHA256 verified."
+  fi
+fi
+
+tar -xzf "$TMP_DIR/$ARCHIVE" -C "$TMP_DIR"
+BIN_SRC="$(find "$TMP_DIR" -type f -name agentmux | head -n 1)"
+if [ -z "$BIN_SRC" ]; then
+  echo "agentmux binary not found inside $ARCHIVE" >&2
+  exit 1
+fi
+
+mkdir -p "$INSTALL_DIR"
+install -m 755 "$BIN_SRC" "$INSTALL_DIR/agentmux"
+
+echo ""
+echo "Installed agentmux $TAG -> $INSTALL_DIR/agentmux"
+case ":$PATH:" in
+  *":$INSTALL_DIR:"*) ;;
+  *)
+    echo "Add $INSTALL_DIR to your PATH:"
+    echo "  export PATH=\"$INSTALL_DIR:\$PATH\""
+    ;;
+esac
+echo "Run 'agentmux tui' to launch the terminal UI, or 'agentmux doctor' to check your CLIs."

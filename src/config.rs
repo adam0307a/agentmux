@@ -25,6 +25,8 @@ pub struct DefaultsConfig {
     pub permission: PermissionMode,
     pub timeout_sec: u64,
     pub isolate_state: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback: Vec<BackendKind>,
 }
 
 impl Default for DefaultsConfig {
@@ -33,6 +35,7 @@ impl Default for DefaultsConfig {
             permission: PermissionMode::ReadOnly,
             timeout_sec: 180,
             isolate_state: true,
+            fallback: Vec::new(),
         }
     }
 }
@@ -50,6 +53,8 @@ pub struct AgentRoleConfig {
     pub system_prompt: Option<String>,
     pub timeout_sec: Option<u64>,
     pub isolate_state: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback: Vec<BackendKind>,
 }
 
 impl AppConfig {

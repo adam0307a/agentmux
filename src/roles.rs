@@ -32,6 +32,7 @@ impl RoleTemplate {
             system_prompt: Some(self.system_prompt.to_string()),
             timeout_sec: None,
             isolate_state: None,
+            fallback: Vec::new(),
         }
     }
 }
@@ -379,6 +380,7 @@ pub fn parse_markdown_role(
             system_prompt,
             timeout_sec,
             isolate_state: None,
+            fallback: Vec::new(),
         },
         source_path: path.to_path_buf(),
         explicit_backend,

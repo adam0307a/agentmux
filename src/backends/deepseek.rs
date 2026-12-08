@@ -264,6 +264,9 @@ pub async fn run(req: RunRequest) -> Result<RunResult> {
             exit_code: output.exit_code,
             execution_time_ms: output.elapsed_ms,
             stderr_excerpt,
+            fallback_from: None,
+            attempted_backends: Vec::new(),
+            worktree: None,
         });
     }
 
@@ -293,6 +296,9 @@ pub async fn run(req: RunRequest) -> Result<RunResult> {
         exit_code: output.exit_code,
         execution_time_ms: output.elapsed_ms,
         stderr_excerpt,
+        fallback_from: None,
+        attempted_backends: Vec::new(),
+        worktree: None,
     })
 }
 
@@ -657,6 +663,8 @@ mod tests {
             session_id: Some("session-123".to_string()),
             timeout_sec: 120,
             isolate_state: false,
+            fallback: Vec::new(),
+            worktree: false,
             events: None,
             cancel: None,
         }

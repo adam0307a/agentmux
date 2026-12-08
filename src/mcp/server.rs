@@ -39,6 +39,10 @@ pub struct RunAgentArgs {
     pub timeout_sec: Option<u64>,
     #[serde(default)]
     pub isolate_state: Option<bool>,
+    #[serde(default)]
+    pub fallback: Vec<BackendKind>,
+    #[serde(default)]
+    pub worktree: bool,
 }
 
 /// Resolve an MCP/CLI invocation against `AppConfig` and validate `cwd`.
@@ -120,6 +124,16 @@ pub fn resolve_run_request(
             .isolate_state
             .or_else(|| role.and_then(|r| r.isolate_state))
             .unwrap_or(cfg.defaults.isolate_state),
+        fallback: if !args.fallback.is_empty() {
+            args.fallback
+        } else if let Some(r) = role
+            && !r.fallback.is_empty()
+        {
+            r.fallback.clone()
+        } else {
+            cfg.defaults.fallback.clone()
+        },
+        worktree: args.worktree,
         events: None,
         cancel: None,
     })
@@ -309,6 +323,18 @@ fn handle_tools_list() -> Value {
                         "isolate_state": {
                             "type": "boolean",
                             "description": "Isolate OpenCode XDG data/state directories to avoid DB locks with running desktop instances."
+                        },
+                        "fallback": {
+                            "type": "array",
+                            "items": {
+                                "type": "string",
+                                "enum": ["opencode", "kilo", "gemini", "claude", "codex", "cline", "deepseek"]
+                            },
+                            "description": "Optional ordered fallback backends tried automatically if the primary backend fails or hits rate limits."
+                        },
+                        "worktree": {
+                            "type": "boolean",
+                            "description": "Run the subagent inside a detached temporary git worktree and return the extracted unified diff without modifying the working tree."
                         }
                     },
                     "required": ["prompt", "cwd"]

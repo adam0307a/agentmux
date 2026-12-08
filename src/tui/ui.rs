@@ -35,7 +35,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     draw_header(frame, rows[0], app);
     draw_tabs(frame, rows[1], app);
-    if app.session_picker.is_some() {
+    if app.diff_modal.is_some() {
+        draw_diff_modal(frame, rows[2], app);
+    } else if app.session_picker.is_some() {
         draw_session_picker(frame, rows[2], app);
     } else {
         match app.tab {
@@ -155,7 +157,9 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
     if area.width == 0 {
         return;
     }
-    let hints = if app.session_picker.is_some() {
+    let hints = if app.diff_modal.is_some() {
+        "↑↓/PgUp/PgDn/wheel scroll diff · a / Enter Apply to repo · x Discard worktree · Esc close"
+    } else if app.session_picker.is_some() {
         "Type to search · ↑↓ select · F2 IDE filter · F3/Ctrl+O Chat only/Full trace · Enter attach · Ctrl+R refresh · Tab preview · Esc close"
     } else {
         match app.tab {
@@ -178,6 +182,13 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             Tab::Run => {
                 if app.file_picker.is_some() {
                     "↑↓ select file/image · Enter/Tab insert · type to filter · Esc close"
+                } else if app
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.worktree.as_ref())
+                    .is_some()
+                {
+                    "F6 review worktree diff (Apply/Discard) · @ pick file · Ctrl+G IDE session · Ctrl+R run"
                 } else if matches!(
                     app.run_focus,
                     RunFocus::Field(FieldId::Files | FieldId::Prompt)
@@ -197,6 +208,102 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         Style::default().fg(DIM),
     ));
     frame.render_widget(Paragraph::new(line), area);
+}
+
+fn draw_diff_modal(frame: &mut Frame, area: Rect, app: &mut App) {
+    let Some(modal) = app.diff_modal.as_mut() else {
+        return;
+    };
+
+    let rows = Layout::vertical([Constraint::Length(4), Constraint::Min(6)]).split(area);
+    let header_block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Worktree Diff Review (isolated git worktree · main repo untouched) ")
+        .border_style(Style::default().fg(ACCENT));
+    let header_inner = header_block.inner(rows[0]);
+    frame.render_widget(header_block, rows[0]);
+
+    if header_inner.height >= 2 {
+        let info_lines = vec![
+            Line::from(vec![
+                Span::styled(" Changes: ", Style::default().fg(DIM)),
+                Span::styled(
+                    format!("{} file(s) ", modal.diff.files_changed),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("+{} ", modal.diff.insertions),
+                    Style::default().fg(OK).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("-{} ", modal.diff.deletions),
+                    Style::default().fg(ERR).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("  Repo: ", Style::default().fg(DIM)),
+                Span::raw(modal.diff.repo_root.clone()),
+            ]),
+            Line::from(vec![
+                Span::styled(" Actions: ", Style::default().fg(DIM)),
+                Span::styled(
+                    " [a / Enter] Apply patch ",
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(OK)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled(
+                    " [x] Discard ",
+                    Style::default()
+                        .fg(Color::White)
+                        .bg(ERR)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled(" [Esc] Close (keep worktree) ", Style::default().fg(DIM)),
+            ]),
+        ];
+        frame.render_widget(Paragraph::new(info_lines), header_inner);
+    }
+
+    let mut diff_lines: Vec<Line<'static>> = Vec::new();
+    if !modal.diff.stat.is_empty() {
+        for line in modal.diff.stat.lines() {
+            diff_lines.push(Line::from(Span::styled(
+                line.to_string(),
+                Style::default().fg(DIM),
+            )));
+        }
+        diff_lines.push(Line::from(""));
+    }
+    for line in modal.diff.diff.lines() {
+        let style = if line.starts_with("diff --git") || line.starts_with("+++") || line.starts_with("---") {
+            Style::default().fg(WARN).add_modifier(Modifier::BOLD)
+        } else if line.starts_with("@@") {
+            Style::default().fg(ACCENT)
+        } else if line.starts_with('+') {
+            Style::default().fg(OK)
+        } else if line.starts_with('-') {
+            Style::default().fg(ERR)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        diff_lines.push(Line::from(Span::styled(line.to_string(), style)));
+    }
+
+    app.hits.diff_view = Some(rows[1]);
+    let mut scroll = modal.scroll;
+    render_scrollable(
+        frame,
+        rows[1],
+        format!(" Unified Diff ({}) ", modal.diff.worktree_path),
+        diff_lines,
+        &mut scroll,
+        true,
+    );
+    modal.scroll = scroll;
 }
 
 fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -1121,11 +1228,12 @@ fn draw_form(frame: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
 
-    let mut constraints = vec![Constraint::Length(1); 8];
+    let header_fields = FieldId::ALL.len() - 1;
+    let mut constraints = vec![Constraint::Length(1); header_fields];
     constraints.push(Constraint::Min(3));
     let rows = Layout::vertical(constraints).split(inner);
 
-    for (i, field) in FieldId::ALL.iter().take(8).enumerate() {
+    for (i, field) in FieldId::ALL.iter().take(header_fields).enumerate() {
         let row = rows[i];
         if row.height == 0 {
             continue;
@@ -1153,7 +1261,7 @@ fn draw_form(frame: &mut Frame, area: Rect, app: &mut App) {
         }
     }
 
-    render_prompt(frame, rows[8], app);
+    render_prompt(frame, rows[header_fields], app);
 }
 
 fn render_ide_context_row(
@@ -1206,6 +1314,11 @@ fn selector_value(app: &App, field: FieldId) -> String {
             .get(app.perm_idx)
             .cloned()
             .unwrap_or_default(),
+        FieldId::Worktree => if app.worktree_enabled {
+            "on (isolated diff)".to_string()
+        } else {
+            "off".to_string()
+        },
         _ => String::new(),
     }
 }
@@ -1381,8 +1494,32 @@ fn result_lines(app: &App) -> Vec<Line<'static>> {
             "session",
             res.session_id.clone().unwrap_or_else(|| "-".to_string()),
         ),
-        Line::from(""),
     ];
+
+    if let Some(orig) = res.fallback_from {
+        lines.push(Line::from(vec![
+            Span::styled(format!("{:<12}", "fallback"), Style::default().fg(DIM)),
+            Span::styled(
+                format!("{orig} -> {} (auto-recovered)", res.backend),
+                Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    }
+
+    if let Some(wt) = &res.worktree {
+        lines.push(Line::from(vec![
+            Span::styled(format!("{:<12}", "worktree"), Style::default().fg(DIM)),
+            Span::styled(
+                format!(
+                    "{} file(s) (+{} -{}) · press F6 to review & Apply / Discard",
+                    wt.files_changed, wt.insertions, wt.deletions
+                ),
+                Style::default().fg(OK).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    }
+
+    lines.push(Line::from(""));
 
     if !app.result_prompt.is_empty() {
         lines.push(Line::from(Span::styled(
@@ -1716,6 +1853,9 @@ mod tests {
             exit_code: Some(0),
             execution_time_ms: 1500,
             stderr_excerpt: None,
+            fallback_from: None,
+            attempted_backends: Vec::new(),
+            worktree: None,
         };
         app.handle_run_event(RunEvent::Finished(Ok(result)));
 

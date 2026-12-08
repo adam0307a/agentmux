@@ -24,6 +24,7 @@ use crate::sessions::{
     ContextMode, IdeKind, IdeSession, discover_sessions, export_session_context,
     extract_clean_markdown,
 };
+use crate::worktree::{self, WorktreeDiff};
 
 use super::StartupAttach;
 
@@ -68,6 +69,7 @@ pub enum FieldId {
     Backend,
     Model,
     Permission,
+    Worktree,
     Cwd,
     Files,
     Session,
@@ -76,11 +78,12 @@ pub enum FieldId {
 }
 
 impl FieldId {
-    pub const ALL: [FieldId; 9] = [
+    pub const ALL: [FieldId; 10] = [
         FieldId::Role,
         FieldId::Backend,
         FieldId::Model,
         FieldId::Permission,
+        FieldId::Worktree,
         FieldId::Cwd,
         FieldId::Files,
         FieldId::Session,
@@ -94,6 +97,7 @@ impl FieldId {
             FieldId::Backend => "Backend",
             FieldId::Model => "Model",
             FieldId::Permission => "Permission",
+            FieldId::Worktree => "Worktree",
             FieldId::Cwd => "Cwd",
             FieldId::Files => "Files",
             FieldId::Session => "Session",
@@ -103,7 +107,10 @@ impl FieldId {
     }
 
     pub fn is_selector(self) -> bool {
-        matches!(self, FieldId::Role | FieldId::Backend | FieldId::Permission)
+        matches!(
+            self,
+            FieldId::Role | FieldId::Backend | FieldId::Permission | FieldId::Worktree
+        )
     }
 }
 
@@ -341,12 +348,13 @@ pub enum RunFocus {
 }
 
 impl RunFocus {
-    fn stops() -> [RunFocus; 11] {
+    fn stops() -> [RunFocus; 12] {
         [
             RunFocus::Field(FieldId::Role),
             RunFocus::Field(FieldId::Backend),
             RunFocus::Field(FieldId::Model),
             RunFocus::Field(FieldId::Permission),
+            RunFocus::Field(FieldId::Worktree),
             RunFocus::Field(FieldId::Cwd),
             RunFocus::Field(FieldId::Files),
             RunFocus::Field(FieldId::Session),
@@ -652,6 +660,13 @@ impl SessionPicker {
     }
 }
 
+/// Interactive modal for reviewing, applying, or discarding an isolated git worktree diff.
+#[derive(Debug, Clone)]
+pub struct DiffModal {
+    pub diff: WorktreeDiff,
+    pub scroll: usize,
+}
+
 /// Rectangles from the last frame, used for mouse wheel and click hit-testing.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HitAreas {
@@ -662,6 +677,7 @@ pub struct HitAreas {
     pub session_list: Option<Rect>,
     pub session_preview: Option<Rect>,
     pub file_picker: Option<Rect>,
+    pub diff_view: Option<Rect>,
 }
 
 pub struct App {
@@ -687,11 +703,13 @@ pub struct App {
     pub role_idx: usize,
     pub backend_idx: usize,
     pub perm_idx: usize,
+    pub worktree_enabled: bool,
     pub model: TextInput,
     pub cwd: TextInput,
     pub files: TextInput,
     pub file_picker: Option<FilePicker>,
     pub session_picker: Option<SessionPicker>,
+    pub diff_modal: Option<DiffModal>,
     pub ide_context: Option<AttachedIdeContext>,
     pub session: TextInput,
     pub prompt: TextArea,
@@ -754,11 +772,13 @@ impl App {
             role_idx: 0,
             backend_idx,
             perm_idx: 0,
+            worktree_enabled: false,
             model: TextInput::default(),
             cwd: TextInput::new(&cwd),
             files: TextInput::default(),
             file_picker: None,
             session_picker: None,
+            diff_modal: None,
             ide_context: None,
             session: TextInput::default(),
             prompt: TextArea::default(),
@@ -890,6 +910,7 @@ impl App {
             FieldId::Role => self.roles.len() + 1,
             FieldId::Backend => BackendKind::all().len() + 1,
             FieldId::Permission => PERMISSIONS.len() + 1,
+            FieldId::Worktree => 2,
             _ => 1,
         }
     }
@@ -899,6 +920,7 @@ impl App {
             FieldId::Role => self.role_idx,
             FieldId::Backend => self.backend_idx,
             FieldId::Permission => self.perm_idx,
+            FieldId::Worktree => usize::from(self.worktree_enabled),
             _ => 0,
         }
     }
@@ -908,6 +930,7 @@ impl App {
             FieldId::Role => self.role_idx = idx,
             FieldId::Backend => self.backend_idx = idx,
             FieldId::Permission => self.perm_idx = idx,
+            FieldId::Worktree => self.worktree_enabled = idx != 0,
             _ => {}
         }
     }
@@ -1097,8 +1120,18 @@ impl App {
             }
         }
 
+        if self.diff_modal.is_some() {
+            self.handle_diff_modal_key(key);
+            return;
+        }
+
         if self.session_picker.is_some() {
             self.handle_session_picker_key(key);
+            return;
+        }
+
+        if !ctrl && !alt && key.code == KeyCode::F(6) {
+            self.open_diff_modal();
             return;
         }
 
@@ -1777,6 +1810,11 @@ impl App {
         };
         let delta: i32 = if up { -3 } else { 3 };
 
+        if let Some(modal) = self.diff_modal.as_mut() {
+            modal.scroll = apply_delta(modal.scroll, delta);
+            return;
+        }
+
         if let Some(picker) = self.session_picker.as_mut() {
             if inside(self.hits.session_preview) {
                 picker.preview_scroll = apply_delta(picker.preview_scroll, delta);
@@ -1808,6 +1846,81 @@ impl App {
                 self.history_detail_scroll = apply_delta(self.history_detail_scroll, delta);
             }
             _ => {}
+        }
+    }
+
+    fn open_diff_modal(&mut self) {
+        let Some(diff) = self.result.as_ref().and_then(|r| r.worktree.clone()) else {
+            self.set_status(
+                "No worktree diff available. Enable 'Worktree: on' before running an edit task.",
+                MsgKind::Info,
+            );
+            return;
+        };
+        self.file_picker = None;
+        self.diff_modal = Some(DiffModal { diff, scroll: 0 });
+    }
+
+    fn handle_diff_modal_key(&mut self, key: KeyEvent) {
+        enum Action {
+            None,
+            Close,
+            Apply,
+            Discard,
+        }
+        let mut action = Action::None;
+        if let Some(modal) = self.diff_modal.as_mut() {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::F(6) => action = Action::Close,
+                KeyCode::Char('a') | KeyCode::Char('A') | KeyCode::Enter => action = Action::Apply,
+                KeyCode::Char('x') | KeyCode::Char('X') | KeyCode::Char('d') => {
+                    action = Action::Discard
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    modal.scroll = modal.scroll.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => modal.scroll += 1,
+                KeyCode::PageUp => modal.scroll = modal.scroll.saturating_sub(12),
+                KeyCode::PageDown => modal.scroll += 12,
+                KeyCode::Home => modal.scroll = 0,
+                KeyCode::End => modal.scroll = 100_000,
+                _ => {}
+            }
+        }
+        match action {
+            Action::None => {}
+            Action::Close => {
+                self.diff_modal = None;
+            }
+            Action::Apply => {
+                if let Some(modal) = self.diff_modal.take() {
+                    let repo = PathBuf::from(&modal.diff.repo_root);
+                    let wt = PathBuf::from(&modal.diff.worktree_path);
+                    match worktree::apply_worktree_changes(&repo, &wt) {
+                        Ok(msg) => {
+                            if let Some(res) = self.result.as_mut() {
+                                res.worktree = None;
+                            }
+                            self.set_status(msg, MsgKind::Ok);
+                        }
+                        Err(err) => {
+                            self.diff_modal = Some(modal);
+                            self.set_status(format!("Apply failed: {err:#}"), MsgKind::Error);
+                        }
+                    }
+                }
+            }
+            Action::Discard => {
+                if let Some(modal) = self.diff_modal.take() {
+                    let repo = PathBuf::from(&modal.diff.repo_root);
+                    let wt = PathBuf::from(&modal.diff.worktree_path);
+                    let _ = worktree::remove_worktree(&repo, &wt);
+                    if let Some(res) = self.result.as_mut() {
+                        res.worktree = None;
+                    }
+                    self.set_status("Discarded worktree changes.", MsgKind::Warn);
+                }
+            }
         }
     }
 
@@ -2550,6 +2663,12 @@ impl App {
                 2 => Some(false),
                 _ => None,
             },
+            fallback: draft
+                .original
+                .as_deref()
+                .and_then(|orig| self.cfg.agents.get(orig))
+                .map(|existing| existing.fallback.clone())
+                .unwrap_or_default(),
         };
         Ok((name, role))
     }
@@ -2774,6 +2893,8 @@ impl App {
             },
             timeout_sec: None,
             isolate_state: None,
+            fallback: Vec::new(),
+            worktree: self.worktree_enabled,
         };
 
         let mut req = match resolve_run_request(&self.cfg, args) {
@@ -2910,7 +3031,17 @@ impl App {
         self.cancel_tx = None;
         self.flush_partials();
 
-        let (status, backend, model, session_id, elapsed_ms, text) = match result {
+        let (
+            status,
+            backend,
+            model,
+            session_id,
+            elapsed_ms,
+            text,
+            fallback_from,
+            attempted_backends,
+            worktree_diff,
+        ) = match result {
             Ok(mut res) => {
                 if cancelled {
                     res.status = "cancelled".to_string();
@@ -2922,6 +3053,9 @@ impl App {
                     res.session_id.clone(),
                     res.execution_time_ms,
                     res.result.clone(),
+                    res.fallback_from,
+                    res.attempted_backends.clone(),
+                    res.worktree.clone(),
                 )
             }
             Err(err) => (
@@ -2931,6 +3065,9 @@ impl App {
                 None,
                 0,
                 err,
+                None,
+                Vec::new(),
+                None,
             ),
         };
 
@@ -2951,6 +3088,14 @@ impl App {
             ),
         );
 
+        let wt_notice = worktree_diff.as_ref().map(|wt| {
+            format!(
+                " · diff: {} file(s) (+{} -{}) [F6]",
+                wt.files_changed, wt.insertions, wt.deletions
+            )
+        });
+        let fb_notice = fallback_from.map(|orig| format!(" · fallback {orig}→{backend}"));
+
         self.result = Some(RunResult {
             status: status.clone(),
             backend,
@@ -2961,6 +3106,9 @@ impl App {
             exit_code: None,
             execution_time_ms: elapsed_ms,
             stderr_excerpt: None,
+            fallback_from,
+            attempted_backends,
+            worktree: worktree_diff,
         });
         self.result_prompt = prompt.clone();
         self.result_scroll = 0;
@@ -2984,7 +3132,12 @@ impl App {
             _ => MsgKind::Error,
         };
         self.set_status(
-            format!("Run finished: {status} ({:.1}s)", elapsed_ms as f64 / 1000.0),
+            format!(
+                "Run finished: {status} ({:.1}s){}{}",
+                elapsed_ms as f64 / 1000.0,
+                fb_notice.unwrap_or_default(),
+                wt_notice.unwrap_or_default(),
+            ),
             msg_kind,
         );
     }
@@ -3257,6 +3410,9 @@ mod tests {
             exit_code: Some(0),
             execution_time_ms: 1234,
             stderr_excerpt: None,
+            fallback_from: None,
+            attempted_backends: Vec::new(),
+            worktree: None,
         };
         app.handle_run_event(RunEvent::Finished(Ok(result)));
 
@@ -3290,6 +3446,9 @@ mod tests {
             exit_code: None,
             execution_time_ms: 10,
             stderr_excerpt: None,
+            fallback_from: None,
+            attempted_backends: Vec::new(),
+            worktree: None,
         };
         app.handle_run_event(RunEvent::Finished(Ok(result)));
         assert_eq!(app.history[0].status, "cancelled");
