@@ -655,6 +655,7 @@ impl TextArea {
     }
 
     /// Render-ready lines for the current viewport.
+    #[allow(dead_code)]
     pub fn visible_lines(&self, height: usize, h_offset: usize, width: usize) -> Vec<String> {
         self.lines
             .iter()
@@ -663,6 +664,111 @@ impl TextArea {
             .map(|line| line.iter().skip(h_offset).take(width).collect())
             .collect()
     }
+
+    /// Soft-wrap all logical lines to `width`, update vertical visual scroll to keep the cursor
+    /// inside `height`, and return `(visible_lines, cursor_y_in_viewport, cursor_x_in_viewport)`.
+    pub fn wrapped_view(&mut self, width: usize, height: usize) -> (Vec<String>, usize, usize) {
+        if width == 0 || height == 0 {
+            return (Vec::new(), 0, 0);
+        }
+
+        let mut visual_lines: Vec<String> = Vec::new();
+        let mut cur_vrow = 0usize;
+        let mut cur_vcol = 0usize;
+
+        for (r_idx, line) in self.lines.iter().enumerate() {
+            let chunks = wrap_char_line(line, width);
+            let is_cur_row = r_idx == self.row;
+            let mut placed_cursor = false;
+
+            for (c_idx, &(start, end)) in chunks.iter().enumerate() {
+                let vrow_idx = visual_lines.len();
+                let chunk_str: String = line[start..end].iter().collect();
+                visual_lines.push(chunk_str);
+
+                if is_cur_row && !placed_cursor {
+                    let is_last_chunk = c_idx + 1 == chunks.len();
+                    if self.col < end || (is_last_chunk && self.col <= end) {
+                        let offset = self.col.saturating_sub(start);
+                        if offset >= width {
+                            // Cursor sits right past a completely full visual row -> show on next line.
+                            if is_last_chunk {
+                                visual_lines.push(String::new());
+                            }
+                            cur_vrow = vrow_idx + 1;
+                            cur_vcol = 0;
+                        } else {
+                            cur_vrow = vrow_idx;
+                            cur_vcol = offset;
+                        }
+                        placed_cursor = true;
+                    }
+                }
+            }
+
+            if is_cur_row && !placed_cursor {
+                cur_vrow = visual_lines.len().saturating_sub(1);
+                cur_vcol = 0;
+            }
+        }
+
+        if visual_lines.is_empty() {
+            visual_lines.push(String::new());
+        }
+
+        if cur_vrow < self.scroll {
+            self.scroll = cur_vrow;
+        } else if cur_vrow >= self.scroll + height {
+            self.scroll = cur_vrow + 1 - height;
+        }
+        let max_scroll = visual_lines.len().saturating_sub(height);
+        if self.scroll > max_scroll {
+            self.scroll = max_scroll;
+        }
+
+        let visible: Vec<String> = visual_lines
+            .into_iter()
+            .skip(self.scroll)
+            .take(height)
+            .collect();
+        let cy = cur_vrow.saturating_sub(self.scroll).min(height - 1);
+        let cx = cur_vcol.min(width - 1);
+        (visible, cy, cx)
+    }
+}
+
+/// Split `line` into `(start, end)` char-index slices of at most `width` chars, preferring
+/// word-boundary breaks on spaces when possible.
+fn wrap_char_line(line: &[char], width: usize) -> Vec<(usize, usize)> {
+    if line.is_empty() || width == 0 {
+        return vec![(0, 0)];
+    }
+    let mut slices = Vec::new();
+    let mut start = 0usize;
+    let len = line.len();
+    while start < len {
+        let remaining = len - start;
+        if remaining <= width {
+            slices.push((start, len));
+            break;
+        }
+        let hard_end = start + width;
+        // Prefer breaking right after the last space within the slice.
+        let mut break_at = None;
+        for i in (start + 1..=hard_end).rev() {
+            if line[i - 1].is_whitespace() {
+                break_at = Some(i);
+                break;
+            }
+        }
+        let end = match break_at {
+            Some(pos) if pos > start => pos,
+            _ => hard_end,
+        };
+        slices.push((start, end));
+        start = end;
+    }
+    slices
 }
 
 #[cfg(test)]
@@ -686,6 +792,16 @@ mod tests {
         let long = TextInput::new("0123456789");
         assert_eq!(long.scroll_offset(4), 7);
         assert_eq!(long.visible(7, 4), "789");
+    }
+
+    #[test]
+    fn textarea_soft_wraps_and_tracks_cursor() {
+        let mut area = TextArea::from_text("task manager da hala gozukuyor agentmux");
+        let (lines, cy, cx) = area.wrapped_view(16, 5);
+        assert!(lines.len() >= 3, "should wrap across multiple visual rows");
+        assert!(lines.iter().all(|l| l.chars().count() <= 16));
+        assert_eq!(cy, lines.len() - 1);
+        assert_eq!(cx, lines.last().unwrap().chars().count());
     }
 
     #[test]

@@ -671,28 +671,21 @@ fn draw_role_editor(frame: &mut Frame, area: Rect, app: &mut App) {
 
     let height = prompt_inner.height as usize;
     let width = prompt_inner.width as usize;
-    draft.system_prompt.ensure_visible(height);
-    let h_offset = if focused && draft.system_prompt.col() >= width {
-        draft.system_prompt.col() + 1 - width
-    } else {
-        0
-    };
+    let (wrapped, cur_y, cur_x) = draft.system_prompt.wrapped_view(width, height);
     let text_style = if selected_all {
         Style::default().bg(ACCENT).fg(Color::Black)
     } else {
         Style::default()
     };
-    let lines: Vec<Line> = draft
-        .system_prompt
-        .visible_lines(height, h_offset, width)
+    let lines: Vec<Line> = wrapped
         .into_iter()
         .map(|l| Line::from(Span::styled(l, text_style)))
         .collect();
     frame.render_widget(Paragraph::new(lines), prompt_inner);
 
     if focused {
-        let cy = prompt_inner.y + (draft.system_prompt.row() - draft.system_prompt.scroll()) as u16;
-        let cx = prompt_inner.x + (draft.system_prompt.col() - h_offset) as u16;
+        let cy = prompt_inner.y + cur_y as u16;
+        let cx = prompt_inner.x + cur_x as u16;
         frame.set_cursor_position((cx, cy));
     }
 }
@@ -1244,28 +1237,21 @@ fn render_prompt(frame: &mut Frame, area: Rect, app: &mut App) {
 
     let height = inner.height as usize;
     let width = inner.width as usize;
-    app.prompt.ensure_visible(height);
-    let h_offset = if focused && app.prompt.col() >= width {
-        app.prompt.col() + 1 - width
-    } else {
-        0
-    };
+    let (wrapped, cur_y, cur_x) = app.prompt.wrapped_view(width, height);
     let text_style = if selected_all {
         Style::default().bg(ACCENT).fg(Color::Black)
     } else {
         Style::default()
     };
-    let lines: Vec<Line> = app
-        .prompt
-        .visible_lines(height, h_offset, width)
+    let lines: Vec<Line> = wrapped
         .into_iter()
         .map(|l| Line::from(Span::styled(l, text_style)))
         .collect();
     frame.render_widget(Paragraph::new(lines), inner);
 
     if focused {
-        let cy = inner.y + (app.prompt.row() - app.prompt.scroll()) as u16;
-        let cx = inner.x + (app.prompt.col() - h_offset) as u16;
+        let cy = inner.y + cur_y as u16;
+        let cx = inner.x + cur_x as u16;
         frame.set_cursor_position((cx, cy));
     }
 }
