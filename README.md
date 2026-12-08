@@ -1,60 +1,136 @@
 # agentmux
 
-**Save your premium AI IDE credits.** Turn powerful manager environments (**Antigravity**, **Claude Desktop**, **Codex**, **Claude Code**, **Cursor**) into the **architect & lead coder**, while offloading simple and medium tasks to external coding CLI agents (**OpenCode**, **Kilo**, **Gemini CLI**, **Claude Code**, **Codex**, **Cline**, and **DeepSeek Harness**) through one single-binary Rust MCP server, CLI, and terminal UI.
+**Save your premium AI IDE credits — no MCP or config required.**
 
+Download one ~2 MB Rust binary, run `agentmux tui`, and immediately ask free/low-cost questions or delegate coding tasks to **7 coding CLI agents** (**OpenCode**, **Kilo**, **Gemini CLI**, **Claude Code**, **Codex**, **Cline**, and **DeepSeek Harness**). Pull your current IDE chat locally with **`Ctrl+G`** (**0 IDE credits**, automatic secret redaction) and keep working without burning premium quota.
 
+> **MCP is 100% optional.** You can use `agentmux` purely as a fast terminal UI (`agentmux tui`) or CLI (`agentmux run`) with zero JSON or config files — and optionally enable MCP (`agentmux serve`) later if you want your IDE to call worker subagents automatically.
 
 https://github.com/user-attachments/assets/ad7d42f1-98bb-4c5c-b5d9-1a0c66260a18
 
+## 30-Second Quick Start (No MCP, No Config Files)
 
+### 1. Download a single binary (or build from source)
 
-## The Core Idea: Manager IDE + Worker Subagents
-
-Top-tier AI IDEs like **Antigravity**, **Claude Desktop**, and **Codex** shine at architecture, planning, complex debugging, and core feature implementation — but using their premium quotas on routine repo searches, boilerplate edits, code reviews, docs, or unit tests burns credits fast.
-
-`agentmux` splits the workload cleanly over MCP:
-
-| Layer | Examples | What it handles | Why |
-| --- | --- | --- | --- |
-| **Manager IDE** *(heavy thinking)* | **Antigravity**, **Claude Desktop**, **Codex**, **Claude Code**, **Cursor** | System architecture, planning, multi-file core code, final decisions | Spend premium credits only where top reasoning matters |
-| **Worker Subagents** *(via `agentmux`)* | **OpenCode**, **Kilo**, **Gemini CLI**, **Claude**, **Codex**, **Cline**, **DeepSeek Harness** | Code reviews, codebase investigation, unit tests, docs, boilerplate & scoped refactors | Offload simple & medium work to lower-cost or free-tier providers |
-| **Quick Q&A & Ask-Only** *(MCP, CLI, or TUI)* | Built-in **`qa`** role via `agentmux tui` / `agentmux run` / MCP | *"Where is auth handled?"*, *"Explain this function"*, error explanations, quick second opinions | Get instant read-only answers without burning heavy IDE quota or launching a bloated IDE |
-
-## Why `agentmux`?
-
-- **Credit-smart delegation over MCP:** Your main IDE stays in charge and calls `run_agent` on named roles (`qa`, `reviewer`, `investigator`, `test-writer`, `doc-writer`, etc.) backed by whichever external CLI & model you choose in `agentmux.toml`.
-- **Fast standalone Q&A:** Need to just ask a question about a file, error, or concept? Run `agentmux tui` or `agentmux run` directly in your terminal (~8 MB RAM) with optional file context (`-f`) and multi-turn `session_id` continuity — no premium IDE credits needed.
-- **Multi-backend in one Rust binary:** Route different roles or ad-hoc calls to `opencode`, `kilo`, `gemini`, `claude`, `codex`, `cline`, or `deepseek` (`dsh`) with zero Node/Python runtime overhead.
-- **Windows-first CLI & shim resolution:** Unwraps npm `.cmd` wrappers directly to native `.exe` binaries (`opencode.exe`) or `node.exe <script>` without spawning `cmd.exe` or failing with `ENOENT`.
-- **No `stdin` deadlocks:** Spawns child CLIs with `stdin = null`, bounded async pipe readers, and full process-tree termination on timeout.
-- **Smart OpenCode state isolation:** Isolates `XDG_DATA_HOME` / `XDG_STATE_HOME` per run (preserving `auth.json` and `model.json`) so background worker subagents do not collide with a running OpenCode Desktop database lock.
-- **Session continuity:** Returns `session_id` in MCP metadata so multi-turn worker tasks can resume cleanly.
-- **Pure Rust terminal UI:** `agentmux tui` gives a full `ratatui` dashboard (backends, roles, templates, Markdown import, run form with live streaming activity, run history) with zero webviews and ~5–15 MB RAM.
-
-## Quick Start
-
-### 1. Download a prebuilt binary (or build from source)
-
-Download the prebuilt single binary for **Windows (x86_64)**, **macOS (Apple Silicon & Intel)**, or **Linux (x86_64 & ARM64)** from the [GitHub Releases](https://github.com/adam0307a/agentmux/releases/latest) page, or build from source:
+Grab the prebuilt binary (~2 MB) for **Windows (x86_64)**, **macOS (Apple Silicon & Intel)**, or **Linux (x86_64 & ARM64)** from [GitHub Releases](https://github.com/adam0307a/agentmux/releases/latest), or build locally:
 
 ```bash
 cargo build --release
 ```
 
-The single binary is produced at `target/release/agentmux.exe` (or `target/release/agentmux` on macOS/Linux).
-
-> The TUI is a default cargo feature. For a headless MCP-only binary, build with
-> `cargo build --release --no-default-features`.
-
-### 2. Verify installed worker backends
+### 2. Launch the Terminal UI
 
 ```bash
-./target/release/agentmux.exe doctor
+./agentmux tui
 ```
 
-### 3. Configure worker roles (optional)
+That's it — **no JSON config, no TOML file, no MCP setup needed.** `agentmux` auto-detects every coding CLI installed on your machine and lets you start immediately:
 
-Copy `agents.example.toml` to `agentmux.toml` in your project root (or `%APPDATA%\agentmux\agentmux.toml` / `~/.config/agentmux/agentmux.toml`):
+- **Free / low-cost Q&A & coding tasks:** Pick any installed CLI (including free-tier models via **OpenCode**, **Kilo**, **Cline**, **DeepSeek Harness**, or **Gemini CLI**), leave `Model` blank to use its automatic default, type a prompt, and press `Ctrl+R`.
+- **Continue your IDE chat with 0 credits (`Ctrl+G`):** Attach your recent **Antigravity**, **Claude Code**, or **Codex** session directly from local disk — no LLM calls, automatic API-key redaction (`[REDACTED]`), toggleable `Chat only` vs `Full trace` preview — then ask follow-up questions or delegate edits to cheaper/free workers.
+- **Attach files & screenshots effortlessly:** Type `@` inside `Prompt` or `Files` for fuzzy file/image autocomplete, drag-and-drop paths, or press `Alt+V` / `Ctrl+V` to paste a clipboard screenshot (`Win+Shift+S`).
+- **One-shot CLI without even opening the TUI:**
+  ```bash
+  # Ask a quick question or delegate a task directly from your shell
+  agentmux run --backend opencode "Explain how auth middleware works in this repo"
+
+  # Or attach your latest Antigravity / Claude Code / Codex session and open the TUI
+  agentmux attach antigravity latest
+  ```
+
+## The Core Idea: Save Premium Credits Where It Counts
+
+Top-tier AI IDEs like **Antigravity**, **Claude Desktop**, **Claude Code**, **Codex**, and **Cursor** shine at architecture, planning, and complex multi-file engineering — but burning their premium quotas on routine questions, code reviews, boilerplate edits, docs, or unit tests drains credits fast.
+
+| Layer | How you use it | What it handles | Why |
+| --- | --- | --- | --- |
+| **Manager IDE** *(heavy thinking)* | **Antigravity**, **Claude Desktop**, **Codex**, **Claude Code**, **Cursor** | Architecture, planning, core features, tricky debugging | Save premium credits for hard problems |
+| **Free / Low-Cost Q&A & Tasks** *(standalone TUI/CLI — no MCP)* | `agentmux tui` / `agentmux run` + `Ctrl+G` IDE session bridge | *"Explain this function"*, *"Where is auth handled?"*, follow-up questions on your IDE chat, scoped edits, tests, docs | **0 setup, 0 IDE credits** — use free/cheap CLI models right from a ~8 MB terminal UI |
+| **Automated Subagents** *(optional MCP)* | `agentmux serve` connected to your IDE | IDE automatically calls `run_agent` on roles (`qa`, `reviewer`, `investigator`, `test-writer`, etc.) | Hands-free delegation when you want it |
+
+## Why `agentmux`?
+
+- **Zero-config start:** Works out of the box with `agentmux tui` — MCP and `agentmux.toml` are completely optional.
+- **Zero-credit IDE session bridge (`Ctrl+G`):** Extracts clean recent turns from **Antigravity**, **Claude Code**, and **Codex** logs locally (with automatic secret/API-key redaction) so cheaper workers have full context.
+- **7 CLI backends in one ~2 MB Rust binary:** Route tasks to `opencode`, `kilo`, `gemini`, `claude`, `codex`, `cline`, or `deepseek` (`dsh`) with zero Node/Python wrapper overhead.
+- **Pure-Rust `ratatui` TUI (~5–15 MB RAM):** Backends status, built-in role templates (`qa`, `reviewer`, `investigator`, `implementer`, `security-auditor`, `test-writer`, `architect`, `refactorer`, `doc-writer`), `.md` role import, live JSON activity stream, and session history — works over SSH on Windows, macOS, and Linux.
+- **Windows-first reliability:** Unwraps npm/Desktop `.cmd` shims directly to native executables or `node.exe <script>` without spawning `cmd.exe`, closes `stdin = null` to prevent pipe deadlocks, kills full process trees on timeout/cancel, and isolates OpenCode state per run to avoid desktop DB locks.
+
+## Terminal UI
+
+| Tab | What it shows |
+| --- | --- |
+| **`F1` Backends** | All seven CLIs with `ready`/`missing` status, how each npm/Desktop shim was resolved, and the exact command. `r` re-detects, `Enter` sends the backend straight to the Run form. |
+| **`F2` Roles** | Optional reusable roles from `agentmux.toml` plus a scrollable detail pane. `Enter` loads into Run, `n` creates a role, `t` adds from built-in templates, `i` imports `.md` agent files/folders, `e` edits, `d` deletes. |
+| **`F3` Run** | Form (`Role`, `Backend`, `Model` with auto-default hint, `Permission`, `Cwd`, `Files` with `@` picker, `Session`, `IDE Ctx` with `Ctrl+G`, multi-line `Prompt`) next to a live **Activity** log and scrollable **Result** pane. |
+| **`F4` History** | Every run in the session with status, elapsed time, and `session_id`. `s` continues the conversation in Run, `w` exports the result to Markdown. |
+
+### Key Bindings
+
+| Key | Action |
+| --- | --- |
+| `F1`–`F4` / `Alt+1`–`Alt+4` | Switch tab |
+| `Tab` / `Shift+Tab` / `↑` `↓` | Move between fields (inside multi-line `Prompt`, `↑` `↓` move the cursor) |
+| `←` `→` or `Space` | Cycle selector fields (`Role`, `Backend`, `Permission`) |
+| `@` (in `Files` or `Prompt`) | Open fuzzy file & image picker for `Cwd` (`[IMG]` badges, `↑` `↓` / mouse scroll, `Enter`/`Tab` attach) |
+| `Ctrl+G` | Open **Attach IDE Session** picker (Antigravity, Claude Code, Codex) — `F2` filter IDE, `F3`/`Ctrl+O` toggle `Chat only` vs `Full trace`, `Enter` attach with 0 IDE credits |
+| Drag & drop / `Alt+V` (`Ctrl+V`) | Drop files/images or paste a clipboard screenshot (`Win+Shift+S`) as a PNG attachment |
+| `Ctrl+R` or `F5` | Start a run (auto-clears `Prompt` on launch) |
+| `Ctrl+X` | Cancel the active run (terminates the full process tree) |
+| `Ctrl+A` / `Ctrl+D` / `Ctrl+Backspace` | Select all / clear field / delete word backwards |
+| `Ctrl+L` | Clear activity log and result |
+| `Ctrl+Q` / `q` | Quit (`q` works everywhere outside text inputs) |
+| Mouse wheel / touchpad | Scroll Activity, Result, Session Picker (`Recent Sessions` & `Preview`), and `@` File Picker |
+
+## CLI Commands
+
+| Command | Purpose |
+| --- | --- |
+| `agentmux tui [--attach antigravity]` | Interactive terminal UI (recommended starting point — no config required) |
+| `agentmux attach <antigravity\|claude\|codex> [id\|latest]` | Extract a clean redacted local session snapshot (0 IDE credits) and open the TUI ready for follow-up questions |
+| `agentmux run --backend <name> "<prompt>"` | One-shot subagent run or quick Q&A from the shell (`-f <file>` attaches context) |
+| `agentmux doctor [--json]` | Detect installed CLI backends (`opencode`, `kilo`, `gemini`, `claude`, `codex`, `cline`, `deepseek`) |
+| `agentmux sessions [ide] [--json]` | List recent local IDE sessions with short IDs and titles |
+| `agentmux list [--json]` | List configured roles (if using `agentmux.toml`) |
+| `agentmux serve` *(optional)* | Run as an MCP stdio server for Manager IDE integration |
+
+---
+
+## Optional: Connect to Your Manager IDE Over MCP
+
+> **Skip this section if you only want the TUI or CLI.** Connect MCP only when you want Antigravity, Claude Desktop, or Claude Code to delegate tasks to worker agents automatically via `run_agent`.
+
+<details>
+<summary><strong>Antigravity / Claude Desktop JSON snippet</strong></summary>
+
+Add to `~/.gemini/config/mcp_config.json` (Antigravity) or `claude_desktop_config.json` (Claude Desktop):
+
+```json
+{
+  "mcpServers": {
+    "agentmux": {
+      "command": "/path/to/agentmux",
+      "args": ["serve"]
+    }
+  }
+}
+```
+
+</details>
+
+<details>
+<summary><strong>Claude Code one-liner</strong></summary>
+
+```bash
+claude mcp add agentmux -- /path/to/agentmux serve
+```
+
+</details>
+
+<details>
+<summary><strong>Optional <code>agentmux.toml</code> reusable roles</strong></summary>
+
+You can create and edit roles visually inside `agentmux tui` (`F2 Roles` → `t` for built-in templates or `n` for new role), or copy `agents.example.toml` to `agentmux.toml`:
 
 ```toml
 [defaults]
@@ -70,91 +146,16 @@ permission = "read-only"
 prompt_file = "examples/agents/reviewer.md"
 ```
 
-Even without a config file, `run_agent` works out of the box when your manager IDE passes `backend` directly.
+Even without `agentmux.toml`, MCP `run_agent` works out of the box when your IDE passes `backend` directly.
 
-### 4. Or use the terminal UI
-
-```bash
-./target/release/agentmux.exe tui
-```
-
-## Terminal UI
-
-Pure Rust (`ratatui` + `crossterm`) — no webview, no browser, works over SSH on Windows, macOS and Linux.
-
-| Tab | What it shows |
-| --- | --- |
-| **Backends** | All seven CLIs with `ready`/`missing` status, how each npm/Desktop shim was resolved, and the exact command. `r` re-detects, `Enter` sends the backend to the Run form. |
-| **Roles** | Roles from `agentmux.toml` plus a scrollable detail pane (model, permission, timeout, isolation, resolved system prompt). `Enter` loads the role into the Run form, `n` creates a role, `t` adds from built-in role templates, `i` imports `.md` role files/folders, `e` edits the selected one, `d` deletes it (asks for confirmation). |
-| **Run** | Form (role, backend, model, permission, cwd, files with `@` autocomplete picker, session, multi-line prompt) next to a live **Activity** log (backend JSON events summarized to one line each) and the final **Result** pane. |
-| **History** | Every run in the session with status, elapsed time and session id. `s` continues a session in the Run form, `w` writes the result to `agentmux-run-NN-<label>.md`. |
-
-Key bindings:
-
-| Key | Action |
-| --- | --- |
-| `F1`–`F4` / `Alt+1`–`Alt+4` | Switch tab |
-| `Tab` / `Shift+Tab` / `↑` `↓` | Next / previous field (Run tab, role editor), toggle detail focus (Roles, History). Inside the multi-line prompt `↑` `↓` move the cursor. |
-| `←` `→` or `Space` | Change a selector field (role, backend, permission, isolate state) |
-| `Ctrl+A` / `Ctrl+D` | Select all text in the active input/prompt / clear the entire field instantly |
-| `Ctrl+Backspace` / `Ctrl+W` | Delete word backwards (`Ctrl+U` / `Ctrl+K` delete to start / end of line) |
-| `@` (in `Files` or `Prompt`) | Open live file & image picker for `Cwd` (fuzzy filter, `[IMG]` badges, `↑` `↓` select, `Enter`/`Tab` insert & attach, `Esc` close) |
-| `Ctrl+G` | Open **Attach IDE Session** picker (Antigravity, Claude Code, Codex) — extracts clean recent turns locally with zero LLM calls and automatic API-key redaction |
-| Drag & drop / `Alt+V` (`Ctrl+V`) | Drop files/images directly into `Prompt`/`Files`, or paste a clipboard screenshot (`Win+Shift+S`) as a temporary PNG attachment |
-| `Ctrl+R` or `F5` | Start a run |
-| `Ctrl+X` | Cancel the active run (kills the whole process tree) |
-| `Ctrl+L` | Clear activity log and result |
-| `Ctrl+C` | Cancel the active run, or quit when idle |
-| `Ctrl+Q` / `q` | Quit (`q` works everywhere except while typing in a text field) |
-| Mouse wheel | Scroll the activity log, result or detail pane under the pointer |
-
-### Managing roles from the UI
-
-- Press `n` on the **Roles** tab to open the role editor (name, description, backend, model, CLI agent, variant, permission, timeout, state isolation, prompt file, multi-line system prompt) and `Ctrl+S` to save. `e` edits the selected role — changing the name renames it — and `d` deletes it after a second `d`.
-- Press `t` to open the **Built-in Role Templates** picker (`reviewer`, `investigator`, `implementer`, `security-auditor`, `test-writer`, `architect`, `refactorer`, `doc-writer`, `qa`): press `a` to add immediately or `Enter` to customize in the Role Editor first.
-- Press `i` to **Import Roles from Markdown**: point to a single `.md` file or a directory of `.md` files (YAML frontmatter such as `name`, `description`, `backend`, `model`, `permission`, `tools`, `timeout_sec` + Markdown system prompt body). Press `a` to import one, `A` to import all, or `Enter` to edit before saving.
-- Multi-line prompt fields support bracketed paste, `Ctrl+A` select-all, `Ctrl+D` instant clear, `Ctrl+Backspace`/`Ctrl+W` word deletion, and `Ctrl+Left`/`Ctrl+Right`/`PgUp`/`PgDn` navigation.
-
-Saving writes the whole configuration back to the file it was loaded from; when no config file exists yet, `agentmux.toml` is created in the current working directory (or at `AGENTMUX_CONFIG` when that variable is set). The file is rewritten from the in-memory config, so comments in a hand-written `agentmux.toml` are not preserved.
-
-## CLI Commands
-
-| Command | Purpose |
-| --- | --- |
-| `agentmux` / `agentmux serve` | MCP stdio server |
-| `agentmux doctor [--json]` | Probe installed backends and shim resolution |
-| `agentmux list [--json]` | List configured roles |
-| `agentmux run --backend opencode "<prompt>"` | One-shot subagent run or quick Q&A from the shell (`-f <file>` attaches context) |
-| `agentmux tui [--attach antigravity]` | Interactive terminal UI (optionally pre-attaching an IDE session) |
-| `agentmux attach <antigravity\|claude\|codex> [id\|latest]` | Extract a clean redacted context snapshot locally (0 IDE credits) and open the TUI ready to ask follow-up questions |
-| `agentmux sessions [ide] [--json]` | List recent local IDE sessions with short IDs and titles |
-
-## Connect to Your Manager IDE
-
-### Antigravity (`~/.gemini/config/mcp_config.json`) or Claude Desktop (`claude_desktop_config.json`)
-
-```json
-{
-  "mcpServers": {
-    "agentmux": {
-      "command": "/path/to/agentmux",
-      "args": ["serve"]
-    }
-  }
-}
-```
-
-### Claude Code
-
-```bash
-claude mcp add agentmux -- /path/to/agentmux serve
-```
-
-## MCP Tools
-
+**MCP Tools exposed by `agentmux serve`:**
 - `list_backends` — Detects installed CLI backends and how each binary/shim is resolved.
 - `list_agents` — Lists configured worker roles from `agentmux.toml`.
-- `run_agent` — Delegates a task to a configured `agent` role and/or explicit `backend`, supporting `model`, `permission` (`read-only`, `safe-edit`, `yolo`), `files`, `session_id`, and `timeout_sec`.
+- `run_agent` — Delegates a task to a configured `agent` role and/or explicit `backend` (`model`, `permission`: `read-only` / `safe-edit` / `yolo`, `files`, `session_id`, `timeout_sec`).
+
+</details>
+
+> For a headless MCP-only binary without TUI dependencies, build with `cargo build --release --no-default-features`.
 
 ## Roadmap (`v0.2`)
 
