@@ -2726,6 +2726,8 @@ impl App {
             let _ = done_tx.send(RunEvent::Finished(result));
         });
 
+        self.prompt.clear();
+        self.file_picker = None;
         self.cancel_tx = Some(cancel_tx);
         self.active = Some(ActiveRun {
             label: label.clone(),
