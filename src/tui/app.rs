@@ -21,7 +21,8 @@ use crate::roles::{
     ImportedRole, RoleTemplate, builtin_templates, load_roles_from_path, unique_role_name,
 };
 use crate::sessions::{
-    IdeKind, IdeSession, discover_sessions, export_session_context, extract_clean_markdown,
+    DEFAULT_CONTEXT_MAX_CHARS, IdeKind, IdeSession, discover_sessions, export_session_context,
+    extract_clean_markdown,
 };
 
 use super::StartupAttach;
@@ -632,7 +633,7 @@ impl SessionPicker {
         if self.preview_cache_id.as_deref() == Some(key.as_str()) {
             return;
         }
-        self.preview_text = match extract_clean_markdown(&sess, 6_000) {
+        self.preview_text = match extract_clean_markdown(&sess, DEFAULT_CONTEXT_MAX_CHARS) {
             Ok(md) => md,
             Err(err) => format!("Failed to preview session: {err}"),
         };
@@ -1739,10 +1740,11 @@ impl App {
                     picker.preview_focus = !picker.preview_focus;
                 }
                 KeyCode::F(2) => picker.cycle_filter(1),
+                KeyCode::F(3) => action = Action::AttachRaw,
+                KeyCode::Char('o' | 'O') if ctrl => action = Action::AttachRaw,
                 KeyCode::Left if alt => picker.cycle_filter(-1),
                 KeyCode::Right if alt => picker.cycle_filter(1),
                 KeyCode::Char('r' | 'R') if ctrl => picker.refresh(),
-                KeyCode::Enter if alt => action = Action::AttachRaw,
                 KeyCode::Enter => action = Action::AttachClean,
                 _ if picker.preview_focus => match key.code {
                     KeyCode::Up | KeyCode::Char('k') => {

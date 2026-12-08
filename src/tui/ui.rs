@@ -156,7 +156,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
     let hints = if app.session_picker.is_some() {
-        "Type to search · ↑↓ select · F2/Alt+←→ IDE filter · Enter attach · Alt+Enter raw · Ctrl+R refresh · Tab preview · Esc clear/close"
+        "Type to search · ↑↓ select · F2 IDE filter · Enter attach · F3/Ctrl+O raw · Ctrl+R refresh · Tab preview · Esc close"
     } else {
         match app.tab {
             Tab::Backends => {
@@ -329,13 +329,13 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
         .preview_text
         .lines()
         .map(|l| {
-            let style = if l.starts_with("## User") {
+            let style = if l.starts_with("## ") && l.ends_with(". User") {
                 Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
-            } else if l.starts_with("## Assistant") {
+            } else if l.starts_with("## ") && l.ends_with(". Assistant") {
                 Style::default().fg(OK).add_modifier(Modifier::BOLD)
             } else if l.starts_with("# ") {
                 Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
-            } else if l.starts_with("- ") || l == "---" {
+            } else if l.starts_with("- ") || l == "---" || l.starts_with("_(") {
                 Style::default().fg(DIM)
             } else {
                 Style::default().fg(Color::Gray)
@@ -346,7 +346,7 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
     render_scrollable(
         frame,
         cols[1],
-        " Clean Context Preview (Enter attach · R raw) ".to_string(),
+        " Clean Context Preview (Enter attach · F3/Ctrl+O raw) ".to_string(),
         preview_lines,
         &mut scroll,
         picker.preview_focus,

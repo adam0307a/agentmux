@@ -91,8 +91,9 @@ pub struct Turn {
     pub text: String,
 }
 
-/// Default character budget for extracted clean Markdown context (~7k tokens).
-pub const DEFAULT_CONTEXT_MAX_CHARS: usize = 28_000;
+/// Default character budget for extracted clean Markdown context (~24k tokens).
+/// Fits most full conversations from Turn 1 to the end while staying ~20x smaller than raw JSONL.
+pub const DEFAULT_CONTEXT_MAX_CHARS: usize = 96_000;
 
 /// Discover recent local IDE sessions sorted newest-first.
 pub fn discover_sessions(filter: Option<IdeKind>, limit: usize) -> Vec<IdeSession> {
@@ -659,7 +660,8 @@ fn extract_text_from_content_value(val: &Value) -> String {
 // ----- formatting & secret redaction ----------------------------------------
 
 fn format_turns_markdown(session: &IdeSession, turns: &[Turn], max_chars: usize) -> String {
-    const MAX_SINGLE_TURN: usize = 3_600;
+    const MAX_SINGLE_TURN: usize = 4_000;
+    const HEAD_TURNS_ON_TRIM: usize = 4;
 
     let mut header = format!(
         "# IDE Session Context ({} · {})\n\n\
@@ -679,31 +681,70 @@ fn format_turns_markdown(session: &IdeSession, turns: &[Turn], max_chars: usize)
         return header;
     }
 
-    // Keep the most recent turns within `max_chars` so worker models stay fast and focused.
-    let budget = max_chars.saturating_sub(header.len() + 256);
-    let mut kept_rev: Vec<String> = Vec::new();
-    let mut used = 0usize;
+    let formatted: Vec<String> = turns
+        .iter()
+        .enumerate()
+        .map(|(idx, turn)| {
+            let redacted = redact_secrets(&turn.text);
+            let body = truncate_chars(&redacted, MAX_SINGLE_TURN);
+            format!("## {}. {}\n{}\n\n", idx + 1, turn.role, body)
+        })
+        .collect();
 
-    for turn in turns.iter().rev() {
-        let redacted = redact_secrets(&turn.text);
-        let body = truncate_chars(&redacted, MAX_SINGLE_TURN);
-        let block = format!("## {}\n{}\n\n", turn.role, body);
-        if used + block.len() > budget && !kept_rev.is_empty() {
+    let budget = max_chars.saturating_sub(header.len() + 256);
+    let total_len: usize = formatted.iter().map(String::len).sum();
+
+    if total_len <= budget {
+        header.push_str(&format!(
+            "- Turns included: all {} turns (from message #1; tool outputs stripped; secrets redacted)\n\n---\n\n",
+            turns.len()
+        ));
+        for block in formatted {
+            header.push_str(&block);
+        }
+        return header;
+    }
+
+    // Session exceeds budget: keep the opening turns (original goal) + most recent turns.
+    let head_cap = HEAD_TURNS_ON_TRIM.min(formatted.len());
+    let mut head_blocks: Vec<&str> = Vec::new();
+    let mut used = 0usize;
+    let head_budget = budget / 4;
+    for block in formatted.iter().take(head_cap) {
+        if used + block.len() > head_budget && !head_blocks.is_empty() {
             break;
         }
         used += block.len();
-        kept_rev.push(block);
+        head_blocks.push(block.as_str());
     }
 
-    let kept_count = kept_rev.len();
+    let head_count = head_blocks.len();
+    let mut tail_rev: Vec<&str> = Vec::new();
+    for block in formatted[head_count..].iter().rev() {
+        if used + block.len() > budget && !tail_rev.is_empty() {
+            break;
+        }
+        used += block.len();
+        tail_rev.push(block.as_str());
+    }
+    tail_rev.reverse();
+
+    let omitted = turns.len().saturating_sub(head_count + tail_rev.len());
     header.push_str(&format!(
-        "- Turns included: {kept_count} of {} (most recent; tool outputs stripped; secrets redacted)\n\n---\n\n",
+        "- Turns included: first {head_count} + last {} of {} (tool outputs stripped; secrets redacted)\n\n---\n\n",
+        tail_rev.len(),
         turns.len()
     ));
-
-    kept_rev.reverse();
-    for block in kept_rev {
-        header.push_str(&block);
+    for block in head_blocks {
+        header.push_str(block);
+    }
+    if omitted > 0 {
+        header.push_str(&format!(
+            "---\n\n_({omitted} earlier middle turns omitted to stay concise; press F3 for raw JSONL)_\n\n---\n\n"
+        ));
+    }
+    for block in tail_rev {
+        header.push_str(block);
     }
     header
 }
