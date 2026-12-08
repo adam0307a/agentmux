@@ -6,15 +6,30 @@
 use serde_json::Value;
 
 const MAX_LINE_CHARS: usize = 220;
+const MAX_THINKING_CHARS: usize = 1200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivityKind {
     Info,
     Event,
     Text,
+    Thinking,
     Tool,
     Warn,
     Error,
+}
+
+/// Reasoning / chain-of-thought text (newlines preserved; the TUI wraps it into dim lines).
+fn thinking_entry(text: &str) -> Option<(ActivityKind, String)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut kept: String = trimmed.chars().take(MAX_THINKING_CHARS).collect();
+    if trimmed.chars().count() > MAX_THINKING_CHARS {
+        kept.push('…');
+    }
+    Some((ActivityKind::Thinking, kept))
 }
 
 /// Summarize one line of backend stdout. Returns `None` for blank lines.
@@ -50,6 +65,17 @@ pub fn summarize_stderr_line(line: &str) -> Option<(ActivityKind, String)> {
 fn summarize_json(val: &Value) -> Option<(ActivityKind, String)> {
     let ty = val.get("type").and_then(Value::as_str).unwrap_or("event");
 
+    // opencode / kilo (`--thinking`) emit `reasoning` events carrying the thought text.
+    if ty == "reasoning" {
+        let text = val
+            .get("part")
+            .and_then(|p| p.get("text"))
+            .or_else(|| val.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        return thinking_entry(text);
+    }
+
     // opencode / kilo wrap payloads in `part`.
     if let Some(part) = val.get("part") {
         if let Some(text) = part.get("text").and_then(Value::as_str)
@@ -79,7 +105,17 @@ fn summarize_json(val: &Value) -> Option<(ActivityKind, String)> {
     }
 
     match ty {
-        "hook_event" | "thinking" => None,
+        "hook_event" => None,
+        "thinking" => {
+            let text = val
+                .get("thinking")
+                .or_else(|| val.get("text"))
+                .or_else(|| val.get("delta"))
+                .or_else(|| val.get("content"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            thinking_entry(text)
+        }
         "agent_event" => summarize_cline_agent_event(val),
         "run_result" => summarize_cline_run_result(val),
         "session" => {
@@ -152,6 +188,22 @@ fn summarize_json(val: &Value) -> Option<(ActivityKind, String)> {
                 })
                 .unwrap_or_default();
             if text.trim().is_empty() {
+                // Claude Code `stream-json` carries reasoning as `thinking` content blocks.
+                let thought = val
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|i| i.get("thinking").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                if let Some(entry) = thinking_entry(&thought) {
+                    return Some(entry);
+                }
                 Some((ActivityKind::Event, "assistant".to_string()))
             } else {
                 Some((ActivityKind::Text, truncate(text.trim())))
@@ -228,6 +280,13 @@ fn summarize_cline_agent_event(val: &Value) -> Option<(ActivityKind, String)> {
                 } else {
                     Some((ActivityKind::Text, truncate(text)))
                 }
+            } else if ct == "reasoning" {
+                let text = ev
+                    .get("reasoning")
+                    .or_else(|| ev.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                thinking_entry(text)
             } else {
                 None
             }
@@ -396,6 +455,18 @@ fn summarize_codex_item(val: &Value) -> (ActivityKind, String) {
                 .unwrap_or("");
             (ActivityKind::Text, truncate(text.trim()))
         }
+        "reasoning"
+            if item
+                .and_then(|i| i.get("text"))
+                .and_then(Value::as_str)
+                .is_some_and(|t| !t.trim().is_empty()) =>
+        {
+            let text = item
+                .and_then(|i| i.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            thinking_entry(text).unwrap_or((ActivityKind::Event, String::new()))
+        }
         "command_execution" => {
             let command = item
                 .and_then(|i| i.get("command"))
@@ -562,6 +633,43 @@ mod tests {
         .unwrap();
         assert_eq!(kind, ActivityKind::Info);
         assert_eq!(text, "result: completed");
+    }
+
+    #[test]
+    fn summarizes_reasoning_from_every_backend() {
+        let (kind, text) = summarize_stdout_line(
+            r#"{"type":"reasoning","part":{"type":"reasoning","text":"Let me check the config first."}}"#,
+        )
+        .unwrap();
+        assert_eq!(kind, ActivityKind::Thinking);
+        assert_eq!(text, "Let me check the config first.");
+
+        let (kind, text) = summarize_stdout_line(
+            r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"plan: read Cargo.toml"}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(kind, ActivityKind::Thinking);
+        assert_eq!(text, "plan: read Cargo.toml");
+
+        let (kind, text) = summarize_stdout_line(
+            r#"{"type":"agent_event","event":{"type":"content_end","contentType":"reasoning","reasoning":"weighing options"}}"#,
+        )
+        .unwrap();
+        assert_eq!(kind, ActivityKind::Thinking);
+        assert_eq!(text, "weighing options");
+
+        let (kind, text) = summarize_stdout_line(
+            r#"{"type":"item.completed","item":{"type":"reasoning","text":"checking tests"}}"#,
+        )
+        .unwrap();
+        assert_eq!(kind, ActivityKind::Thinking);
+        assert_eq!(text, "checking tests");
+
+        let (kind, text) =
+            summarize_stdout_line(r#"{"type":"thinking","text":"hmm"}"#).unwrap();
+        assert_eq!(kind, ActivityKind::Thinking);
+        assert_eq!(text, "hmm");
+        assert!(summarize_stdout_line(r#"{"type":"thinking"}"#).is_none());
     }
 
     #[test]

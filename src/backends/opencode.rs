@@ -60,6 +60,8 @@ pub async fn run(req: RunRequest) -> Result<RunResult> {
 
     args.push("--format".to_string());
     args.push("json".to_string());
+    // Emit `reasoning` events so the TUI can show the model's thinking.
+    args.push("--thinking".to_string());
     args.push("--auto".to_string());
     // Prompt MUST precede `-f` because yargs treats `-f` as a variadic array.
     args.push(formatted_prompt);

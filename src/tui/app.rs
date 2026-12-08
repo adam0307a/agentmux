@@ -695,6 +695,7 @@ pub struct App {
     pub cfg: AppConfig,
     pub tab: Tab,
     pub theme: ThemeKind,
+    pub show_thinking: bool,
     pub should_quit: bool,
     pub tick: usize,
 
@@ -777,6 +778,7 @@ impl App {
             } else {
                 super::theme::load_saved_theme()
             },
+            show_thinking: true,
             should_quit: false,
             tick: 0,
             backends,
@@ -1177,6 +1179,20 @@ impl App {
                 }
                 _ => {}
             }
+        }
+
+        if !ctrl && !alt && key.code == KeyCode::F(8) {
+            self.show_thinking = !self.show_thinking;
+            self.activity_back = 0;
+            self.set_status(
+                if self.show_thinking {
+                    "Thinking: shown"
+                } else {
+                    "Thinking: hidden"
+                },
+                MsgKind::Info,
+            );
+            return;
         }
 
         if !ctrl && !alt && key.code == KeyCode::F(7) {
@@ -3174,11 +3190,22 @@ impl App {
                 }
             }
             if let Some((kind, text)) = summarize_stdout_line(&line) {
-                self.push_activity(kind, text);
+                self.push_summarized(kind, text);
             }
         }
         if self.partial_out.len() > 64 * 1024 {
             self.partial_out.clear();
+        }
+    }
+
+    /// Push a summarized event; reasoning text is word-wrapped into several dim lines.
+    fn push_summarized(&mut self, kind: ActivityKind, text: String) {
+        if kind != ActivityKind::Thinking {
+            self.push_activity(kind, text);
+            return;
+        }
+        for line in wrap_thinking(&text, 96, 12) {
+            self.push_activity(ActivityKind::Thinking, line);
         }
     }
 
@@ -3198,7 +3225,7 @@ impl App {
     fn flush_partials(&mut self) {
         let out = std::mem::take(&mut self.partial_out);
         if let Some((kind, text)) = summarize_stdout_line(&out) {
-            self.push_activity(kind, text);
+            self.push_summarized(kind, text);
         }
         let err = std::mem::take(&mut self.partial_err);
         if let Some((kind, text)) = summarize_stderr_line(&err) {
@@ -3546,6 +3573,27 @@ mod tests {
         app.handle_key(key(KeyCode::Enter));
         assert!(app.prompt.is_empty());
         assert_eq!(app.prompt.line_count(), 1);
+    }
+
+    #[test]
+    fn thinking_is_wrapped_and_f8_toggles_visibility() {
+        let mut app = test_app();
+        app.push_summarized(
+            ActivityKind::Thinking,
+            "first line\nsecond ".to_string() + &"word ".repeat(60),
+        );
+        let n = app
+            .activity
+            .iter()
+            .filter(|l| l.kind == ActivityKind::Thinking)
+            .count();
+        assert!(n >= 3, "expected wrapped thinking lines, got {n}");
+
+        assert!(app.show_thinking);
+        app.handle_key(key(KeyCode::F(8)));
+        assert!(!app.show_thinking);
+        app.handle_key(key(KeyCode::F(8)));
+        assert!(app.show_thinking);
     }
 
     #[test]
@@ -4600,6 +4648,33 @@ fn scan_cwd_files(root: &Path) -> Vec<String> {
         }
         for sub in subdirs {
             queue.push_back((sub, depth + 1));
+        }
+    }
+    out
+}
+
+/// Word-wrap reasoning text into at most `max_lines` lines of ~`width` chars.
+fn wrap_thinking(text: &str, width: usize, max_lines: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    'outer: for para in text.lines() {
+        let mut cur = String::new();
+        for word in para.split_whitespace() {
+            if !cur.is_empty() && cur.chars().count() + 1 + word.chars().count() > width {
+                out.push(std::mem::take(&mut cur));
+                if out.len() >= max_lines {
+                    break 'outer;
+                }
+            }
+            if !cur.is_empty() {
+                cur.push(' ');
+            }
+            cur.push_str(word);
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+            if out.len() >= max_lines {
+                break;
+            }
         }
     }
     out

@@ -327,6 +327,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                         ("Alt+↑", "last"),
                         ("Ctrl+G", "session"),
                         ("Ctrl+N", "new thread"),
+                        ("F8", "thinking"),
                         ("F7", "theme"),
                     ]
                 } else {
@@ -1760,19 +1761,26 @@ fn draw_activity(frame: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
 
-    let total = app.activity.len();
+    let show_thinking = app.show_thinking;
+    let is_visible = |k: ActivityKind| show_thinking || k != ActivityKind::Thinking;
+    let total = app.activity.iter().filter(|l| is_visible(l.kind)).count();
     let max_back = total.saturating_sub(height);
     if app.activity_back > max_back {
         app.activity_back = max_back;
     }
     let start = total.saturating_sub(height + app.activity_back);
-    let lines: Vec<Line> = app.activity[start..]
+    let lines: Vec<Line> = app
+        .activity
         .iter()
+        .filter(|l| is_visible(l.kind))
+        .skip(start)
         .map(|l| {
-            Line::from(Span::styled(
-                truncate_end(&l.text, width),
-                kind_style(l.kind),
-            ))
+            let text = if l.kind == ActivityKind::Thinking {
+                format!("∴ {}", l.text)
+            } else {
+                l.text.clone()
+            };
+            Line::from(Span::styled(truncate_end(&text, width), kind_style(l.kind)))
         })
         .collect();
     frame.render_widget(Paragraph::new(lines), inner);
@@ -2266,10 +2274,14 @@ fn kind_style(kind: ActivityKind) -> Style {
         ActivityKind::Info => th().text_muted,
         ActivityKind::Event => th().text_muted,
         ActivityKind::Text => th().text,
+        ActivityKind::Thinking => th().dim,
         ActivityKind::Tool => th().warn,
         ActivityKind::Warn => th().warn,
         ActivityKind::Error => th().err,
     };
+    if kind == ActivityKind::Thinking {
+        return Style::default().fg(color).add_modifier(Modifier::ITALIC);
+    }
     Style::default().fg(color)
 }
 
