@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crossterm::event::{
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
 use tokio::sync::{mpsc, watch};
@@ -652,13 +652,16 @@ impl SessionPicker {
     }
 }
 
-/// Rectangles from the last frame, used for mouse wheel hit-testing.
+/// Rectangles from the last frame, used for mouse wheel and click hit-testing.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HitAreas {
     pub activity: Option<Rect>,
     pub result: Option<Rect>,
     pub roles_detail: Option<Rect>,
     pub history_detail: Option<Rect>,
+    pub session_list: Option<Rect>,
+    pub session_preview: Option<Rect>,
+    pub file_picker: Option<Rect>,
 }
 
 pub struct App {
@@ -1693,11 +1696,6 @@ impl App {
     }
 
     fn handle_mouse(&mut self, mouse: MouseEvent) {
-        let up = match mouse.kind {
-            MouseEventKind::ScrollUp => true,
-            MouseEventKind::ScrollDown => false,
-            _ => return,
-        };
         let inside = |r: Option<Rect>| {
             r.map(|r| {
                 mouse.column >= r.x
@@ -1707,7 +1705,72 @@ impl App {
             })
             .unwrap_or(false)
         };
+
+        // Handle clicks inside Session Picker and `@` File Picker.
+        if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+            if let Some(picker) = self.session_picker.as_mut() {
+                if let Some(rect) = self.hits.session_list
+                    && inside(Some(rect))
+                {
+                    let row_offset = (mouse.row - rect.y) as usize;
+                    let idx = picker.list_scroll + row_offset;
+                    if idx < picker.filtered.len() {
+                        picker.selected = idx;
+                        picker.preview_focus = false;
+                        picker.preview_scroll = 0;
+                        picker.refresh_preview();
+                    }
+                } else if inside(self.hits.session_preview) {
+                    picker.preview_focus = true;
+                }
+                return;
+            }
+            if let Some(rect) = self.hits.file_picker
+                && self.file_picker.is_some()
+                && inside(Some(rect))
+            {
+                let row_offset = (mouse.row - rect.y) as usize;
+                let clicked_valid = if let Some(picker) = self.file_picker.as_mut() {
+                    let idx = picker.scroll + row_offset;
+                    if idx < picker.matches.len() {
+                        picker.selected = idx;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if clicked_valid {
+                    self.accept_file_picker_selection();
+                }
+                return;
+            }
+            return;
+        }
+
+        let up = match mouse.kind {
+            MouseEventKind::ScrollUp => true,
+            MouseEventKind::ScrollDown => false,
+            _ => return,
+        };
         let delta: i32 = if up { -3 } else { 3 };
+
+        if let Some(picker) = self.session_picker.as_mut() {
+            if inside(self.hits.session_preview) {
+                picker.preview_scroll = apply_delta(picker.preview_scroll, delta);
+            } else {
+                picker.move_selection(if up { -1 } else { 1 });
+            }
+            return;
+        }
+
+        if let Some(picker) = self.file_picker.as_mut()
+            && inside(self.hits.file_picker)
+        {
+            picker.move_selection(if up { -1 } else { 1 });
+            return;
+        }
 
         match self.tab {
             Tab::Run => {

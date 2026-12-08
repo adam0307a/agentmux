@@ -276,6 +276,7 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
         .border_style(border_style(!picker.preview_focus));
     let list_inner = list_block.inner(cols[0]);
     frame.render_widget(list_block, cols[0]);
+    let preview_rect = cols[1];
 
     if list_inner.width > 0 && list_inner.height > 0 {
         let visible = list_inner.height as usize;
@@ -368,6 +369,8 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
         picker.preview_focus,
     );
     picker.preview_scroll = scroll;
+    app.hits.session_list = Some(list_inner);
+    app.hits.session_preview = Some(preview_rect);
 }
 
 // ----- Backends -------------------------------------------------------------
@@ -1008,6 +1011,8 @@ fn draw_run(frame: &mut Frame, area: Rect, app: &mut App) {
     ) && app.file_picker.is_some()
     {
         draw_file_picker(frame, area, app);
+    } else {
+        app.hits.file_picker = None;
     }
 }
 
@@ -1093,6 +1098,7 @@ fn draw_file_picker(frame: &mut Frame, area: Rect, app: &mut App) {
     };
 
     frame.render_widget(Paragraph::new(lines), inner);
+    app.hits.file_picker = Some(inner);
 }
 
 fn draw_form(frame: &mut Frame, area: Rect, app: &mut App) {
