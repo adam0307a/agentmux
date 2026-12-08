@@ -314,6 +314,25 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
     }
 
     #[test]
+    fn unwraps_cline_node_shim() {
+        let shim = r#"@ECHO off
+endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_modules\cline\bin\cline" %*
+"#;
+        let cmd_dir = Path::new("C:\\Users\\test\\AppData\\Roaming\\npm");
+        let cmd_path = cmd_dir.join("cline.cmd");
+        let resolved = parse_windows_cmd_shim(
+            shim,
+            cmd_dir,
+            &cmd_path,
+            |_| false,
+            || Some(PathBuf::from("C:\\Program Files\\nodejs\\node.exe")),
+        );
+
+        assert_eq!(resolved.resolution_kind, ResolutionKind::WindowsCmdNodeScript);
+        assert!(resolved.prefix_args[0].contains("cline"));
+    }
+
+    #[test]
     fn falls_back_to_cmd_for_unknown_batch_script() {
         let shim = "@echo off\npython something.py %*\n";
         let cmd_dir = Path::new("C:\\tools");

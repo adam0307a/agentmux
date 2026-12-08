@@ -1,4 +1,5 @@
 pub mod claude;
+pub mod cline;
 pub mod codex;
 pub mod gemini;
 pub mod opencode;
@@ -24,6 +25,7 @@ pub enum BackendKind {
     Gemini,
     Claude,
     Codex,
+    Cline,
 }
 
 impl BackendKind {
@@ -35,6 +37,7 @@ impl BackendKind {
             BackendKind::Gemini,
             BackendKind::Claude,
             BackendKind::Codex,
+            BackendKind::Cline,
         ]
     }
 
@@ -46,6 +49,7 @@ impl BackendKind {
             BackendKind::Gemini => &["gemini"],
             BackendKind::Claude => &["claude"],
             BackendKind::Codex => &["codex"],
+            BackendKind::Cline => &["cline"],
         }
     }
 
@@ -57,6 +61,7 @@ impl BackendKind {
             BackendKind::Gemini => "gemini",
             BackendKind::Claude => "claude",
             BackendKind::Codex => "codex",
+            BackendKind::Cline => "cline",
         }
     }
 }
@@ -77,6 +82,7 @@ impl FromStr for BackendKind {
             "gemini" => Ok(BackendKind::Gemini),
             "claude" | "claude-code" => Ok(BackendKind::Claude),
             "codex" => Ok(BackendKind::Codex),
+            "cline" | "cline-cli" => Ok(BackendKind::Cline),
             other => Err(format!("Unsupported backend '{other}'")),
         }
     }
@@ -240,5 +246,6 @@ pub async fn execute_backend(req: RunRequest) -> Result<RunResult> {
         BackendKind::Gemini => gemini::run(req).await,
         BackendKind::Claude => claude::run(req).await,
         BackendKind::Codex => codex::run(req).await,
+        BackendKind::Cline => cline::run(req).await,
     }
 }

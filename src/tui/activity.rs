@@ -27,7 +27,7 @@ pub fn summarize_stdout_line(line: &str) -> Option<(ActivityKind, String)> {
         return Some((ActivityKind::Event, truncate(trimmed)));
     }
     match serde_json::from_str::<Value>(trimmed) {
-        Ok(val) => Some(summarize_json(&val)),
+        Ok(val) => summarize_json(&val),
         Err(_) => Some((ActivityKind::Event, truncate(trimmed))),
     }
 }
@@ -47,14 +47,14 @@ pub fn summarize_stderr_line(line: &str) -> Option<(ActivityKind, String)> {
     Some((kind, truncate(trimmed)))
 }
 
-fn summarize_json(val: &Value) -> (ActivityKind, String) {
+fn summarize_json(val: &Value) -> Option<(ActivityKind, String)> {
     let ty = val.get("type").and_then(Value::as_str).unwrap_or("event");
 
     // opencode / kilo wrap payloads in `part`.
     if let Some(part) = val.get("part") {
         if let Some(text) = part.get("text").and_then(Value::as_str)
             && !text.trim().is_empty() {
-                return (ActivityKind::Text, truncate(text.trim()));
+                return Some((ActivityKind::Text, truncate(text.trim())));
             }
         if let Some(tool) = part.get("tool").and_then(Value::as_str) {
             let state = part.get("state");
@@ -74,16 +74,19 @@ fn summarize_json(val: &Value) -> (ActivityKind, String) {
                 line.push(' ');
                 line.push_str(title);
             }
-            return (ActivityKind::Tool, truncate(&line));
+            return Some((ActivityKind::Tool, truncate(&line)));
         }
     }
 
     match ty {
-        "error" => (
+        "hook_event" => None,
+        "agent_event" => summarize_cline_agent_event(val),
+        "run_result" => summarize_cline_run_result(val),
+        "error" => Some((
             ActivityKind::Error,
             truncate(&format!("error: {}", error_message(val))),
-        ),
-        "step_start" => (ActivityKind::Info, "step start".to_string()),
+        )),
+        "step_start" => Some((ActivityKind::Info, "step start".to_string())),
         "step_finish" => {
             let reason = val
                 .get("part")
@@ -91,9 +94,9 @@ fn summarize_json(val: &Value) -> (ActivityKind, String) {
                 .and_then(Value::as_str)
                 .unwrap_or("");
             if reason.is_empty() {
-                (ActivityKind::Info, "step finish".to_string())
+                Some((ActivityKind::Info, "step finish".to_string()))
             } else {
-                (ActivityKind::Info, format!("step finish ({reason})"))
+                Some((ActivityKind::Info, format!("step finish ({reason})")))
             }
         }
         "message" => {
@@ -101,9 +104,9 @@ fn summarize_json(val: &Value) -> (ActivityKind, String) {
             if role == "assistant"
                 && let Some(content) = val.get("content").and_then(Value::as_str)
                     && !content.trim().is_empty() {
-                        return (ActivityKind::Text, truncate(content.trim()));
+                        return Some((ActivityKind::Text, truncate(content.trim())));
                     }
-            (ActivityKind::Info, format!("message ({role})"))
+            Some((ActivityKind::Info, format!("message ({role})")))
         }
         "assistant" => {
             let text = val
@@ -119,9 +122,9 @@ fn summarize_json(val: &Value) -> (ActivityKind, String) {
                 })
                 .unwrap_or_default();
             if text.trim().is_empty() {
-                (ActivityKind::Event, "assistant".to_string())
+                Some((ActivityKind::Event, "assistant".to_string()))
             } else {
-                (ActivityKind::Text, truncate(text.trim()))
+                Some((ActivityKind::Text, truncate(text.trim())))
             }
         }
         "result" => {
@@ -132,9 +135,9 @@ fn summarize_json(val: &Value) -> (ActivityKind, String) {
             } else {
                 ActivityKind::Info
             };
-            (kind, truncate(&format!("result: {text}")))
+            Some((kind, truncate(&format!("result: {text}"))))
         }
-        "item.completed" => summarize_codex_item(val),
+        "item.completed" => Some(summarize_codex_item(val)),
         "thread.started" | "session.created" | "init" => {
             let sid = val
                 .get("thread_id")
@@ -143,16 +146,129 @@ fn summarize_json(val: &Value) -> (ActivityKind, String) {
                 .and_then(Value::as_str)
                 .unwrap_or("");
             if sid.is_empty() {
-                (ActivityKind::Info, ty.to_string())
+                Some((ActivityKind::Info, ty.to_string()))
             } else {
-                (ActivityKind::Info, format!("{ty}: {sid}"))
+                Some((ActivityKind::Info, format!("{ty}: {sid}")))
             }
         }
-        other => (
+        other => Some((
             ActivityKind::Event,
             truncate(&format!("{other}: {}", compact(val))),
-        ),
+        )),
     }
+}
+
+fn summarize_cline_agent_event(val: &Value) -> Option<(ActivityKind, String)> {
+    let ev = val.get("event")?;
+    let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
+    match ev_type {
+        "iteration_start" => {
+            let n = ev.get("iteration").and_then(Value::as_u64).unwrap_or(1);
+            Some((ActivityKind::Info, format!("step start (iteration {n})")))
+        }
+        "iteration_end" | "usage" => None,
+        "content_start" => {
+            let ct = ev.get("contentType").and_then(Value::as_str).unwrap_or("");
+            if ct == "tool" {
+                let tool = ev
+                    .get("toolName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool");
+                let hint = ev
+                    .get("input")
+                    .map(cline_tool_input_hint)
+                    .unwrap_or_default();
+                let line = if hint.is_empty() {
+                    format!("tool: {tool}")
+                } else {
+                    format!("tool: {tool} {hint}")
+                };
+                Some((ActivityKind::Tool, truncate(&line)))
+            } else {
+                // Skip token-by-token reasoning/text deltas; wait for `content_end`.
+                None
+            }
+        }
+        "content_end" => {
+            let ct = ev.get("contentType").and_then(Value::as_str).unwrap_or("");
+            if ct == "text" {
+                let text = ev.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                if text.is_empty() {
+                    None
+                } else {
+                    Some((ActivityKind::Text, truncate(text)))
+                }
+            } else {
+                None
+            }
+        }
+        "done" => {
+            let reason = ev
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("completed");
+            let kind = if matches!(reason, "error" | "failed" | "aborted") {
+                ActivityKind::Error
+            } else {
+                ActivityKind::Info
+            };
+            Some((kind, format!("done ({reason})")))
+        }
+        "error" => Some((
+            ActivityKind::Error,
+            truncate(&format!("error: {}", error_message(ev))),
+        )),
+        _ => None,
+    }
+}
+
+fn summarize_cline_run_result(val: &Value) -> Option<(ActivityKind, String)> {
+    let reason = val
+        .get("finishReason")
+        .and_then(Value::as_str)
+        .unwrap_or("completed");
+    let model = val
+        .get("model")
+        .and_then(|m| m.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let kind = if matches!(reason, "error" | "failed" | "aborted" | "max_mistakes") {
+        ActivityKind::Error
+    } else {
+        ActivityKind::Info
+    };
+    let line = if model.is_empty() {
+        format!("result: {reason}")
+    } else {
+        format!("result: {reason} ({model})")
+    };
+    Some((kind, truncate(&line)))
+}
+
+fn cline_tool_input_hint(input: &Value) -> String {
+    if let Some(cmd) = input.get("command").and_then(Value::as_str) {
+        return cmd.to_string();
+    }
+    if let Some(path) = input.get("path").and_then(Value::as_str) {
+        return path.to_string();
+    }
+    if let Some(files) = input.get("files").and_then(Value::as_array) {
+        let paths: Vec<&str> = files
+            .iter()
+            .filter_map(|f| f.get("path").and_then(Value::as_str).or_else(|| f.as_str()))
+            .collect();
+        if !paths.is_empty() {
+            return paths.join(", ");
+        }
+    }
+    if let Some(pattern) = input
+        .get("pattern")
+        .or_else(|| input.get("query"))
+        .and_then(Value::as_str)
+    {
+        return pattern.to_string();
+    }
+    String::new()
 }
 
 fn summarize_codex_item(val: &Value) -> (ActivityKind, String) {
@@ -267,6 +383,41 @@ mod tests {
         .unwrap();
         assert_eq!(kind, ActivityKind::Text);
         assert_eq!(text, "done");
+    }
+
+    #[test]
+    fn summarizes_cline_events_and_skips_token_deltas() {
+        assert!(
+            summarize_stdout_line(
+                r#"{"type":"agent_event","event":{"type":"content_start","contentType":"reasoning","reasoning":"The"}}"#,
+            )
+            .is_none()
+        );
+        assert!(
+            summarize_stdout_line(r#"{"type":"hook_event","hookEventName":"agent_start"}"#)
+                .is_none()
+        );
+
+        let (kind, text) = summarize_stdout_line(
+            r#"{"type":"agent_event","event":{"type":"content_start","contentType":"tool","toolName":"read_files","input":{"files":[{"path":"Cargo.toml"}]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(kind, ActivityKind::Tool);
+        assert_eq!(text, "tool: read_files Cargo.toml");
+
+        let (kind, text) = summarize_stdout_line(
+            r#"{"type":"agent_event","event":{"type":"content_end","contentType":"text","text":"0.1.0"}}"#,
+        )
+        .unwrap();
+        assert_eq!(kind, ActivityKind::Text);
+        assert_eq!(text, "0.1.0");
+
+        let (kind, text) = summarize_stdout_line(
+            r#"{"type":"run_result","finishReason":"completed","model":{"id":"cline-free/nemotron-3.5-super-vl"}}"#,
+        )
+        .unwrap();
+        assert_eq!(kind, ActivityKind::Info);
+        assert_eq!(text, "result: completed (cline-free/nemotron-3.5-super-vl)");
     }
 
     #[test]

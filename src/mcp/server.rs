@@ -238,7 +238,7 @@ fn handle_tools_list() -> Value {
         "tools": [
             {
                 "name": "list_backends",
-                "description": "Detect installed external coding CLI backends (opencode, kilo, gemini, claude, codex) and show how Windows shims/binaries are resolved.",
+                "description": "Detect installed external coding CLI backends (opencode, kilo, gemini, claude, codex, cline) and show how Windows shims/binaries are resolved.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {}
@@ -254,7 +254,7 @@ fn handle_tools_list() -> Value {
             },
             {
                 "name": "run_agent",
-                "description": "Delegate a task to an external coding CLI subagent (opencode, kilo, gemini, claude, or codex) via a configured role (`agent`) and/or explicit `backend`. Supports multi-turn continuation via `session_id`.",
+                "description": "Delegate a task to an external coding CLI subagent (opencode, kilo, gemini, claude, codex, or cline) via a configured role (`agent`) and/or explicit `backend`. Supports multi-turn continuation via `session_id`.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -264,7 +264,7 @@ fn handle_tools_list() -> Value {
                         },
                         "backend": {
                             "type": "string",
-                            "enum": ["opencode", "kilo", "gemini", "claude", "codex"],
+                            "enum": ["opencode", "kilo", "gemini", "claude", "codex", "cline"],
                             "description": "External CLI backend to run (required if agent is omitted, or overrides the role's backend)."
                         },
                         "prompt": {
@@ -285,7 +285,7 @@ fn handle_tools_list() -> Value {
                         },
                         "variant": {
                             "type": "string",
-                            "description": "Reasoning effort variant (for opencode/kilo --variant)."
+                            "description": "Reasoning effort variant (for opencode/kilo --variant or cline --thinking)."
                         },
                         "permission": {
                             "type": "string",

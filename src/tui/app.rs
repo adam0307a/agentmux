@@ -3132,7 +3132,7 @@ mod tests {
         app.cycle_selector(FieldId::Backend, 1);
         assert_eq!(app.backend_idx, 2);
         app.cycle_selector(FieldId::Backend, -3);
-        assert_eq!(app.backend_idx, 5);
+        assert_eq!(app.backend_idx, BackendKind::all().len());
         app.cycle_selector(FieldId::Permission, 1);
         assert_eq!(app.permission_choice(), Some(PermissionMode::ReadOnly));
         app.cycle_selector(FieldId::Permission, -1);
