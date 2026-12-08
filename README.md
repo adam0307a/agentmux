@@ -33,7 +33,9 @@ Top-tier AI IDEs like **Antigravity**, **Claude Desktop**, and **Codex** shine a
 
 ## Quick Start
 
-### 1. Build
+### 1. Download a prebuilt binary (or build from source)
+
+Download the prebuilt single binary for **Windows (x86_64)**, **macOS (Apple Silicon & Intel)**, or **Linux (x86_64 & ARM64)** from the [GitHub Releases](https://github.com/adam0307a/agentmux/releases/latest) page, or build from source:
 
 ```bash
 cargo build --release
