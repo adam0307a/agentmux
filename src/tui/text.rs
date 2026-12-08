@@ -349,6 +349,7 @@ impl TextArea {
         self.lines.len()
     }
 
+    #[cfg(test)]
     pub fn scroll(&self) -> usize {
         self.scroll
     }
@@ -643,6 +644,7 @@ impl TextArea {
     }
 
     /// Keep the cursor row inside a viewport of `height` rows.
+    #[cfg(test)]
     pub fn ensure_visible(&mut self, height: usize) {
         if height == 0 {
             return;
@@ -655,7 +657,7 @@ impl TextArea {
     }
 
     /// Render-ready lines for the current viewport.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn visible_lines(&self, height: usize, h_offset: usize, width: usize) -> Vec<String> {
         self.lines
             .iter()
