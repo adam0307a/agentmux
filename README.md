@@ -117,6 +117,7 @@ Top-tier AI IDEs like **Antigravity**, **Claude Desktop**, **Claude Code**, **Co
 | `Ctrl+L` | Clear activity log and result |
 | `Ctrl+Q` / `q` | Quit (`q` works everywhere outside text inputs) |
 | Mouse wheel / touchpad | Scroll Activity, Result, Session Picker (`Recent Sessions` & `Preview`), and `@` File Picker |
+| Mouse drag | Select text inside any pane (bounded cleanly without borders) and **auto-copy to clipboard on release** (no `Ctrl+C` needed) |
 
 ## CLI Commands
 

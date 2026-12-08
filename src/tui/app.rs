@@ -687,8 +687,112 @@ pub struct DiffModal {
     pub scroll: usize,
 }
 
-/// Rectangles from the last frame, used for mouse wheel and click hit-testing.
-#[derive(Debug, Clone, Copy, Default)]
+/// Snapshot of the terminal character cells from the last rendered frame.
+#[derive(Debug, Clone, Default)]
+pub struct ScreenBuffer {
+    pub width: u16,
+    pub height: u16,
+    pub cells: Vec<String>,
+}
+
+impl ScreenBuffer {
+    pub fn cell(&self, col: u16, row: u16) -> &str {
+        if col >= self.width || row >= self.height {
+            return "";
+        }
+        let idx = row as usize * self.width as usize + col as usize;
+        self.cells.get(idx).map(String::as_str).unwrap_or("")
+    }
+}
+
+/// Active or completed mouse text selection clipped strictly inside a single pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MouseSelection {
+    pub anchor: (u16, u16),
+    pub current: (u16, u16),
+    pub bounds: Rect,
+    pub dragging: bool,
+    pub active: bool,
+}
+
+impl MouseSelection {
+    /// Returns `(start, end)` ordered in reading order `(row, col)`.
+    pub fn normalized(&self) -> ((u16, u16), (u16, u16)) {
+        if (self.anchor.1, self.anchor.0) <= (self.current.1, self.current.0) {
+            (self.anchor, self.current)
+        } else {
+            (self.current, self.anchor)
+        }
+    }
+
+    pub fn contains(&self, col: u16, row: u16) -> bool {
+        if col < self.bounds.x
+            || col >= self.bounds.x.saturating_add(self.bounds.width)
+            || row < self.bounds.y
+            || row >= self.bounds.y.saturating_add(self.bounds.height)
+        {
+            return false;
+        }
+        let (start, end) = self.normalized();
+        if row < start.1 || row > end.1 {
+            return false;
+        }
+        if start.1 == end.1 {
+            return col >= start.0 && col <= end.0;
+        }
+        if row == start.1 {
+            return col >= start.0;
+        }
+        if row == end.1 {
+            return col <= end.0;
+        }
+        true
+    }
+
+    /// Extract selected plain text line-by-line inside `self.bounds` with clean trimming.
+    pub fn extract_text(&self, screen: &ScreenBuffer) -> String {
+        if self.bounds.width == 0 || self.bounds.height == 0 {
+            return String::new();
+        }
+        let (start, end) = self.normalized();
+        let min_x = self.bounds.x;
+        let max_x = self.bounds.x.saturating_add(self.bounds.width - 1);
+        let min_y = start.1.max(self.bounds.y);
+        let max_y = end
+            .1
+            .min(self.bounds.y.saturating_add(self.bounds.height - 1));
+
+        let mut lines = Vec::new();
+        for row in min_y..=max_y {
+            let from_x = if row == start.1 {
+                start.0.max(min_x)
+            } else {
+                min_x
+            };
+            let to_x = if row == end.1 { end.0.min(max_x) } else { max_x };
+            if from_x > to_x {
+                lines.push(String::new());
+                continue;
+            }
+            let mut row_text = String::new();
+            for col in from_x..=to_x {
+                row_text.push_str(screen.cell(col, row));
+            }
+            lines.push(row_text.trim_end().to_string());
+        }
+
+        while lines.first().is_some_and(String::is_empty) {
+            lines.remove(0);
+        }
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        lines.join("\n")
+    }
+}
+
+/// Rectangles from the last frame, used for mouse wheel, click, and drag-selection hit-testing.
+#[derive(Debug, Clone, Default)]
 pub struct HitAreas {
     pub activity: Option<Rect>,
     pub result: Option<Rect>,
@@ -700,6 +804,7 @@ pub struct HitAreas {
     pub diff_view: Option<Rect>,
     pub skill_list: Option<Rect>,
     pub skill_preview: Option<Rect>,
+    pub selectable_panes: Vec<Rect>,
 }
 
 /// Interactive skill manager modal opened from `F1 Backends` (`s`).
@@ -774,6 +879,9 @@ pub struct App {
 
     pub status: Option<StatusMsg>,
     pub hits: HitAreas,
+    pub screen: ScreenBuffer,
+    pub selection: Option<MouseSelection>,
+    pub last_copied_text: Option<String>,
 }
 
 impl App {
@@ -857,6 +965,9 @@ impl App {
             history_detail_scroll: 0,
             status: None,
             hits: HitAreas::default(),
+            screen: ScreenBuffer::default(),
+            selection: None,
+            last_copied_text: None,
         }
     }
 
@@ -1164,6 +1275,7 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        self.selection = None;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         // On Windows international/Turkish keyboards, AltGr sends CONTROL | ALT
@@ -1895,7 +2007,23 @@ impl App {
         }
     }
 
-    fn handle_mouse(&mut self, mouse: MouseEvent) {
+    fn find_selectable_pane(&self, col: u16, row: u16) -> Option<Rect> {
+        self.hits
+            .selectable_panes
+            .iter()
+            .copied()
+            .filter(|r| {
+                r.width > 0
+                    && r.height > 0
+                    && col >= r.x
+                    && col < r.x.saturating_add(r.width)
+                    && row >= r.y
+                    && row < r.y.saturating_add(r.height)
+            })
+            .min_by_key(|r| u32::from(r.width) * u32::from(r.height))
+    }
+
+    pub(crate) fn handle_mouse(&mut self, mouse: MouseEvent) {
         let inside = |r: Option<Rect>| {
             r.map(|r| {
                 mouse.column >= r.x
@@ -1906,12 +2034,66 @@ impl App {
             .unwrap_or(false)
         };
 
-        // Handle clicks inside Session Picker and `@` File Picker.
+        if let MouseEventKind::Drag(MouseButton::Left) = mouse.kind {
+            if let Some(sel) = self.selection.as_mut()
+                && sel.active
+                && sel.bounds.width > 0
+                && sel.bounds.height > 0
+            {
+                let max_x = sel.bounds.x.saturating_add(sel.bounds.width - 1);
+                let max_y = sel.bounds.y.saturating_add(sel.bounds.height - 1);
+                sel.current = (
+                    mouse.column.clamp(sel.bounds.x, max_x),
+                    mouse.row.clamp(sel.bounds.y, max_y),
+                );
+                if sel.current != sel.anchor {
+                    sel.dragging = true;
+                }
+            }
+            return;
+        }
+
+        if let MouseEventKind::Up(MouseButton::Left) = mouse.kind {
+            if let Some(mut sel) = self.selection {
+                if sel.active && sel.dragging {
+                    sel.active = false;
+                    self.selection = Some(sel);
+                    let text = sel.extract_text(&self.screen);
+                    if !text.is_empty() {
+                        self.last_copied_text = Some(text.clone());
+                        let chars = text.chars().count();
+                        let lines = text.lines().count();
+                        let summary = if lines <= 1 {
+                            format!("Copied {chars} chars to clipboard.")
+                        } else {
+                            format!("Copied {lines} lines ({chars} chars) to clipboard.")
+                        };
+                        if cfg!(test) {
+                            self.set_status(summary, MsgKind::Ok);
+                        } else {
+                            match write_clipboard_text(&text) {
+                                Ok(()) => self.set_status(summary, MsgKind::Ok),
+                                Err(err) => self.set_status(
+                                    format!("Clipboard copy failed: {err}"),
+                                    MsgKind::Error,
+                                ),
+                            }
+                        }
+                    }
+                } else {
+                    self.selection = None;
+                }
+            }
+            return;
+        }
+
+        // Handle clicks inside modals, pickers, and drag-to-select panes.
         if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
             if let Some(modal) = self.skill_modal.as_mut() {
                 if let Some(rect) = self.hits.skill_list
                     && inside(Some(rect))
                 {
+                    self.selection = None;
                     let row_offset = (mouse.row - rect.y) as usize;
                     if row_offset > 0 {
                         let idx = row_offset - 1;
@@ -1920,15 +2102,16 @@ impl App {
                             modal.preview_focus = false;
                         }
                     }
-                } else if inside(self.hits.skill_preview) {
+                    return;
+                }
+                if inside(self.hits.skill_preview) {
                     modal.preview_focus = true;
                 }
-                return;
-            }
-            if let Some(picker) = self.session_picker.as_mut() {
+            } else if let Some(picker) = self.session_picker.as_mut() {
                 if let Some(rect) = self.hits.session_list
                     && inside(Some(rect))
                 {
+                    self.selection = None;
                     let row_offset = (mouse.row - rect.y) as usize;
                     let idx = picker.list_scroll + row_offset;
                     if idx < picker.filtered.len() {
@@ -1937,15 +2120,16 @@ impl App {
                         picker.preview_scroll = 0;
                         picker.refresh_preview();
                     }
-                } else if inside(self.hits.session_preview) {
+                    return;
+                }
+                if inside(self.hits.session_preview) {
                     picker.preview_focus = true;
                 }
-                return;
-            }
-            if let Some(rect) = self.hits.file_picker
+            } else if let Some(rect) = self.hits.file_picker
                 && self.file_picker.is_some()
                 && inside(Some(rect))
             {
+                self.selection = None;
                 let row_offset = (mouse.row - rect.y) as usize;
                 let clicked_valid = if let Some(picker) = self.file_picker.as_mut() {
                     let idx = picker.scroll + row_offset;
@@ -1963,6 +2147,18 @@ impl App {
                 }
                 return;
             }
+
+            if let Some(bounds) = self.find_selectable_pane(mouse.column, mouse.row) {
+                self.selection = Some(MouseSelection {
+                    anchor: (mouse.column, mouse.row),
+                    current: (mouse.column, mouse.row),
+                    bounds,
+                    dragging: false,
+                    active: true,
+                });
+            } else {
+                self.selection = None;
+            }
             return;
         }
 
@@ -1971,6 +2167,7 @@ impl App {
             MouseEventKind::ScrollDown => false,
             _ => return,
         };
+        self.selection = None;
         let delta: i32 = if up { -3 } else { 3 };
 
         if let Some(modal) = self.skill_modal.as_mut() {
@@ -4903,8 +5100,14 @@ fn write_clipboard_text(text: &str) -> Result<(), String> {
             .spawn()
             .map_err(|e| format!("failed to launch clip.exe: {e}"))?;
         if let Some(mut stdin) = child.stdin.take() {
+            // Write UTF-16LE + BOM so Windows clip.exe preserves Turkish/Unicode text cleanly.
+            let mut utf16_bytes = Vec::with_capacity(2 + text.len() * 2);
+            utf16_bytes.extend_from_slice(&[0xFF, 0xFE]);
+            for code_unit in text.encode_utf16() {
+                utf16_bytes.extend_from_slice(&code_unit.to_le_bytes());
+            }
             stdin
-                .write_all(text.as_bytes())
+                .write_all(&utf16_bytes)
                 .map_err(|e| format!("failed to write clipboard: {e}"))?;
         }
         let status = child

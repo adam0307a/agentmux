@@ -38,6 +38,7 @@ const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     set_active_theme(app.theme);
+    app.hits.selectable_panes.clear();
     let area = frame.area();
     // Fill entire canvas with cohesive theme background.
     frame.render_widget(
@@ -80,6 +81,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
     }
     draw_footer(frame, rows[3], app);
+
+    capture_screen_buffer(frame.buffer_mut(), &mut app.screen);
+    if let Some(sel) = app.selection
+        && sel.dragging
+    {
+        apply_selection_highlight(frame.buffer_mut(), sel);
+    }
 }
 
 fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
@@ -499,7 +507,7 @@ fn draw_diff_modal(frame: &mut Frame, area: Rect, app: &mut App) {
 
     app.hits.diff_view = Some(rows[1]);
     let mut scroll = modal.scroll;
-    render_scrollable(
+    let diff_inner = render_scrollable(
         frame,
         rows[1],
         format!(" Unified Diff ({}) ", modal.diff.worktree_path),
@@ -508,6 +516,7 @@ fn draw_diff_modal(frame: &mut Frame, area: Rect, app: &mut App) {
         true,
     );
     modal.scroll = scroll;
+    register_selectable(app, diff_inner);
 }
 
 fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -685,7 +694,7 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
         ),
         None => format!(" Preview · {} (F3 switch · Enter attach) ", picker.mode.label()),
     };
-    render_scrollable(
+    let preview_inner = render_scrollable(
         frame,
         cols[1],
         preview_title,
@@ -696,6 +705,7 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
     picker.preview_scroll = scroll;
     app.hits.session_list = Some(list_inner);
     app.hits.session_preview = Some(preview_rect);
+    register_selectable(app, preview_inner);
 }
 
 // ----- Backends -------------------------------------------------------------
@@ -769,10 +779,13 @@ fn draw_backends(frame: &mut Frame, area: Rect, app: &mut App) {
         );
     }
     frame.render_widget(Paragraph::new(lines), inner);
+    register_selectable(app, inner);
 
     let detail = backend_detail_lines(app);
     let mut scroll = 0usize;
-    render_scrollable(frame, detail_area, " Detail ".to_string(), detail, &mut scroll, false);
+    let detail_inner =
+        render_scrollable(frame, detail_area, " Detail ".to_string(), detail, &mut scroll, false);
+    register_selectable(app, detail_inner);
 }
 
 fn draw_logo_hero(frame: &mut Frame, area: Rect, app: &App) {
@@ -971,7 +984,7 @@ fn draw_skill_modal(frame: &mut Frame, area: Rect, app: &mut App) {
         .map(|l| Line::from(Span::styled(l.to_string(), Style::default().fg(th().text_muted))))
         .collect();
     app.hits.skill_preview = Some(cols[1]);
-    render_scrollable(
+    let preview_inner = render_scrollable(
         frame,
         cols[1],
         " SKILL.md Preview (Tab/PgDn) ".to_string(),
@@ -979,6 +992,7 @@ fn draw_skill_modal(frame: &mut Frame, area: Rect, app: &mut App) {
         &mut modal.preview_scroll,
         modal.preview_focus,
     );
+    register_selectable(app, preview_inner);
 }
 
 // ----- Roles ----------------------------------------------------------------
@@ -1022,7 +1036,7 @@ fn draw_roles(frame: &mut Frame, area: Rect, app: &mut App) {
 
     let detail = role_detail_lines(app);
     let mut scroll = app.roles_detail_scroll;
-    render_scrollable(
+    let detail_inner = render_scrollable(
         frame,
         cols[1],
         " Role detail ".to_string(),
@@ -1030,6 +1044,7 @@ fn draw_roles(frame: &mut Frame, area: Rect, app: &mut App) {
         &mut scroll,
         app.roles_detail_focus,
     );
+    register_selectable(app, detail_inner);
     app.roles_detail_scroll = scroll;
 }
 
@@ -1321,7 +1336,7 @@ fn draw_template_picker(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 
     let mut scroll = picker.detail_scroll;
-    render_scrollable(
+    let preview_inner = render_scrollable(
         frame,
         cols[1],
         " Template preview ".to_string(),
@@ -1330,6 +1345,7 @@ fn draw_template_picker(frame: &mut Frame, area: Rect, app: &mut App) {
         picker.detail_focus,
     );
     picker.detail_scroll = scroll;
+    register_selectable(app, preview_inner);
 }
 
 fn draw_import_modal(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -1486,7 +1502,7 @@ fn draw_import_modal(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 
     let mut scroll = modal.preview_scroll;
-    render_scrollable(
+    let preview_inner = render_scrollable(
         frame,
         cols[1],
         " Import preview ".to_string(),
@@ -1495,6 +1511,7 @@ fn draw_import_modal(frame: &mut Frame, area: Rect, app: &mut App) {
         modal.focus == ImportFocus::Preview,
     );
     modal.preview_scroll = scroll;
+    register_selectable(app, preview_inner);
 }
 
 // ----- Run ------------------------------------------------------------------
@@ -1611,6 +1628,7 @@ fn draw_form(frame: &mut Frame, area: Rect, app: &mut App) {
     if inner.width == 0 || inner.height == 0 {
         return;
     }
+    register_selectable(app, inner);
 
     let header_fields = FieldId::ALL.len() - 1;
     let mut constraints = vec![Constraint::Length(1); header_fields];
@@ -1861,6 +1879,7 @@ fn render_prompt(frame: &mut Frame, area: Rect, app: &mut App) {
     } else {
         (inner, None)
     };
+    register_selectable(app, input_area);
 
     let height = input_area.height as usize;
     let width = input_area.width as usize;
@@ -1993,6 +2012,7 @@ fn draw_activity(frame: &mut Frame, area: Rect, app: &mut App) {
         })
         .collect();
     frame.render_widget(Paragraph::new(lines), inner);
+    register_selectable(app, inner);
 }
 
 fn draw_result(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -2007,6 +2027,7 @@ fn draw_result(frame: &mut Frame, area: Rect, app: &mut App) {
         if inner.width == 0 || inner.height == 0 {
             return;
         }
+        register_selectable(app, inner);
         if inner.height >= 10 && inner.width >= 56 {
             let mut lines = Vec::new();
             let content_h = 10usize;
@@ -2061,7 +2082,8 @@ fn draw_result(frame: &mut Frame, area: Rect, app: &mut App) {
     };
     let lines = result_lines(app);
     let mut scroll = app.result_scroll;
-    render_scrollable(frame, area, title, lines, &mut scroll, focused);
+    let res_inner = render_scrollable(frame, area, title, lines, &mut scroll, focused);
+    register_selectable(app, res_inner);
     app.result_scroll = scroll;
 }
 
@@ -2220,7 +2242,7 @@ fn draw_history(frame: &mut Frame, area: Rect, app: &mut App) {
 
     let detail = history_detail_lines(app);
     let mut scroll = app.history_detail_scroll;
-    render_scrollable(
+    let detail_inner = render_scrollable(
         frame,
         cols[1],
         " Run detail ".to_string(),
@@ -2228,6 +2250,7 @@ fn draw_history(frame: &mut Frame, area: Rect, app: &mut App) {
         &mut scroll,
         app.history_detail_focus,
     );
+    register_selectable(app, detail_inner);
     app.history_detail_scroll = scroll;
 }
 
@@ -2389,6 +2412,53 @@ fn kv(key: &str, value: String) -> Line<'static> {
     ])
 }
 
+fn register_selectable(app: &mut App, rect: Rect) {
+    if rect.width > 0 && rect.height > 0 {
+        app.hits.selectable_panes.push(rect);
+    }
+}
+
+fn capture_screen_buffer(buf: &ratatui::buffer::Buffer, out: &mut super::app::ScreenBuffer) {
+    let area = buf.area;
+    out.width = area.width;
+    out.height = area.height;
+    let total = area.width as usize * area.height as usize;
+    out.cells.clear();
+    out.cells.reserve(total);
+    for y in area.y..area.y.saturating_add(area.height) {
+        for x in area.x..area.x.saturating_add(area.width) {
+            let sym = buf.cell((x, y)).map(|c| c.symbol()).unwrap_or("");
+            out.cells.push(sym.to_string());
+        }
+    }
+}
+
+fn apply_selection_highlight(buf: &mut ratatui::buffer::Buffer, sel: super::app::MouseSelection) {
+    let area = buf.area;
+    let (start, end) = sel.normalized();
+    let min_y = start.1.max(sel.bounds.y).max(area.y);
+    let max_y = end
+        .1
+        .min(sel.bounds.y.saturating_add(sel.bounds.height.saturating_sub(1)))
+        .min(area.y.saturating_add(area.height.saturating_sub(1)));
+    let max_x = sel
+        .bounds
+        .x
+        .saturating_add(sel.bounds.width.saturating_sub(1))
+        .min(area.x.saturating_add(area.width.saturating_sub(1)));
+    let accent = th().accent;
+    let ink = th().ink_dark;
+    for y in min_y..=max_y {
+        for x in sel.bounds.x.max(area.x)..=max_x {
+            if sel.contains(x, y)
+                && let Some(cell) = buf.cell_mut((x, y))
+            {
+                cell.set_bg(accent).set_fg(ink);
+            }
+        }
+    }
+}
+
 fn render_scrollable(
     frame: &mut Frame,
     area: Rect,
@@ -2396,12 +2466,12 @@ fn render_scrollable(
     lines: Vec<Line<'static>>,
     scroll: &mut usize,
     focused: bool,
-) {
+) -> Rect {
     let block = panel_block(&title, focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
-        return;
+        return Rect::default();
     }
 
     let width = inner.width as usize;
@@ -2416,6 +2486,7 @@ fn render_scrollable(
         .scroll((*scroll as u16, 0))
         .style(Style::default().bg(th().bg_canvas).fg(th().text));
     frame.render_widget(paragraph, inner);
+    inner
 }
 
 fn wrapped_rows(line: &Line, width: usize) -> usize {
@@ -2723,5 +2794,55 @@ mod tests {
         let run_text = render(&mut app, 130, 40);
         assert!(run_text.contains("8.0 KB"), "missing IDE Ctx KB: {run_text}");
         assert!(run_text.contains("~2.0k tok"), "missing IDE Ctx tok: {run_text}");
+    }
+
+    #[test]
+    fn mouse_drag_selects_within_pane_and_auto_copies_on_release() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+        let mut app = test_app();
+        app.tab = Tab::Run;
+        app.activity.push(super::super::app::ActivityLine {
+            kind: ActivityKind::Text,
+            text: "Turkish ok: şğüöçıİ hello world".to_string(),
+        });
+        let _ = render(&mut app, 130, 40);
+
+        let act_outer = app.hits.activity.expect("activity pane rect");
+        let start_x = act_outer.x + 1;
+        let start_y = act_outer.y + 1;
+        let end_x = act_outer.x + 28;
+        let end_y = act_outer.y + 2; // cross pane boundary downwards to verify clamping
+
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: start_x,
+            row: start_y,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: end_x,
+            row: end_y,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: end_x,
+            row: end_y,
+            modifiers: KeyModifiers::NONE,
+        });
+
+        let copied = app
+            .last_copied_text
+            .as_ref()
+            .expect("selection should auto-copy on mouse release");
+        assert!(copied.contains("Turkish ok: şğüöçıİ"), "copied={copied}");
+        assert!(!copied.contains('│') && !copied.contains('─'), "borders leaked: {copied}");
+        assert!(app.status.as_ref().unwrap().text.contains("Copied"));
+
+        // Any keypress clears the active highlight cleanly.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.selection.is_none());
     }
 }
