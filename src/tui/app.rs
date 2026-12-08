@@ -23,7 +23,7 @@ use crate::roles::{
 };
 use crate::sessions::{
     ContextMode, IdeKind, IdeSession, discover_sessions, export_session_context,
-    extract_clean_markdown,
+    extract_clean_markdown, format_approx_tokens, format_size_kb,
 };
 use crate::skills::{
     SkillInstallStatus, SkillTargetInfo, SkillTargetKind, discover_all_skill_targets,
@@ -530,6 +530,7 @@ pub struct AttachedIdeContext {
     pub title: String,
     pub mode_label: String,
     pub context_path: PathBuf,
+    pub size_bytes: u64,
 }
 
 /// Interactive `Ctrl+G` modal for searching & picking a local Antigravity / Claude Code / Codex session.
@@ -875,17 +876,23 @@ impl App {
             } else {
                 attach.mode_label
             };
+            let size_bytes = std::fs::metadata(&attach.context_file)
+                .map(|m| m.len())
+                .unwrap_or(0);
             self.ide_context = Some(AttachedIdeContext {
                 ide_label: label.clone(),
                 short_id: attach.short_id.clone(),
                 title: attach.title,
                 mode_label: mode_label.clone(),
                 context_path: attach.context_file,
+                size_bytes,
             });
             self.set_status(
                 format!(
-                    "Attached {label} session {} ({mode_label} · 0 IDE credits).",
-                    attach.short_id
+                    "Attached {label} session {} ({mode_label} · {} · {} · 0 IDE credits).",
+                    attach.short_id,
+                    format_size_kb(size_bytes),
+                    format_approx_tokens(size_bytes),
                 ),
                 MsgKind::Ok,
             );
@@ -2243,12 +2250,19 @@ impl App {
                     if self.memory_mode == MemoryMode::Off {
                         self.memory_mode = MemoryMode::Thread;
                     }
+                    let mem_bytes = memory::estimate_memory_bytes(
+                        &self.thread,
+                        Path::new(self.cwd.value().trim()),
+                        self.memory_mode,
+                    );
                     self.session_picker = None;
                     self.tab = Tab::Run;
                     self.run_focus = RunFocus::Field(FieldId::Prompt);
                     self.set_status(
                         format!(
-                            "Resumed agentmux thread {tid} ({count} turn(s) · cross-CLI memory active)."
+                            "Resumed agentmux thread {tid} ({count} turn(s) · {} · {} · cross-CLI memory active).",
+                            format_size_kb(mem_bytes),
+                            format_approx_tokens(mem_bytes),
                         ),
                         MsgKind::Ok,
                     );
@@ -2267,22 +2281,26 @@ impl App {
                 {
                     self.cwd.set_value(cwd);
                 }
+                let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                 self.ide_context = Some(AttachedIdeContext {
                     ide_label: sess.ide.label().to_string(),
                     short_id: sess.short_id.clone(),
                     title: sess.title.clone(),
                     mode_label: mode.label().to_string(),
                     context_path: path,
+                    size_bytes,
                 });
                 self.session_picker = None;
                 self.tab = Tab::Run;
                 self.run_focus = RunFocus::Field(FieldId::Prompt);
                 self.set_status(
                     format!(
-                        "Attached {} session {} ({} · 0 IDE credits).",
+                        "Attached {} session {} ({} · {} · {} · 0 IDE credits).",
                         sess.ide.label(),
                         sess.short_id,
-                        mode.label()
+                        mode.label(),
+                        format_size_kb(size_bytes),
+                        format_approx_tokens(size_bytes),
                     ),
                     MsgKind::Ok,
                 );

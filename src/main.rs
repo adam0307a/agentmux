@@ -27,7 +27,7 @@ use crate::pipeline::{PipelineRequest, execute_pipeline, parse_chain_spec, parse
 use crate::process::ProcessEvent;
 use crate::sessions::{
     ContextMode, IdeKind, discover_sessions, export_session_context, find_session,
-    format_relative_age,
+    format_relative_age, format_size_kb,
 };
 use crate::skills::{
     EMBEDDED_SKILL_MD, SkillTargetKind, discover_all_skill_targets, install_skill_to,
@@ -734,15 +734,16 @@ fn print_sessions(items: &[crate::sessions::IdeSession], as_json: bool) -> Resul
         return Ok(());
     }
     println!(
-        "{:<13} {:<10} {:<9} TITLE",
-        "IDE", "SESSION", "UPDATED"
+        "{:<13} {:<10} {:<9} {:<9} TITLE",
+        "IDE", "SESSION", "UPDATED", "SIZE"
     );
     for s in items {
         println!(
-            "{:<13} {:<10} {:<9} {}",
+            "{:<13} {:<10} {:<9} {:<9} {}",
             s.ide.slug(),
             s.short_id,
             format_relative_age(s.modified_unix),
+            format_size_kb(s.size_bytes),
             s.title
         );
     }

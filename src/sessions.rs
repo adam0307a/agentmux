@@ -288,6 +288,32 @@ pub fn format_relative_age(modified_unix: u64) -> String {
     }
 }
 
+/// Format a byte count into a compact human-readable size (`512 B`, `12.4 KB`, `148 KB`, `1.4 MB`).
+pub fn format_size_kb(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 100 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 {
+        format!("{} KB", (bytes as f64 / 1024.0).round() as u64)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// Approximate LLM token count (~4 UTF-8 bytes per token) formatted cleanly (`~350 tok`, `~4.2k tok`).
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+pub fn format_approx_tokens(bytes: u64) -> String {
+    let tok = bytes.div_ceil(4);
+    if tok < 1_000 {
+        format!("~{tok} tok")
+    } else if tok < 100_000 {
+        format!("~{:.1}k tok", tok as f64 / 1000.0)
+    } else {
+        format!("~{}k tok", (tok as f64 / 1000.0).round() as u64)
+    }
+}
+
 // ----- directory scanners ---------------------------------------------------
 
 fn scan_antigravity_sessions(home: &Path, max_real: usize) -> Vec<IdeSession> {
@@ -1196,5 +1222,19 @@ mod tests {
         let s = "or=sk-or-v1-aaaaaaaaaaaaaaaaaaaa gh=gho_bbbbbbbbbbbbbbbbbbbb g=AIzaSyCCCCCCCCCCCCCCCC";
         let r = redact_secrets(s);
         assert_eq!(r, "or=[REDACTED] gh=[REDACTED] g=[REDACTED]");
+    }
+
+    #[test]
+    fn formats_size_kb_and_approx_tokens() {
+        assert_eq!(format_size_kb(0), "0 B");
+        assert_eq!(format_size_kb(512), "512 B");
+        assert_eq!(format_size_kb(12 * 1024 + 410), "12.4 KB");
+        assert_eq!(format_size_kb(150 * 1024), "150 KB");
+        assert_eq!(format_size_kb(2 * 1024 * 1024 + 512 * 1024), "2.5 MB");
+
+        assert_eq!(format_approx_tokens(0), "~0 tok");
+        assert_eq!(format_approx_tokens(1_600), "~400 tok");
+        assert_eq!(format_approx_tokens(16_800), "~4.2k tok");
+        assert_eq!(format_approx_tokens(480_000), "~120k tok");
     }
 }

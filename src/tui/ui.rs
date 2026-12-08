@@ -9,7 +9,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap};
 
 use crate::backends::is_image_path;
-use crate::sessions::{ContextMode, IdeKind, format_relative_age};
+use crate::sessions::{
+    ContextMode, IdeKind, format_approx_tokens, format_relative_age, format_size_kb,
+};
 use crate::skills::{EMBEDDED_SKILL_MD, SkillInstallStatus, SkillTargetKind};
 use super::activity::ActivityKind;
 use super::app::{
@@ -608,13 +610,14 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
                     let selected = row_i == picker.selected;
                     let prefix = if selected { "▸ " } else { "  " };
                     let age = format_relative_age(s.modified_unix);
+                    let raw_kb = format_size_kb(s.size_bytes);
                     let tag = match s.ide {
                         IdeKind::Antigravity => "AGY",
                         IdeKind::Claude => "CLD",
                         IdeKind::Codex => "CDX",
                         IdeKind::Agentmux => "MUX",
                     };
-                    let meta = format!("{prefix}[{tag}] {} {:>7}  ", s.short_id, age);
+                    let meta = format!("{prefix}[{tag}] {} {:>7} {:>8}  ", s.short_id, age, raw_kb);
                     let title_w = width.saturating_sub(meta.chars().count());
                     let title = truncate_end(&s.title, title_w);
                     let row_bg = if selected {
@@ -632,7 +635,8 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
                         Span::styled(prefix, row_bg.fg(th().accent)),
                         Span::styled(format!("[{tag}] "), row_bg.fg(tag_fg).add_modifier(Modifier::BOLD)),
                         Span::styled(format!("{} ", s.short_id), row_bg.fg(Color::White)),
-                        Span::styled(format!("{age:>7}  "), row_bg.fg(th().dim)),
+                        Span::styled(format!("{age:>7} "), row_bg.fg(th().dim)),
+                        Span::styled(format!("{raw_kb:>8}  "), row_bg.fg(th().accent_cyan)),
                         Span::styled(
                             title,
                             if selected {
@@ -670,10 +674,21 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
             Line::from(Span::styled(l.to_string(), style))
         })
         .collect();
+    let export_bytes = picker.preview_text.len() as u64;
+    let preview_title = match picker.selected_session() {
+        Some(sess) => format!(
+            " Preview · {} · {} ({}) · raw {} (F3/Enter) ",
+            picker.mode.label(),
+            format_size_kb(export_bytes),
+            format_approx_tokens(export_bytes),
+            format_size_kb(sess.size_bytes),
+        ),
+        None => format!(" Preview · {} (F3 switch · Enter attach) ", picker.mode.label()),
+    };
     render_scrollable(
         frame,
         cols[1],
-        format!(" Preview · {} (F3 switch · Enter attach) ", picker.mode.label()),
+        preview_title,
         preview_lines,
         &mut scroll,
         picker.preview_focus,
@@ -1648,14 +1663,29 @@ fn render_ide_context_row(
 ) {
     let width = (row.width as usize).saturating_sub(LABEL_W);
     let (text, style) = match ctx {
-        Some(c) => (
-            format!("[{}] {} ({}) · {}", c.ide_label, c.short_id, c.mode_label, c.title),
-            if focused {
-                Style::default().fg(th().accent).add_modifier(Modifier::BOLD)
+        Some(c) => {
+            let line = if c.size_bytes > 0 {
+                format!(
+                    "[{}] {} ({}) · {} ({}) · {}",
+                    c.ide_label,
+                    format_size_kb(c.size_bytes),
+                    format_approx_tokens(c.size_bytes),
+                    c.short_id,
+                    c.mode_label,
+                    c.title
+                )
             } else {
-                Style::default().fg(th().ok)
-            },
-        ),
+                format!("[{}] {} ({}) · {}", c.ide_label, c.short_id, c.mode_label, c.title)
+            };
+            (
+                line,
+                if focused {
+                    Style::default().fg(th().accent).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(th().ok)
+                },
+            )
+        }
         None => (
             "(none · Ctrl+G)".to_string(),
             if focused {
@@ -1696,13 +1726,25 @@ fn selector_value(app: &App, field: FieldId) -> String {
         },
         FieldId::Memory => {
             let n = app.thread.turns.len();
+            let mem_bytes = crate::memory::estimate_memory_bytes(
+                &app.thread,
+                std::path::Path::new(app.cwd.value().trim()),
+                app.memory_mode,
+            );
+            let mem_tag = if mem_bytes > 0 {
+                format!("{} · {}", format_size_kb(mem_bytes), format_approx_tokens(mem_bytes))
+            } else {
+                String::new()
+            };
             match app.memory_mode {
                 crate::memory::MemoryMode::Off => "off".to_string(),
                 crate::memory::MemoryMode::Thread => {
                     if n == 0 {
                         "thread (new · cross-CLI)".to_string()
+                    } else if mem_tag.is_empty() {
+                        format!("thread ({n}t · cross-CLI)")
                     } else {
-                        format!("thread ({n} turn{} · cross-CLI)", if n == 1 { "" } else { "s" })
+                        format!("thread ({n}t · {mem_tag})")
                     }
                 }
                 crate::memory::MemoryMode::ThreadAndProject => {
@@ -1710,8 +1752,12 @@ fn selector_value(app: &App, field: FieldId) -> String {
                         app.cwd.value().trim(),
                     ))
                     .is_file();
-                    let proj_tag = if has_proj { "+memory.md" } else { "no memory.md" };
-                    format!("thread + project ({n} · {proj_tag})")
+                    let proj_tag = if has_proj { "+md" } else { "no .md" };
+                    if mem_tag.is_empty() {
+                        format!("thread+proj ({n}t · {proj_tag})")
+                    } else {
+                        format!("thread+proj ({n}t · {mem_tag} · {proj_tag})")
+                    }
                 }
             }
         }
@@ -2638,5 +2684,44 @@ mod tests {
         assert!(text.contains("agentmux Skill Manager"));
         assert!(text.contains("OpenCode"));
         assert!(text.contains("SKILL.md Preview"));
+    }
+
+    #[test]
+    fn session_picker_and_ide_ctx_show_kb_and_token_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw_path = dir.path().join("sess.jsonl");
+        let raw_line = r#"{"type":"user","isSidechain":false,"message":{"role":"user","content":"Check auth.rs carefully"}}"#;
+        std::fs::write(&raw_path, format!("{raw_line}\n")).unwrap();
+
+        let mut app = test_app();
+        let sess = crate::sessions::IdeSession {
+            ide: IdeKind::Claude,
+            id: "abcd1234".to_string(),
+            short_id: "abcd1234".to_string(),
+            title: "Auth review".to_string(),
+            cwd: None,
+            source_path: raw_path,
+            modified_unix: u64::MAX / 2,
+            size_bytes: 24_576,
+        };
+        app.session_picker = Some(super::super::app::SessionPicker::from_sessions(None, vec![sess]));
+        let picker_text = render(&mut app, 130, 40);
+        assert!(picker_text.contains("24.0 KB"), "missing list size: {picker_text}");
+        assert!(picker_text.contains("raw 24.0 KB"), "missing preview raw size: {picker_text}");
+        assert!(picker_text.contains("tok)"), "missing approx token count: {picker_text}");
+
+        app.session_picker = None;
+        app.tab = Tab::Run;
+        app.ide_context = Some(super::super::app::AttachedIdeContext {
+            ide_label: "Claude".to_string(),
+            short_id: "abcd1234".to_string(),
+            title: "Auth review".to_string(),
+            mode_label: "Chat only".to_string(),
+            context_path: std::path::PathBuf::from("C:/tmp/ctx.md"),
+            size_bytes: 8_192,
+        });
+        let run_text = render(&mut app, 130, 40);
+        assert!(run_text.contains("8.0 KB"), "missing IDE Ctx KB: {run_text}");
+        assert!(run_text.contains("~2.0k tok"), "missing IDE Ctx tok: {run_text}");
     }
 }

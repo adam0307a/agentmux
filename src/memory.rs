@@ -338,6 +338,32 @@ pub fn render_memory_markdown(
 
 /// Export the active memory snapshot to a temp Markdown file so every CLI backend
 /// receives it cleanly via existing file-attachment wiring.
+/// Fast in-memory estimator of the exported memory context size in bytes (capped cleanly).
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+pub fn estimate_memory_bytes(thread: &AgentmuxThread, cwd: &Path, mode: MemoryMode) -> u64 {
+    if mode == MemoryMode::Off {
+        return 0;
+    }
+    let thread_bytes: u64 = if thread.turns.is_empty() {
+        0
+    } else {
+        let sum: u64 = thread
+            .turns
+            .iter()
+            .map(|t| (t.prompt.len() + t.result.len() + 80) as u64)
+            .sum();
+        sum.min(MAX_THREAD_CONTEXT_CHARS as u64)
+    };
+    let proj_bytes: u64 = if mode == MemoryMode::ThreadAndProject {
+        fs::metadata(project_memory_path(cwd))
+            .map(|m| m.len().min(MAX_PROJECT_MEMORY_CHARS as u64))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    thread_bytes + proj_bytes
+}
+
 pub fn export_memory_context(
     thread: &AgentmuxThread,
     cwd: &Path,
@@ -438,5 +464,29 @@ mod tests {
         assert!(md.contains("Turn #2 (deepseek"));
 
         assert!(render_memory_markdown(&loaded, Some("notes"), MemoryMode::Off).is_none());
+    }
+
+    #[test]
+    fn estimates_memory_bytes_by_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = project_memory_path(dir.path());
+        std::fs::create_dir_all(proj.parent().unwrap()).unwrap();
+        std::fs::write(&proj, "Always verify edge cases.\n").unwrap();
+
+        let mut thread = AgentmuxThread::new(None);
+        thread.turns.push(ThreadTurn {
+            ts_unix: 1,
+            backend: "opencode".to_string(),
+            model: None,
+            status: "success".to_string(),
+            prompt: "hello".to_string(),
+            result: "world".to_string(),
+        });
+
+        assert_eq!(estimate_memory_bytes(&thread, dir.path(), MemoryMode::Off), 0);
+        let t_only = estimate_memory_bytes(&thread, dir.path(), MemoryMode::Thread);
+        assert!(t_only > 10);
+        let t_proj = estimate_memory_bytes(&thread, dir.path(), MemoryMode::ThreadAndProject);
+        assert!(t_proj > t_only);
     }
 }
