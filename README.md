@@ -1,16 +1,28 @@
 # agentmux
 
-**Save your premium AI IDE credits — no MCP or config required.**
+**The orchestration & shared-memory layer above your coding CLIs — not another coding agent.**
 
-Download one ~2 MB Rust binary, run `agentmux tui`, and immediately ask free/low-cost questions or delegate coding tasks to **7 coding CLI agents** (**OpenCode**, **Kilo**, **Gemini CLI**, **Claude Code**, **Codex**, **Cline**, and **DeepSeek Harness**). Pull your current IDE chat locally with **`Ctrl+G`** (**0 IDE credits**, automatic secret redaction) and keep working without burning premium quota.
+Download one ~2 MB Rust binary, run `agentmux tui`, and orchestrate **7 coding CLI agents** (**OpenCode**, **Kilo**, **Gemini CLI**, **Claude Code**, **Codex**, **Cline**, and **DeepSeek Harness**) from a single terminal UI — with **no MCP or config files required**. Pull your current IDE chat locally with **`Ctrl+G`** (**0 IDE credits**, automatic secret redaction) and keep working without burning premium quota.
 
-> **MCP is 100% optional.** You can use `agentmux` purely as a fast terminal UI (`agentmux tui`) or CLI (`agentmux run`) with zero JSON or config files — and optionally enable MCP (`agentmux serve`) later if you want your IDE to call worker subagents automatically.
+![agentmux TUI — Cyberpunk Obsidian theme with 7 auto-detected CLIs](docs/media/tui-cyberpunk.jpg)
+*`agentmux tui` (`Cyberpunk Obsidian` theme — press `F7` or `Ctrl+T` to cycle 6 built-in themes).*
 
-https://github.com/user-attachments/assets/ad7d42f1-98bb-4c5c-b5d9-1a0c66260a18
+### Philosophy: Why `agentmux` Is Not Another Coding Agent
 
-> **New 50s Feature Demo — Zero-Credit `Ctrl+G` IDE Session Bridge, Free TUI Q&A (No MCP), & 7 CLI Workers:**
+- **Don't replace your agents — multiplex them:** Claude Code, Codex, OpenCode, Kilo, Gemini CLI, Cline, and DeepSeek Harness already excel on their own. `agentmux` is the ~2 MB Rust control plane *above* them — zero vendor lock-in, using the CLIs and subscriptions you already have.
+- **Shared memory across IDEs and CLIs:** Pull live **Antigravity**, **Claude Code**, or **Codex** sessions straight from local disk with `Ctrl+G` (**0 IDE credits**, automatic `[REDACTED]` secret scrubbing), and use persistent `[MUX]` cross-CLI threads so you can start on one CLI/model and continue on another without losing context.
+- **Spend premium credits on thinking, not boilerplate:** Keep your Manager IDE focused on architecture and hard debugging while free/low-cost CLIs handle Q&A, reviews, docs, tests, and scoped edits — with automatic fallback chains when free tiers hit rate limits.
+- **Safe by default, zero config to start:** Run edits inside isolated `git worktree` sandboxes and review diffs with `F6` (`a` Apply / `x` Discard) before touching your working tree. **MCP (`agentmux serve`) is 100% optional** — start immediately with `agentmux tui` or `agentmux run`.
+
+### Demo Videos
+
+**50s Feature Demo — Zero-Credit `Ctrl+G` IDE Session Bridge, Free TUI Q&A (No MCP), & 7 CLI Workers:**
 
 https://github.com/user-attachments/assets/c5c97afc-8b25-4b47-bae2-16e06173ca92
+
+**Overview Demo:**
+
+https://github.com/user-attachments/assets/ad7d42f1-98bb-4c5c-b5d9-1a0c66260a18
 
 
 
@@ -64,7 +76,7 @@ Top-tier AI IDEs like **Antigravity**, **Claude Desktop**, **Claude Code**, **Co
 | **Free / Low-Cost Q&A & Tasks** *(standalone TUI/CLI — no MCP)* | `agentmux tui` / `agentmux run` + `Ctrl+G` IDE session bridge | *"Explain this function"*, *"Where is auth handled?"*, follow-up questions on your IDE chat, scoped edits, tests, docs | **0 setup, 0 IDE credits** — use free/cheap CLI models right from a ~8 MB terminal UI |
 | **Automated Subagents** *(optional MCP)* | `agentmux serve` connected to your IDE | IDE automatically calls `run_agent` on roles (`qa`, `reviewer`, `investigator`, `test-writer`, etc.) | Hands-free delegation when you want it |
 
-## Why `agentmux`?
+## Feature Highlights
 
 - **Zero-config start:** Works out of the box with `agentmux tui` — MCP and `agentmux.toml` are completely optional.
 - **Dual Memory (IDE Session Bridge + Cross-CLI Thread Memory):** Combine `Ctrl+G` local IDE context (**Antigravity**, **Claude Code**, **Codex**) with `agentmux`'s own persistent cross-CLI thread memory (`~/.agentmux/threads/`) and optional project notes (`.agentmux/memory.md`) — start on `opencode`, continue on `deepseek` or `cline` with zero lost context, and resume old `[MUX]` threads anytime via `Ctrl+G` (`Ctrl+N` starts a fresh thread).
