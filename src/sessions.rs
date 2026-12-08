@@ -6,7 +6,8 @@
 //! the resulting Markdown context file to an `agentmux` worker run.
 
 use std::fmt;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -106,16 +107,14 @@ pub fn discover_sessions(filter: Option<IdeKind>, limit: usize) -> Vec<IdeSessio
         None => IdeKind::all(),
     };
 
+    let per_ide = if limit == 0 { 200 } else { limit.max(60) };
     for &kind in kinds {
         match kind {
-            IdeKind::Antigravity => sessions.extend(scan_antigravity_sessions(&home, 40)),
-            IdeKind::Claude => sessions.extend(scan_claude_sessions(&home, 40)),
-            IdeKind::Codex => sessions.extend(scan_codex_sessions(&home, 40)),
+            IdeKind::Antigravity => sessions.extend(scan_antigravity_sessions(&home, per_ide)),
+            IdeKind::Claude => sessions.extend(scan_claude_sessions(&home, per_ide)),
+            IdeKind::Codex => sessions.extend(scan_codex_sessions(&home, per_ide)),
         }
     }
-
-    // Filter out empty internal/subagent folders that contain no real user messages.
-    sessions.retain(|s| s.title != "(no user messages yet)");
 
     sessions.sort_by(|a, b| {
         b.modified_unix
@@ -227,7 +226,7 @@ pub fn format_relative_age(modified_unix: u64) -> String {
 
 // ----- directory scanners ---------------------------------------------------
 
-fn scan_antigravity_sessions(home: &Path, max_scan: usize) -> Vec<IdeSession> {
+fn scan_antigravity_sessions(home: &Path, max_real: usize) -> Vec<IdeSession> {
     let brain = home.join(".gemini").join("antigravity").join("brain");
     let Ok(rd) = fs::read_dir(&brain) else {
         return Vec::new();
@@ -244,6 +243,7 @@ fn scan_antigravity_sessions(home: &Path, max_scan: usize) -> Vec<IdeSession> {
             .join("transcript.jsonl");
         if let Ok(meta) = fs::metadata(&log)
             && meta.is_file()
+            && meta.len() > 0
         {
             let mtime = file_mtime_unix(&meta);
             let id = entry.file_name().to_string_lossy().into_owned();
@@ -251,28 +251,31 @@ fn scan_antigravity_sessions(home: &Path, max_scan: usize) -> Vec<IdeSession> {
         }
     }
     candidates.sort_by(|a, b| b.0.cmp(&a.0));
-    candidates.truncate(max_scan);
 
-    candidates
-        .into_iter()
-        .map(|(modified_unix, size_bytes, id, source_path)| {
-            let (title, cwd) = peek_session_summary(IdeKind::Antigravity, &source_path);
-            let short_id = short_id_of(&id);
-            IdeSession {
-                ide: IdeKind::Antigravity,
-                id,
-                short_id,
-                title,
-                cwd,
-                source_path,
-                modified_unix,
-                size_bytes,
-            }
-        })
-        .collect()
+    let mut out = Vec::new();
+    for (modified_unix, size_bytes, id, source_path) in candidates {
+        if out.len() >= max_real {
+            break;
+        }
+        let Some((title, cwd)) = peek_session_summary(IdeKind::Antigravity, &source_path) else {
+            continue;
+        };
+        let short_id = short_id_of(&id);
+        out.push(IdeSession {
+            ide: IdeKind::Antigravity,
+            id,
+            short_id,
+            title,
+            cwd,
+            source_path,
+            modified_unix,
+            size_bytes,
+        });
+    }
+    out
 }
 
-fn scan_claude_sessions(home: &Path, max_scan: usize) -> Vec<IdeSession> {
+fn scan_claude_sessions(home: &Path, max_real: usize) -> Vec<IdeSession> {
     let projects = home.join(".claude").join("projects");
     let Ok(proj_rd) = fs::read_dir(&projects) else {
         return Vec::new();
@@ -307,28 +310,31 @@ fn scan_claude_sessions(home: &Path, max_scan: usize) -> Vec<IdeSession> {
         }
     }
     candidates.sort_by(|a, b| b.0.cmp(&a.0));
-    candidates.truncate(max_scan);
 
-    candidates
-        .into_iter()
-        .map(|(modified_unix, size_bytes, id, source_path)| {
-            let (title, cwd) = peek_session_summary(IdeKind::Claude, &source_path);
-            let short_id = short_id_of(&id);
-            IdeSession {
-                ide: IdeKind::Claude,
-                id,
-                short_id,
-                title,
-                cwd,
-                source_path,
-                modified_unix,
-                size_bytes,
-            }
-        })
-        .collect()
+    let mut out = Vec::new();
+    for (modified_unix, size_bytes, id, source_path) in candidates {
+        if out.len() >= max_real {
+            break;
+        }
+        let Some((title, cwd)) = peek_session_summary(IdeKind::Claude, &source_path) else {
+            continue;
+        };
+        let short_id = short_id_of(&id);
+        out.push(IdeSession {
+            ide: IdeKind::Claude,
+            id,
+            short_id,
+            title,
+            cwd,
+            source_path,
+            modified_unix,
+            size_bytes,
+        });
+    }
+    out
 }
 
-fn scan_codex_sessions(home: &Path, max_scan: usize) -> Vec<IdeSession> {
+fn scan_codex_sessions(home: &Path, max_real: usize) -> Vec<IdeSession> {
     let root = home.join(".codex").join("sessions");
     if !root.is_dir() {
         return Vec::new();
@@ -350,25 +356,28 @@ fn scan_codex_sessions(home: &Path, max_scan: usize) -> Vec<IdeSession> {
         }
     }
     candidates.sort_by(|a, b| b.0.cmp(&a.0));
-    candidates.truncate(max_scan);
 
-    candidates
-        .into_iter()
-        .map(|(modified_unix, size_bytes, id, source_path)| {
-            let (title, cwd) = peek_session_summary(IdeKind::Codex, &source_path);
-            let short_id = short_id_of(&id);
-            IdeSession {
-                ide: IdeKind::Codex,
-                id,
-                short_id,
-                title,
-                cwd,
-                source_path,
-                modified_unix,
-                size_bytes,
-            }
-        })
-        .collect()
+    let mut out = Vec::new();
+    for (modified_unix, size_bytes, id, source_path) in candidates {
+        if out.len() >= max_real {
+            break;
+        }
+        let Some((title, cwd)) = peek_session_summary(IdeKind::Codex, &source_path) else {
+            continue;
+        };
+        let short_id = short_id_of(&id);
+        out.push(IdeSession {
+            ide: IdeKind::Codex,
+            id,
+            short_id,
+            title,
+            cwd,
+            source_path,
+            modified_unix,
+            size_bytes,
+        });
+    }
+    out
 }
 
 fn collect_jsonl_recursive(dir: &Path, max_depth: usize, out: &mut Vec<PathBuf>) {
@@ -425,17 +434,34 @@ fn sanitize_file_part(s: &str) -> String {
 
 // ----- JSONL parsers --------------------------------------------------------
 
-fn peek_session_summary(ide: IdeKind, path: &Path) -> (String, Option<String>) {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return ("(unreadable session)".to_string(), None);
-    };
+/// Fast streaming scan of a session JSONL returning `Some((title, cwd))` only when
+/// at least one real user message is present (skips empty subagent/ghost logs quickly).
+fn peek_session_summary(ide: IdeKind, path: &Path) -> Option<(String, Option<String>)> {
+    let file = File::open(path).ok()?;
+    let reader = BufReader::new(file);
     let mut cwd: Option<String> = None;
     let mut first_user: Option<String> = None;
     let mut last_user: Option<String> = None;
 
-    for line in raw.lines() {
+    for line in reader.lines().map_while(Result::ok) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
+            continue;
+        }
+        // Fast string pre-filter avoids expensive JSON parsing of giant tool outputs.
+        let relevant = match ide {
+            IdeKind::Antigravity => trimmed.contains("\"USER_INPUT\""),
+            IdeKind::Claude => {
+                trimmed.contains("\"type\":\"user\"")
+                    || trimmed.contains("\"type\": \"user\"")
+                    || (cwd.is_none() && trimmed.contains("\"cwd\""))
+            }
+            IdeKind::Codex => {
+                trimmed.contains("\"session_meta\"")
+                    || (trimmed.contains("\"response_item\"") && trimmed.contains("\"user\""))
+            }
+        };
+        if !relevant {
             continue;
         }
         let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
@@ -457,10 +483,8 @@ fn peek_session_summary(ide: IdeKind, path: &Path) -> (String, Option<String>) {
         }
     }
 
-    let title = last_user
-        .or(first_user)
-        .unwrap_or_else(|| "(no user messages yet)".to_string());
-    (title, cwd)
+    let title = last_user.or(first_user)?;
+    Some((title, cwd))
 }
 
 pub fn parse_turns(ide: IdeKind, raw: &str) -> Vec<Turn> {

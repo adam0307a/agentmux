@@ -521,7 +521,7 @@ pub struct SessionPicker {
 
 impl SessionPicker {
     pub fn open(filter: Option<IdeKind>) -> Self {
-        Self::from_sessions(filter, discover_sessions(None, 120))
+        Self::from_sessions(filter, discover_sessions(None, 250))
     }
 
     pub fn from_sessions(filter: Option<IdeKind>, all_sessions: Vec<IdeSession>) -> Self {
@@ -542,7 +542,7 @@ impl SessionPicker {
     }
 
     pub fn refresh(&mut self) {
-        self.all_sessions = discover_sessions(None, 120);
+        self.all_sessions = discover_sessions(None, 250);
         self.preview_cache_id = None;
         self.rebuild_filtered();
     }
