@@ -10,6 +10,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wr
 
 use crate::backends::is_image_path;
 use crate::sessions::{ContextMode, IdeKind, format_relative_age};
+use crate::skills::{EMBEDDED_SKILL_MD, SkillInstallStatus, SkillTargetKind};
 use super::activity::ActivityKind;
 use super::app::{
     App, FieldId, ImportFocus, MsgKind, PickerTarget, RoleField, RunFocus, Tab,
@@ -52,7 +53,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     draw_header(frame, rows[0], app);
     draw_tabs(frame, rows[1], app);
-    if app.diff_modal.is_some() {
+    if app.skill_modal.is_some() {
+        draw_skill_modal(frame, rows[2], app);
+    } else if app.diff_modal.is_some() {
         draw_diff_modal(frame, rows[2], app);
     } else if app.session_picker.is_some() {
         draw_session_picker(frame, rows[2], app);
@@ -222,7 +225,16 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         Block::default().style(Style::default().bg(th().bg_surface)),
         area,
     );
-    let pairs: &[(&str, &str)] = if app.diff_modal.is_some() {
+    let pairs: &[(&str, &str)] = if app.skill_modal.is_some() {
+        &[
+            ("↑↓", "select"),
+            ("Enter/i", "install"),
+            ("a", "install all detected"),
+            ("x", "remove"),
+            ("Tab", "preview"),
+            ("Esc", "close"),
+        ]
+    } else if app.diff_modal.is_some() {
         &[
             ("↑↓/wheel", "scroll"),
             ("a/Enter", "apply"),
@@ -246,6 +258,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             Tab::Backends => &[
                 ("↑↓", "select"),
                 ("r", "re-detect"),
+                ("s", "skills"),
                 ("Enter", "use backend"),
                 ("Ctrl+G", "IDE session"),
                 ("F7", "theme"),
@@ -678,13 +691,13 @@ fn draw_backends(frame: &mut Frame, area: Rect, app: &mut App) {
         let rows = Layout::vertical([
             Constraint::Length(6),
             Constraint::Min(8),
-            Constraint::Length(7),
+            Constraint::Length(8),
         ])
         .split(area);
         draw_logo_hero(frame, rows[0], app);
         (rows[1], rows[2])
     } else {
-        let rows = Layout::vertical([Constraint::Min(8), Constraint::Length(7)]).split(area);
+        let rows = Layout::vertical([Constraint::Min(8), Constraint::Length(8)]).split(area);
         (rows[0], rows[1])
     };
 
@@ -800,6 +813,20 @@ fn backend_detail_lines(app: &App) -> Vec<Line<'static>> {
             },
         ),
     ];
+    if let Some(target) = app
+        .skill_targets
+        .iter()
+        .find(|t| t.target == SkillTargetKind::from_backend(b.backend))
+    {
+        lines.push(kv(
+            "skill",
+            format!(
+                "{} (press s) · {}",
+                target.status.as_str(),
+                target.skill_path.display()
+            ),
+        ));
+    }
     if !b.available {
         lines.push(Line::from(Span::styled(
             format!("'{}' was not found on PATH.", b.backend),
@@ -807,6 +834,136 @@ fn backend_detail_lines(app: &App) -> Vec<Line<'static>> {
         )));
     }
     lines
+}
+
+fn draw_skill_modal(frame: &mut Frame, area: Rect, app: &mut App) {
+    let Some(modal) = app.skill_modal.as_mut() else {
+        return;
+    };
+
+    let outer = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(th().border_focus))
+        .style(Style::default().bg(th().bg_canvas))
+        .title(Span::styled(
+            " agentmux Skill Manager — Install SKILL.md to CLIs & IDEs ",
+            Style::default()
+                .fg(th().accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner = outer.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(outer, area);
+    if inner.width < 12 || inner.height < 6 {
+        return;
+    }
+
+    let installed_n = modal
+        .targets
+        .iter()
+        .filter(|t| t.status == SkillInstallStatus::Installed)
+        .count();
+    let detected_n = modal.targets.iter().filter(|t| t.detected).count();
+
+    let rows = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(5),
+    ])
+    .split(inner);
+
+    let bar = Line::from(vec![
+        Span::styled(" Status: ", Style::default().fg(th().dim)),
+        Span::styled(
+            format!("{installed_n}/{} installed", modal.targets.len()),
+            Style::default().fg(th().ok).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  ·  ", Style::default().fg(th().dim)),
+        Span::styled(
+            format!("{detected_n} detected on this machine"),
+            Style::default().fg(th().text_muted),
+        ),
+        Span::styled("  ·  ", Style::default().fg(th().dim)),
+        Span::styled("Enter/i", Style::default().fg(th().accent).add_modifier(Modifier::BOLD)),
+        Span::styled(" install  ", Style::default().fg(th().dim)),
+        Span::styled("a", Style::default().fg(th().accent).add_modifier(Modifier::BOLD)),
+        Span::styled(" install all detected  ", Style::default().fg(th().dim)),
+        Span::styled("x", Style::default().fg(th().warn).add_modifier(Modifier::BOLD)),
+        Span::styled(" remove", Style::default().fg(th().dim)),
+    ]);
+    frame.render_widget(Paragraph::new(bar), rows[0]);
+
+    let cols = Layout::horizontal([Constraint::Percentage(54), Constraint::Percentage(46)])
+        .split(rows[1]);
+
+    let list_block = panel_block(" Targets ", !modal.preview_focus);
+    let list_inner = list_block.inner(cols[0]);
+    frame.render_widget(list_block, cols[0]);
+    app.hits.skill_list = Some(list_inner);
+
+    if list_inner.width > 4 && list_inner.height > 1 {
+        let w = list_inner.width as usize;
+        let path_w = w.saturating_sub(3 + 18 + 10 + 15);
+        let mut tlines = vec![Line::from(Span::styled(
+            format!("  {:<18}{:<10}{:<15}{}", "TARGET", "ENV", "SKILL", "PATH"),
+            Style::default()
+                .fg(th().text_muted)
+                .add_modifier(Modifier::BOLD),
+        ))];
+
+        for (i, t) in modal.targets.iter().enumerate() {
+            if tlines.len() >= list_inner.height as usize {
+                break;
+            }
+            let selected = i == modal.selected;
+            let (dot, st_color) = match t.status {
+                SkillInstallStatus::Installed => ("●", th().ok),
+                SkillInstallStatus::Outdated => ("▲", th().warn),
+                SkillInstallStatus::NotInstalled => ("○", th().dim),
+            };
+            let env_str = if t.detected { "detected" } else { "-" };
+            let path_str = t.skill_path.to_string_lossy();
+            tlines.push(
+                Line::from(vec![
+                    Span::styled(format!(" {dot} "), Style::default().fg(st_color)),
+                    Span::styled(
+                        format!("{:<18}", t.label),
+                        Style::default()
+                            .fg(if selected { th().text } else { th().text_muted })
+                            .add_modifier(bold_if(selected)),
+                    ),
+                    Span::styled(
+                        format!("{:<10}", env_str),
+                        Style::default().fg(if t.detected { th().accent_cyan } else { th().dim }),
+                    ),
+                    Span::styled(
+                        format!("{:<15}", t.status.as_str()),
+                        Style::default().fg(st_color),
+                    ),
+                    Span::styled(
+                        truncate_end(&path_str, path_w),
+                        Style::default().fg(th().dim),
+                    ),
+                ])
+                .style(row_style(selected)),
+            );
+        }
+        frame.render_widget(Paragraph::new(tlines), list_inner);
+    }
+
+    let preview_lines: Vec<Line<'static>> = EMBEDDED_SKILL_MD
+        .lines()
+        .map(|l| Line::from(Span::styled(l.to_string(), Style::default().fg(th().text_muted))))
+        .collect();
+    app.hits.skill_preview = Some(cols[1]);
+    render_scrollable(
+        frame,
+        cols[1],
+        " SKILL.md Preview (Tab/PgDn) ".to_string(),
+        preview_lines,
+        &mut modal.preview_scroll,
+        modal.preview_focus,
+    );
 }
 
 // ----- Roles ----------------------------------------------------------------
@@ -2462,5 +2619,24 @@ mod tests {
         let text = render(&mut app, 120, 40);
         assert!(text.contains("Import Roles from Markdown"));
         assert!(text.contains("Path (.md/dir)"));
+    }
+
+    #[test]
+    fn skill_modal_renders_targets_and_preview() {
+        let mut app = test_app();
+        app.tab = Tab::Backends;
+        app.skill_targets = vec![crate::skills::SkillTargetInfo {
+            target: crate::skills::SkillTargetKind::Opencode,
+            id: "opencode",
+            label: "OpenCode",
+            detected: true,
+            status: crate::skills::SkillInstallStatus::Installed,
+            skill_path: std::path::PathBuf::from("C:/tmp/opencode/skills/agentmux/SKILL.md"),
+        }];
+        app.open_skill_modal();
+        let text = render(&mut app, 120, 40);
+        assert!(text.contains("agentmux Skill Manager"));
+        assert!(text.contains("OpenCode"));
+        assert!(text.contains("SKILL.md Preview"));
     }
 }

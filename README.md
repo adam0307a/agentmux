@@ -83,6 +83,7 @@ Top-tier AI IDEs like **Antigravity**, **Claude Desktop**, **Claude Code**, **Co
 - **Safe `git worktree` isolation + TUI Diff Review (`F6`):** Toggle `Worktree: on` (or `--worktree` / MCP `worktree: true`) to run edit tasks in a detached temporary worktree, inspect the color-coded unified diff in the TUI, and press **`a` Apply** or **`x` Discard** — your main working copy is never touched until you approve.
 - **Automatic fallback chains:** Configure `fallback = ["kilo", "cline", "deepseek"]` in `agentmux.toml` (or `--fallback kilo,cline`) so if a free-tier model hits a rate limit or fails, `agentmux` automatically retries on the next installed CLI with zero interruption.
 - **Agent Pipelines (`agentmux chain` / `Chain` field / `run_chain`):** Feed the output (and `git worktree` diff) of Agent A directly into Agent B using shorthand (`deepseek->opencode:safe-edit->claude`), reusable `[[pipelines.<name>.steps]]` in `agentmux.toml` with `{{input}}`, `{{prev}}`, `{{prev_diff}}`, `{{step.N}}`, `{{steps.<name>}}`, the TUI `Chain` row, or MCP `run_chain`.
+- **Built-in `agentmux` Skill Installer (`agentmux skill` / `F1` → `s`):** Ships an embedded [skills/agentmux/SKILL.md](skills/agentmux/SKILL.md) teaching any host agent (Antigravity, Claude Code, Codex, OpenCode, Kilo, Gemini CLI, Cline, DeepSeek) when and how to orchestrate workers and pipelines — installable in one keypress inside the TUI or via `agentmux skill install --all`.
 - **7 CLI backends in one ~2 MB Rust binary:** Route tasks to `opencode`, `kilo`, `gemini`, `claude`, `codex`, `cline`, or `deepseek` (`dsh`) with zero Node/Python wrapper overhead.
 - **Pure-Rust `ratatui` TUI (~5–15 MB RAM):** Backends status, built-in role templates (`qa`, `reviewer`, `investigator`, `implementer`, `security-auditor`, `test-writer`, `architect`, `refactorer`, `doc-writer`), `.md` role import, live JSON activity stream, and session history — works over SSH on Windows, macOS, and Linux.
 - **Windows-first reliability:** Unwraps npm/Desktop `.cmd` shims directly to native executables or `node.exe <script>` without spawning `cmd.exe`, closes `stdin = null` to prevent pipe deadlocks, kills full process trees on timeout/cancel, and isolates OpenCode state per run to avoid desktop DB locks.
@@ -91,7 +92,7 @@ Top-tier AI IDEs like **Antigravity**, **Claude Desktop**, **Claude Code**, **Co
 
 | Tab | What it shows |
 | --- | --- |
-| **`F1` Backends** | All seven CLIs with `ready`/`missing` status, how each npm/Desktop shim was resolved, and the exact command. `r` re-detects, `Enter` sends the backend straight to the Run form. |
+| **`F1` Backends** | All seven CLIs with `ready`/`missing` status, how each npm/Desktop shim was resolved, skill status, and the exact command. `r` re-detects, `s` opens the interactive Skill Manager (`SKILL.md` installer), `Enter` sends the backend straight to the Run form. |
 | **`F2` Roles** | Optional reusable roles from `agentmux.toml` plus a scrollable detail pane. `Enter` loads into Run, `n` creates a role, `t` adds from built-in templates, `i` imports `.md` agent files/folders, `e` edits, `d` deletes. |
 | **`F3` Run** | Form (`Role`, `Backend`, `Chain`, `Model` with auto-default hint, `Permission`, `Cwd`, `Files` with `@` picker, `Session`, `IDE Ctx` with `Ctrl+G`, multi-line `Prompt`) next to a live **Activity** log and scrollable **Result** pane. |
 | **`F4` History** | Every run in the session with status, elapsed time, and `session_id`. `s` continues the conversation in Run, `w` exports the result to Markdown. |
@@ -108,6 +109,7 @@ Top-tier AI IDEs like **Antigravity**, **Claude Desktop**, **Claude Code**, **Co
 | Drag & drop / `Alt+V` (`Ctrl+V`) | Drop files/images or paste a clipboard screenshot (`Win+Shift+S`) as a PNG attachment |
 | `Enter` (in `Prompt`) / `Ctrl+R` / `F5` | Start a run (auto-clears `Prompt`; use `Shift+Enter` or `Ctrl+J` for a newline, `Alt+↑` to recall last prompt) |
 | `F6` / `Ctrl+Y` | Open Worktree Diff Review (`a` Apply, `x` Discard, `c` copy path, `o` open folder) / copy worktree path |
+| `s` (on `F1 Backends`) | Open **Skill Manager** (`Enter`/`i` install, `a` install all detected, `x` remove `skills/agentmux/SKILL.md`) |
 | `F8` | Show / hide agent **thinking** (dim italic `∴` lines in Activity — OpenCode/Kilo, Claude Code, Cline, Codex, DeepSeek) |
 | `F7` / `Shift+F7` / `Ctrl+T` | Cycle between 6 TUI themes (`Tokyo Night`, `Catppuccin Mocha`, `Gruvbox Warm`, `Nord Frost`, `Cyberpunk Obsidian`, `Rose Pine Moon` — saved to `~/.agentmux/theme`) |
 | `Ctrl+X` | Cancel the active run (terminates the full process tree) |
@@ -124,6 +126,7 @@ Top-tier AI IDEs like **Antigravity**, **Claude Desktop**, **Claude Code**, **Co
 | `agentmux attach <antigravity\|claude\|codex> [id\|latest]` | Extract a clean redacted local session snapshot (0 IDE credits) and open the TUI ready for follow-up questions |
 | `agentmux run --backend <name> [--fallback a,b] [--worktree] "<prompt>"` | One-shot subagent run or quick Q&A from the shell (`-f <file>`, automatic fallback chain, isolated `git worktree` diff) |
 | `agentmux chain --steps "deepseek->opencode:safe-edit" "<prompt>"` | Sequential output → input multi-agent pipeline (`--pipeline <name>`, `-s <step>`, `--worktree`, `--list`) |
+| `agentmux skill [status\|install --all\|remove\|print]` | Install or manage the built-in `agentmux` skill across detected CLI & IDE skill folders |
 | `agentmux doctor [--json]` | Detect installed CLI backends (`opencode`, `kilo`, `gemini`, `claude`, `codex`, `cline`, `deepseek`) |
 | `agentmux sessions [ide] [--json]` | List recent local IDE sessions with short IDs and titles |
 | `agentmux list [--json]` | List configured roles (if using `agentmux.toml`) |

@@ -7,6 +7,7 @@ mod process;
 mod resolver;
 mod roles;
 mod sessions;
+mod skills;
 #[cfg(feature = "tui")]
 mod tui;
 mod worktree;
@@ -27,6 +28,10 @@ use crate::process::ProcessEvent;
 use crate::sessions::{
     ContextMode, IdeKind, discover_sessions, export_session_context, find_session,
     format_relative_age,
+};
+use crate::skills::{
+    EMBEDDED_SKILL_MD, SkillTargetKind, discover_all_skill_targets, install_skill_to,
+    project_skill_path, remove_skill_at, status_for_path,
 };
 
 #[derive(Parser, Debug)]
@@ -190,6 +195,43 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect, install, update, or remove the built-in `agentmux` skill across CLIs and IDEs
+    Skill {
+        #[command(subcommand)]
+        action: Option<SkillAction>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum SkillAction {
+    /// Show skill install status across all supported CLI & IDE skill directories
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install or update `SKILL.md` for detected CLIs/IDEs or explicit targets
+    Install {
+        /// Optional target IDs (agents, antigravity, claude, codex, gemini, opencode, kilo, cline, deepseek)
+        targets: Vec<String>,
+        /// Install/update into all detected CLI & IDE skill directories
+        #[arg(long)]
+        all: bool,
+        /// Install project-locally into <DIR>/.agents/skills/agentmux/SKILL.md
+        #[arg(long)]
+        project: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove the installed `agentmux` skill from targets or a project folder
+    Remove {
+        targets: Vec<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Print the embedded `agentmux` SKILL.md to stdout
+    Print,
 }
 
 #[tokio::main]
@@ -427,6 +469,9 @@ async fn main() -> Result<()> {
             let items = discover_sessions(ide, limit);
             print_sessions(&items, as_json)?;
         }
+        Some(Commands::Skill { action }) => {
+            handle_skill_command(action.unwrap_or(SkillAction::Status { json: false }))?;
+        }
         Some(Commands::Chain {
             config,
             pipeline,
@@ -559,6 +604,123 @@ async fn main() -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+fn handle_skill_command(action: SkillAction) -> Result<()> {
+    use std::str::FromStr;
+
+    let backends = detect_all_backends();
+    match action {
+        SkillAction::Status { json: as_json } => {
+            let targets = discover_all_skill_targets(&backends);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&json!({ "targets": targets }))?);
+            } else {
+                println!("{:<14} {:<10} {:<15} PATH", "TARGET", "ENV", "SKILL");
+                for t in &targets {
+                    println!(
+                        "{:<14} {:<10} {:<15} {}",
+                        t.id,
+                        if t.detected { "detected" } else { "-" },
+                        t.status.as_str(),
+                        t.skill_path.display()
+                    );
+                }
+            }
+        }
+        SkillAction::Install {
+            targets,
+            all: _,
+            project,
+            json: as_json,
+        } => {
+            let mut installed = Vec::new();
+            if let Some(proj_dir) = project {
+                let path = project_skill_path(&proj_dir);
+                install_skill_to(&path)?;
+                installed.push(json!({ "target": "project", "path": path }));
+            } else {
+                let discovered = discover_all_skill_targets(&backends);
+                let chosen: Vec<_> = if !targets.is_empty() {
+                    let mut parsed = Vec::with_capacity(targets.len());
+                    for raw in &targets {
+                        let kind = SkillTargetKind::from_str(raw).map_err(anyhow::Error::msg)?;
+                        if let Some(info) = discovered.iter().find(|d| d.target == kind) {
+                            parsed.push(info.clone());
+                        }
+                    }
+                    parsed
+                } else {
+                    discovered.into_iter().filter(|d| d.detected).collect()
+                };
+
+                for t in &chosen {
+                    install_skill_to(&t.skill_path)?;
+                    installed.push(json!({
+                        "target": t.id,
+                        "label": t.label,
+                        "status": status_for_path(&t.skill_path),
+                        "path": t.skill_path,
+                    }));
+                }
+            }
+
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "installed": installed }))?
+                );
+            } else {
+                for item in &installed {
+                    println!(
+                        "Installed {} skill -> {}",
+                        item["target"].as_str().unwrap_or("agentmux"),
+                        item["path"].as_str().unwrap_or("")
+                    );
+                }
+            }
+        }
+        SkillAction::Remove {
+            targets,
+            all,
+            project,
+        } => {
+            if let Some(proj_dir) = project {
+                let path = project_skill_path(&proj_dir);
+                if remove_skill_at(&path)? {
+                    println!("Removed {}", path.display());
+                } else {
+                    println!("Not installed at {}", path.display());
+                }
+            } else {
+                let discovered = discover_all_skill_targets(&backends);
+                let chosen: Vec<_> = if !targets.is_empty() {
+                    let mut parsed = Vec::with_capacity(targets.len());
+                    for raw in &targets {
+                        let kind = SkillTargetKind::from_str(raw).map_err(anyhow::Error::msg)?;
+                        if let Some(info) = discovered.iter().find(|d| d.target == kind) {
+                            parsed.push(info.clone());
+                        }
+                    }
+                    parsed
+                } else if all {
+                    discovered
+                } else {
+                    anyhow::bail!("Specify target ID(s), --all, or --project <dir>.");
+                };
+
+                for t in &chosen {
+                    if remove_skill_at(&t.skill_path)? {
+                        println!("Removed {} ({})", t.id, t.skill_path.display());
+                    }
+                }
+            }
+        }
+        SkillAction::Print => {
+            print!("{EMBEDDED_SKILL_MD}");
+        }
+    }
     Ok(())
 }
 

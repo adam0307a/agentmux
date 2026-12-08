@@ -25,6 +25,10 @@ use crate::sessions::{
     ContextMode, IdeKind, IdeSession, discover_sessions, export_session_context,
     extract_clean_markdown,
 };
+use crate::skills::{
+    SkillInstallStatus, SkillTargetInfo, SkillTargetKind, discover_all_skill_targets,
+    install_skill_to, remove_skill_at, status_for_path,
+};
 use crate::worktree::{self, WorktreeDiff};
 
 use super::StartupAttach;
@@ -693,6 +697,17 @@ pub struct HitAreas {
     pub session_preview: Option<Rect>,
     pub file_picker: Option<Rect>,
     pub diff_view: Option<Rect>,
+    pub skill_list: Option<Rect>,
+    pub skill_preview: Option<Rect>,
+}
+
+/// Interactive skill manager modal opened from `F1 Backends` (`s`).
+#[derive(Debug, Clone)]
+pub struct SkillModal {
+    pub targets: Vec<SkillTargetInfo>,
+    pub selected: usize,
+    pub preview_focus: bool,
+    pub preview_scroll: usize,
 }
 
 pub struct App {
@@ -706,6 +721,8 @@ pub struct App {
     pub backends: Vec<BackendInfo>,
     pub backend_sel: usize,
     pub deepseek_default_model: Option<String>,
+    pub skill_targets: Vec<SkillTargetInfo>,
+    pub skill_modal: Option<SkillModal>,
 
     pub roles: Vec<(String, AgentRoleConfig)>,
     pub role_sel: usize,
@@ -761,6 +778,11 @@ pub struct App {
 impl App {
     pub fn new(cfg: AppConfig, run_tx: mpsc::UnboundedSender<RunEvent>) -> Self {
         let backends = detect_all_backends();
+        let skill_targets = if cfg!(test) {
+            Vec::new()
+        } else {
+            discover_all_skill_targets(&backends)
+        };
         let roles: Vec<(String, AgentRoleConfig)> = cfg
             .agents
             .iter()
@@ -789,6 +811,8 @@ impl App {
             backends,
             backend_sel: 0,
             deepseek_default_model: crate::backends::deepseek::detect_active_model_label(),
+            skill_targets,
+            skill_modal: None,
             roles,
             role_sel: 0,
             roles_detail_focus: false,
@@ -1217,6 +1241,11 @@ impl App {
             return;
         }
 
+        if self.skill_modal.is_some() {
+            self.handle_skill_modal_key(key);
+            return;
+        }
+
         if self.diff_modal.is_some() {
             self.handle_diff_modal_key(key);
             return;
@@ -1345,6 +1374,7 @@ impl App {
                 self.refresh_backends();
                 self.set_status("Backends re-detected.", MsgKind::Info);
             }
+            KeyCode::Char('s') => self.open_skill_modal(),
             KeyCode::Enter => self.use_selected_backend(),
             KeyCode::Char('q') | KeyCode::Esc => self.quit(),
             _ => {}
@@ -1871,6 +1901,23 @@ impl App {
 
         // Handle clicks inside Session Picker and `@` File Picker.
         if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+            if let Some(modal) = self.skill_modal.as_mut() {
+                if let Some(rect) = self.hits.skill_list
+                    && inside(Some(rect))
+                {
+                    let row_offset = (mouse.row - rect.y) as usize;
+                    if row_offset > 0 {
+                        let idx = row_offset - 1;
+                        if idx < modal.targets.len() {
+                            modal.selected = idx;
+                            modal.preview_focus = false;
+                        }
+                    }
+                } else if inside(self.hits.skill_preview) {
+                    modal.preview_focus = true;
+                }
+                return;
+            }
             if let Some(picker) = self.session_picker.as_mut() {
                 if let Some(rect) = self.hits.session_list
                     && inside(Some(rect))
@@ -1918,6 +1965,19 @@ impl App {
             _ => return,
         };
         let delta: i32 = if up { -3 } else { 3 };
+
+        if let Some(modal) = self.skill_modal.as_mut() {
+            if inside(self.hits.skill_preview) {
+                modal.preview_scroll = apply_delta(modal.preview_scroll, delta);
+            } else if !modal.targets.is_empty() {
+                if up {
+                    modal.selected = modal.selected.saturating_sub(1);
+                } else if modal.selected + 1 < modal.targets.len() {
+                    modal.selected += 1;
+                }
+            }
+            return;
+        }
 
         if let Some(modal) = self.diff_modal.as_mut() {
             modal.scroll = apply_delta(modal.scroll, delta);
@@ -2399,8 +2459,164 @@ impl App {
     pub fn refresh_backends(&mut self) {
         self.backends = detect_all_backends();
         self.deepseek_default_model = crate::backends::deepseek::detect_active_model_label();
+        if !cfg!(test) {
+            self.skill_targets = discover_all_skill_targets(&self.backends);
+        }
         if self.backend_sel >= self.backends.len() {
             self.backend_sel = self.backends.len().saturating_sub(1);
+        }
+    }
+
+    pub fn open_skill_modal(&mut self) {
+        let targets = if cfg!(test) && !self.skill_targets.is_empty() {
+            self.skill_targets.clone()
+        } else {
+            discover_all_skill_targets(&self.backends)
+        };
+        let preferred = self
+            .backends
+            .get(self.backend_sel)
+            .map(|b| SkillTargetKind::from_backend(b.backend));
+        let selected = preferred
+            .and_then(|kind| targets.iter().position(|t| t.target == kind))
+            .unwrap_or(0);
+        self.skill_modal = Some(SkillModal {
+            targets,
+            selected,
+            preview_focus: false,
+            preview_scroll: 0,
+        });
+    }
+
+    pub fn install_selected_skill(&mut self) {
+        let Some(modal) = self.skill_modal.as_mut() else {
+            return;
+        };
+        let Some(target) = modal.targets.get_mut(modal.selected) else {
+            return;
+        };
+        match install_skill_to(&target.skill_path) {
+            Ok(()) => {
+                target.status = status_for_path(&target.skill_path);
+                let msg = format!(
+                    "Installed agentmux skill for {} ({})",
+                    target.label,
+                    target.skill_path.display()
+                );
+                self.skill_targets = modal.targets.clone();
+                self.set_status(msg, MsgKind::Ok);
+            }
+            Err(e) => self.set_status(format!("Skill install failed: {e}"), MsgKind::Error),
+        }
+    }
+
+    pub fn install_all_detected_skills(&mut self) {
+        let Some(modal) = self.skill_modal.as_mut() else {
+            return;
+        };
+        let mut count = 0usize;
+        let mut first_err: Option<String> = None;
+        for target in &mut modal.targets {
+            if !target.detected {
+                continue;
+            }
+            if let Err(e) = install_skill_to(&target.skill_path) {
+                first_err = Some(format!("Skill install failed ({}): {e}", target.label));
+                break;
+            }
+            target.status = status_for_path(&target.skill_path);
+            count += 1;
+        }
+        let updated = modal.targets.clone();
+        self.skill_targets = updated;
+        if let Some(err) = first_err {
+            self.set_status(err, MsgKind::Error);
+        } else {
+            self.set_status(
+                format!("Installed/updated agentmux skill for {count} detected CLI/IDE target(s)."),
+                MsgKind::Ok,
+            );
+        }
+    }
+
+    pub fn remove_selected_skill(&mut self) {
+        let Some(modal) = self.skill_modal.as_mut() else {
+            return;
+        };
+        let Some(target) = modal.targets.get_mut(modal.selected) else {
+            return;
+        };
+        match remove_skill_at(&target.skill_path) {
+            Ok(true) => {
+                target.status = SkillInstallStatus::NotInstalled;
+                let label = target.label;
+                self.skill_targets = modal.targets.clone();
+                self.set_status(format!("Removed agentmux skill from {label}."), MsgKind::Ok);
+            }
+            Ok(false) => {
+                let label = target.label;
+                self.set_status(
+                    format!("Skill is not installed for {label}."),
+                    MsgKind::Info,
+                );
+            }
+            Err(e) => self.set_status(format!("Skill remove failed: {e}"), MsgKind::Error),
+        }
+    }
+
+    fn handle_skill_modal_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.skill_modal = None;
+            }
+            KeyCode::Tab => {
+                if let Some(m) = self.skill_modal.as_mut() {
+                    m.preview_focus = !m.preview_focus;
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Some(m) = self.skill_modal.as_mut() {
+                    if m.preview_focus {
+                        m.preview_scroll = m.preview_scroll.saturating_sub(1);
+                    } else {
+                        m.selected = m.selected.saturating_sub(1);
+                    }
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Some(m) = self.skill_modal.as_mut() {
+                    if m.preview_focus {
+                        m.preview_scroll += 1;
+                    } else if m.selected + 1 < m.targets.len() {
+                        m.selected += 1;
+                    }
+                }
+            }
+            KeyCode::PageUp => {
+                if let Some(m) = self.skill_modal.as_mut() {
+                    m.preview_scroll = m.preview_scroll.saturating_sub(10);
+                }
+            }
+            KeyCode::PageDown => {
+                if let Some(m) = self.skill_modal.as_mut() {
+                    m.preview_scroll += 10;
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('i') => {
+                self.install_selected_skill();
+            }
+            KeyCode::Char('a') | KeyCode::Char('A') => {
+                self.install_all_detected_skills();
+            }
+            KeyCode::Char('x') | KeyCode::Char('d') => {
+                self.remove_selected_skill();
+            }
+            KeyCode::Char('r') => {
+                self.refresh_backends();
+                self.open_skill_modal();
+                self.set_status("Refreshed CLI & skill detection.", MsgKind::Info);
+            }
+            _ => {}
         }
     }
 
@@ -3702,6 +3918,58 @@ mod tests {
         assert!(!app.show_thinking);
         app.handle_key(key(KeyCode::F(8)));
         assert!(app.show_thinking);
+    }
+
+    #[test]
+    fn skill_modal_installs_updates_all_detected_and_removes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app();
+        app.skill_targets = vec![
+            SkillTargetInfo {
+                target: SkillTargetKind::Opencode,
+                id: "opencode",
+                label: "OpenCode",
+                detected: true,
+                status: SkillInstallStatus::NotInstalled,
+                skill_path: dir.path().join("opencode/skills/agentmux/SKILL.md"),
+            },
+            SkillTargetInfo {
+                target: SkillTargetKind::Kilo,
+                id: "kilo",
+                label: "Kilo CLI",
+                detected: false,
+                status: SkillInstallStatus::NotInstalled,
+                skill_path: dir.path().join("kilo/skills/agentmux/SKILL.md"),
+            },
+        ];
+
+        app.tab = Tab::Backends;
+        app.handle_key(key(KeyCode::Char('s')));
+        assert!(app.skill_modal.is_some());
+
+        // Enter installs selected target (opencode)
+        app.handle_key(key(KeyCode::Enter));
+        assert!(dir.path().join("opencode/skills/agentmux/SKILL.md").is_file());
+        assert_eq!(
+            app.skill_modal.as_ref().unwrap().targets[0].status,
+            SkillInstallStatus::Installed
+        );
+
+        // 'a' installs only detected targets (skips undetected kilo)
+        std::fs::remove_file(dir.path().join("opencode/skills/agentmux/SKILL.md")).unwrap();
+        app.handle_key(key(KeyCode::Char('a')));
+        assert!(dir.path().join("opencode/skills/agentmux/SKILL.md").is_file());
+        assert!(!dir.path().join("kilo/skills/agentmux/SKILL.md").exists());
+
+        // 'x' removes selected
+        app.handle_key(key(KeyCode::Char('x')));
+        assert!(!dir.path().join("opencode/skills/agentmux/SKILL.md").exists());
+
+        app.handle_key(key(KeyCode::Tab));
+        assert!(app.skill_modal.as_ref().unwrap().preview_focus);
+
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.skill_modal.is_none());
     }
 
     #[test]
