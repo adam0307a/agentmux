@@ -79,9 +79,39 @@ fn summarize_json(val: &Value) -> Option<(ActivityKind, String)> {
     }
 
     match ty {
-        "hook_event" => None,
+        "hook_event" | "thinking" => None,
         "agent_event" => summarize_cline_agent_event(val),
         "run_result" => summarize_cline_run_result(val),
+        "session" => {
+            let sid = val
+                .get("sessionId")
+                .or_else(|| val.get("session_id"))
+                .or_else(|| val.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if sid.is_empty() {
+                Some((ActivityKind::Info, "session".to_string()))
+            } else {
+                Some((ActivityKind::Info, format!("session: {sid}")))
+            }
+        }
+        "status" => summarize_deepseek_status(val),
+        "tool_call" => summarize_deepseek_tool_call(val),
+        "tool_result" => summarize_deepseek_tool_result(val),
+        "text" => {
+            let text = val
+                .get("text")
+                .or_else(|| val.get("delta"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if text.is_empty() {
+                None
+            } else {
+                Some((ActivityKind::Text, truncate(text)))
+            }
+        }
+        "final" => summarize_deepseek_final(val),
         "error" => Some((
             ActivityKind::Error,
             truncate(&format!("error: {}", error_message(val))),
@@ -271,6 +301,87 @@ fn cline_tool_input_hint(input: &Value) -> String {
     String::new()
 }
 
+fn summarize_deepseek_status(val: &Value) -> Option<(ActivityKind, String)> {
+    let phase = val.get("phase").and_then(Value::as_str).unwrap_or("");
+    match phase {
+        "step_start" => {
+            let step = val.get("step").and_then(Value::as_u64).unwrap_or(1);
+            Some((ActivityKind::Info, format!("step start (step {step})")))
+        }
+        "turn_end" => {
+            if let Some(reason) = val.get("reason")
+                && reason.get("kind").and_then(Value::as_str) == Some("error")
+            {
+                let msg = reason
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("error");
+                return Some((ActivityKind::Error, truncate(&format!("error: {msg}"))));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn summarize_deepseek_tool_call(val: &Value) -> Option<(ActivityKind, String)> {
+    let tool = val
+        .get("tool")
+        .or_else(|| val.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("tool");
+    let input = val.get("input").or_else(|| val.get("arguments"));
+    let hint = input
+        .map(|v| {
+            if let Some(fp) = v.get("file_path").and_then(Value::as_str) {
+                fp.to_string()
+            } else {
+                cline_tool_input_hint(v)
+            }
+        })
+        .unwrap_or_default();
+    let line = if hint.is_empty() {
+        format!("tool: {tool}")
+    } else {
+        format!("tool: {tool} {hint}")
+    };
+    Some((ActivityKind::Tool, truncate(&line)))
+}
+
+fn summarize_deepseek_tool_result(val: &Value) -> Option<(ActivityKind, String)> {
+    let status = val.get("status").and_then(Value::as_str).unwrap_or("");
+    if matches!(status, "error" | "failed") {
+        let msg = val
+            .get("error")
+            .and_then(Value::as_str)
+            .or_else(|| val.get("result").and_then(Value::as_str))
+            .unwrap_or("tool failed");
+        Some((ActivityKind::Error, truncate(&format!("tool error: {msg}"))))
+    } else {
+        None
+    }
+}
+
+fn summarize_deepseek_final(val: &Value) -> Option<(ActivityKind, String)> {
+    let kind = val
+        .get("reason")
+        .and_then(|r| r.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("completed");
+    if matches!(kind, "error" | "failed" | "aborted") {
+        let msg = val
+            .get("reason")
+            .and_then(|r| r.get("error"))
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or(kind);
+        Some((ActivityKind::Error, truncate(&format!("error: {msg}"))))
+    } else {
+        Some((ActivityKind::Info, format!("result: {kind}")))
+    }
+}
+
 fn summarize_codex_item(val: &Value) -> (ActivityKind, String) {
     let item = val.get("item");
     let item_type = item
@@ -418,6 +529,39 @@ mod tests {
         .unwrap();
         assert_eq!(kind, ActivityKind::Info);
         assert_eq!(text, "result: completed (cline-free/nemotron-3.5-super-vl)");
+    }
+
+    #[test]
+    fn summarizes_deepseek_events() {
+        let (kind, text) = summarize_stdout_line(
+            r#"{"type":"session","sessionId":"session-abc","cwd":"E:\\agentmux"}"#,
+        )
+        .unwrap();
+        assert_eq!(kind, ActivityKind::Info);
+        assert_eq!(text, "session: session-abc");
+
+        let (kind, text) = summarize_stdout_line(
+            r#"{"type":"tool_call","callId":"call-1","tool":"read","input":{"file_path":"Cargo.toml"}}"#,
+        )
+        .unwrap();
+        assert_eq!(kind, ActivityKind::Tool);
+        assert_eq!(text, "tool: read Cargo.toml");
+
+        assert!(
+            summarize_stdout_line(r#"{"type":"tool_result","callId":"call-1","status":"completed"}"#)
+                .is_none()
+        );
+
+        let (kind, text) = summarize_stdout_line(r#"{"type":"text","text":"0.1.0"}"#).unwrap();
+        assert_eq!(kind, ActivityKind::Text);
+        assert_eq!(text, "0.1.0");
+
+        let (kind, text) = summarize_stdout_line(
+            r#"{"type":"final","sessionId":"session-abc","reason":{"kind":"completed"},"text":"0.1.0"}"#,
+        )
+        .unwrap();
+        assert_eq!(kind, ActivityKind::Info);
+        assert_eq!(text, "result: completed");
     }
 
     #[test]

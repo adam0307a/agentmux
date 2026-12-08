@@ -1,6 +1,7 @@
 pub mod claude;
 pub mod cline;
 pub mod codex;
+pub mod deepseek;
 pub mod gemini;
 pub mod opencode;
 
@@ -26,6 +27,7 @@ pub enum BackendKind {
     Claude,
     Codex,
     Cline,
+    Deepseek,
 }
 
 impl BackendKind {
@@ -38,6 +40,7 @@ impl BackendKind {
             BackendKind::Claude,
             BackendKind::Codex,
             BackendKind::Cline,
+            BackendKind::Deepseek,
         ]
     }
 
@@ -50,6 +53,7 @@ impl BackendKind {
             BackendKind::Claude => &["claude"],
             BackendKind::Codex => &["codex"],
             BackendKind::Cline => &["cline"],
+            BackendKind::Deepseek => &["dsh", "deepseek-harness"],
         }
     }
 
@@ -62,6 +66,7 @@ impl BackendKind {
             BackendKind::Claude => "claude",
             BackendKind::Codex => "codex",
             BackendKind::Cline => "cline",
+            BackendKind::Deepseek => "deepseek",
         }
     }
 }
@@ -83,6 +88,7 @@ impl FromStr for BackendKind {
             "claude" | "claude-code" => Ok(BackendKind::Claude),
             "codex" => Ok(BackendKind::Codex),
             "cline" | "cline-cli" => Ok(BackendKind::Cline),
+            "deepseek" | "dsh" | "deepseek-harness" => Ok(BackendKind::Deepseek),
             other => Err(format!("Unsupported backend '{other}'")),
         }
     }
@@ -216,25 +222,31 @@ pub fn excerpt_stderr(stderr: &str) -> Option<String> {
     }
 }
 
-/// Probe `PATH` for all supported external CLI backends.
+/// Probe `PATH` (and known Desktop install locations) for all supported external CLI backends.
 pub fn detect_all_backends() -> Vec<BackendInfo> {
     BackendKind::all()
         .iter()
-        .map(|&backend| match resolve_cli(backend.binary_candidates()) {
-            Some(cmd) => BackendInfo {
-                backend,
-                available: true,
-                program: Some(cmd.program.to_string_lossy().into_owned()),
-                prefix_args: cmd.prefix_args,
-                resolution_kind: Some(cmd.resolution_kind),
-            },
-            None => BackendInfo {
-                backend,
-                available: false,
-                program: None,
-                prefix_args: Vec::new(),
-                resolution_kind: None,
-            },
+        .map(|&backend| {
+            let resolved = match backend {
+                BackendKind::Deepseek => deepseek::resolve_deepseek_cli(),
+                _ => resolve_cli(backend.binary_candidates()),
+            };
+            match resolved {
+                Some(cmd) => BackendInfo {
+                    backend,
+                    available: true,
+                    program: Some(cmd.program.to_string_lossy().into_owned()),
+                    prefix_args: cmd.prefix_args,
+                    resolution_kind: Some(cmd.resolution_kind),
+                },
+                None => BackendInfo {
+                    backend,
+                    available: false,
+                    program: None,
+                    prefix_args: Vec::new(),
+                    resolution_kind: None,
+                },
+            }
         })
         .collect()
 }
@@ -247,5 +259,6 @@ pub async fn execute_backend(req: RunRequest) -> Result<RunResult> {
         BackendKind::Claude => claude::run(req).await,
         BackendKind::Codex => codex::run(req).await,
         BackendKind::Cline => cline::run(req).await,
+        BackendKind::Deepseek => deepseek::run(req).await,
     }
 }

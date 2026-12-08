@@ -125,16 +125,27 @@ pub fn parse_windows_cmd_shim(
         }
 
     // Pattern 2: native .exe wrapper shim such as `"%dp0%\node_modules\opencode-ai\bin\opencode.exe" %*`
-    for token in &tokens {
-        if contains_ascii_ignore_case(token, "%dp0%") && ends_with_ascii_ignore_case(token, ".exe") {
+    // or Desktop Electron CLI shim such as `"%~dp0..\..\..\..\DeepSeek Harness.exe" --expose-internals "%~dp0..\..\..\app.asar\...\cli.js" %*`
+    for (idx, token) in tokens.iter().enumerate() {
+        let has_dp0 =
+            contains_ascii_ignore_case(token, "%dp0%") || contains_ascii_ignore_case(token, "%~dp0");
+        if has_dp0 && ends_with_ascii_ignore_case(token, ".exe") {
             let expanded = expand_dp0(token, cmd_dir);
             let exe_path = normalize_path(&expanded);
             if !ends_with_ascii_ignore_case(&exe_path.to_string_lossy(), "node.exe")
                 && file_exists(&exe_path)
             {
+                let mut prefix_args = Vec::new();
+                if contains_ascii_ignore_case(content, "--expose-internals")
+                    && let Some(raw_script) = tokens.get(idx + 1)
+                {
+                    let script_path = normalize_path(&expand_dp0(raw_script, cmd_dir));
+                    prefix_args.push("--expose-internals".to_string());
+                    prefix_args.push(script_path.to_string_lossy().into_owned());
+                }
                 return ResolvedCommand {
                     program: exe_path,
-                    prefix_args: Vec::new(),
+                    prefix_args,
                     resolution_kind: ResolutionKind::WindowsCmdNativeExe,
                 };
             }
@@ -166,7 +177,9 @@ fn extract_quoted_tokens(input: &str) -> Vec<String> {
 fn expand_dp0(raw: &str, cmd_dir: &Path) -> PathBuf {
     let dir_str = cmd_dir.to_string_lossy();
     let dir_clean = dir_str.trim_end_matches(['\\', '/']);
-    let replaced = replace_ascii_ignore_case(raw, "%dp0%", dir_clean);
+    let with_slash = format!("{dir_clean}\\");
+    let replaced = replace_ascii_ignore_case(raw, "%~dp0", &with_slash);
+    let replaced = replace_ascii_ignore_case(&replaced, "%dp0%", dir_clean);
     let unified = replaced.replace('\\', "/");
     let mut path = PathBuf::new();
     for part in unified.split('/') {
@@ -330,6 +343,30 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
 
         assert_eq!(resolved.resolution_kind, ResolutionKind::WindowsCmdNodeScript);
         assert!(resolved.prefix_args[0].contains("cline"));
+    }
+
+    #[test]
+    fn unwraps_dsh_desktop_electron_shim() {
+        let shim = r#"@echo off
+setlocal DisableDelayedExpansion
+set "ELECTRON_RUN_AS_NODE=1"
+"%~dp0..\..\..\..\DeepSeek Harness.exe" --expose-internals "%~dp0..\..\..\app.asar\dsh\node_modules\@deepseek-ai\dsh-desktop-host\lib\cli.js" %*
+exit /b %errorlevel%
+"#;
+        let cmd_dir = Path::new("E:\\dsh\\resources\\runtime\\cli\\bin");
+        let cmd_path = cmd_dir.join("dsh.cmd");
+        let resolved = parse_windows_cmd_shim(shim, cmd_dir, &cmd_path, |_| true, || None);
+
+        assert_eq!(resolved.resolution_kind, ResolutionKind::WindowsCmdNativeExe);
+        assert!(
+            resolved
+                .program
+                .to_string_lossy()
+                .ends_with("DeepSeek Harness.exe")
+        );
+        assert_eq!(resolved.prefix_args.len(), 2);
+        assert_eq!(resolved.prefix_args[0], "--expose-internals");
+        assert!(resolved.prefix_args[1].contains("cli.js"));
     }
 
     #[test]
