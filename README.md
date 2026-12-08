@@ -8,7 +8,11 @@ Download one ~2 MB Rust binary, run `agentmux tui`, and immediately ask free/low
 
 https://github.com/user-attachments/assets/ad7d42f1-98bb-4c5c-b5d9-1a0c66260a18
 
-> **New 50s Feature Demo — Zero-Credit `Ctrl+G` IDE Session Bridge, Free TUI Q&A (No MCP), & 7 CLI Workers:** [Watch `agentmux-session-bridge.mp4`](docs/media/agentmux-session-bridge.mp4)
+> **New 50s Feature Demo — Zero-Credit `Ctrl+G` IDE Session Bridge, Free TUI Q&A (No MCP), & 7 CLI Workers:**
+
+https://github.com/user-attachments/assets/c5c97afc-8b25-4b47-bae2-16e06173ca92
+
+
 
 ## 30-Second Quick Start (No MCP, No Config Files)
 
