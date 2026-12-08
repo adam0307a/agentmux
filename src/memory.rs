@@ -62,6 +62,16 @@ pub struct ThreadTurn {
     pub result: String,
 }
 
+/// Clean redacted snapshot of an external IDE session fused as base context into a thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportedSessionSnapshot {
+    pub ide_label: String,
+    pub short_id: String,
+    pub title: String,
+    pub mode_label: String,
+    pub markdown: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ThreadRecord {
@@ -72,6 +82,7 @@ enum ThreadRecord {
         title: String,
         created_unix: u64,
     },
+    BaseSession(ImportedSessionSnapshot),
     Turn(ThreadTurn),
 }
 
@@ -82,8 +93,10 @@ pub struct AgentmuxThread {
     pub cwd: Option<String>,
     pub title: String,
     pub created_unix: u64,
+    pub base_session: Option<ImportedSessionSnapshot>,
     pub turns: Vec<ThreadTurn>,
     persisted_header: bool,
+    persisted_base_session: bool,
 }
 
 impl AgentmuxThread {
@@ -94,9 +107,57 @@ impl AgentmuxThread {
             cwd,
             title: String::new(),
             created_unix: now_unix(),
+            base_session: None,
             turns: Vec::new(),
             persisted_header: false,
+            persisted_base_session: false,
         }
+    }
+
+    /// Attach or replace the imported IDE session snapshot fused into this thread.
+    #[cfg_attr(not(feature = "tui"), allow(dead_code))]
+    pub fn attach_base_session(&mut self, mut snapshot: ImportedSessionSnapshot) {
+        snapshot.markdown = redact_secrets(snapshot.markdown.trim());
+        self.base_session = Some(snapshot);
+        self.persisted_base_session = false;
+        if self.persisted_header
+            && !cfg!(test)
+            && let Some(dir) = threads_dir()
+        {
+            let _ = self.persist_base_session_to_dir(&dir);
+        }
+    }
+
+    #[cfg_attr(not(feature = "tui"), allow(dead_code))]
+    pub(crate) fn persist_base_session_to_dir(&mut self, dir: &Path) -> Result<()> {
+        let Some(base) = &self.base_session else {
+            return Ok(());
+        };
+        if self.persisted_base_session {
+            return Ok(());
+        }
+        fs::create_dir_all(dir)
+            .with_context(|| format!("Failed to create threads dir {}", dir.display()))?;
+        let path = dir.join(format!("{}.jsonl", self.id));
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .with_context(|| format!("Failed to open thread file {}", path.display()))?;
+        if !self.persisted_header {
+            let header = ThreadRecord::Thread {
+                id: self.id.clone(),
+                cwd: self.cwd.clone(),
+                title: self.title.clone(),
+                created_unix: self.created_unix,
+            };
+            writeln!(file, "{}", serde_json::to_string(&header)?)?;
+            self.persisted_header = true;
+        }
+        let rec = ThreadRecord::BaseSession(base.clone());
+        writeln!(file, "{}", serde_json::to_string(&rec)?)?;
+        self.persisted_base_session = true;
+        Ok(())
     }
 
     /// Append a completed turn (redacting secrets) and persist it under `~/.agentmux/threads/`.
@@ -155,6 +216,13 @@ impl AgentmuxThread {
             writeln!(file, "{}", serde_json::to_string(&header)?)?;
             self.persisted_header = true;
         }
+        if let Some(base) = &self.base_session
+            && !self.persisted_base_session
+        {
+            let rec = ThreadRecord::BaseSession(base.clone());
+            writeln!(file, "{}", serde_json::to_string(&rec)?)?;
+            self.persisted_base_session = true;
+        }
 
         let rec = ThreadRecord::Turn(turn.clone());
         writeln!(file, "{}", serde_json::to_string(&rec)?)?;
@@ -173,6 +241,7 @@ impl AgentmuxThread {
         let mut cwd = None;
         let mut title = String::new();
         let mut created_unix = 0u64;
+        let mut base_session = None;
         let mut turns = Vec::new();
 
         for line in raw.lines() {
@@ -195,6 +264,9 @@ impl AgentmuxThread {
                     title = h_title;
                     created_unix = h_ts;
                 }
+                ThreadRecord::BaseSession(base) => {
+                    base_session = Some(base);
+                }
                 ThreadRecord::Turn(turn) => {
                     if title.is_empty() {
                         title = first_line_title(&turn.prompt);
@@ -204,13 +276,16 @@ impl AgentmuxThread {
             }
         }
 
+        let has_base = base_session.is_some();
         Ok(Self {
             id,
             cwd,
             title,
             created_unix,
+            base_session,
             turns,
             persisted_header: true,
+            persisted_base_session: has_base,
         })
     }
 }
@@ -251,7 +326,7 @@ pub fn render_memory_markdown(
         None
     };
 
-    if thread.turns.is_empty() && proj.is_none() {
+    if thread.base_session.is_none() && thread.turns.is_empty() && proj.is_none() {
         return None;
     }
 
@@ -264,6 +339,17 @@ pub fn render_memory_markdown(
     if let Some(notes) = proj {
         out.push_str("## Project Memory (`.agentmux/memory.md`)\n\n");
         out.push_str(&notes);
+        out.push_str("\n\n---\n\n");
+    }
+
+    if let Some(base) = &thread.base_session
+        && !base.markdown.trim().is_empty()
+    {
+        out.push_str(&format!(
+            "## Imported IDE Session ({} · {} · {})\n\n",
+            base.ide_label, base.short_id, base.mode_label
+        ));
+        out.push_str(base.markdown.trim());
         out.push_str("\n\n---\n\n");
     }
 
@@ -344,6 +430,11 @@ pub fn estimate_memory_bytes(thread: &AgentmuxThread, cwd: &Path, mode: MemoryMo
     if mode == MemoryMode::Off {
         return 0;
     }
+    let base_bytes: u64 = thread
+        .base_session
+        .as_ref()
+        .map(|b| b.markdown.len() as u64)
+        .unwrap_or(0);
     let thread_bytes: u64 = if thread.turns.is_empty() {
         0
     } else {
@@ -361,7 +452,7 @@ pub fn estimate_memory_bytes(thread: &AgentmuxThread, cwd: &Path, mode: MemoryMo
     } else {
         0
     };
-    thread_bytes + proj_bytes
+    base_bytes + thread_bytes + proj_bytes
 }
 
 pub fn export_memory_context(
@@ -488,5 +579,56 @@ mod tests {
         assert!(t_only > 10);
         let t_proj = estimate_memory_bytes(&thread, dir.path(), MemoryMode::ThreadAndProject);
         assert!(t_proj > t_only);
+    }
+
+    #[test]
+    fn fuses_imported_session_and_turns_and_persists_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut thread = AgentmuxThread::new(Some("E:/agentmux".to_string()));
+        thread.attach_base_session(ImportedSessionSnapshot {
+            ide_label: "Antigravity".to_string(),
+            short_id: "0e27640e".to_string(),
+            title: "Unified memory chat".to_string(),
+            mode_label: "Chat only".to_string(),
+            markdown: "### 1. User\nBuild unified memory sk-or-v1-aaaaaaaaaaaaaaaaaaaa".to_string(),
+        });
+
+        let md_before_turn =
+            render_memory_markdown(&thread, None, MemoryMode::Thread).expect("rendered");
+        assert!(md_before_turn.contains("## Imported IDE Session (Antigravity · 0e27640e · Chat only)"));
+        assert!(md_before_turn.contains("[REDACTED]"));
+        assert!(estimate_memory_bytes(&thread, dir.path(), MemoryMode::Thread) > 20);
+
+        let turn1 = ThreadTurn {
+            ts_unix: 100,
+            backend: "opencode".to_string(),
+            model: None,
+            status: "success".to_string(),
+            prompt: "Continue from Antigravity chat".to_string(),
+            result: "Done wiring step 1.".to_string(),
+        };
+        thread.turns.push(turn1.clone());
+        let file = thread.append_turn_to_dir(dir.path(), &turn1).unwrap();
+
+        // Switching to Full trace on an already persisted thread replaces the base snapshot on reload.
+        thread.attach_base_session(ImportedSessionSnapshot {
+            ide_label: "Antigravity".to_string(),
+            short_id: "0e27640e".to_string(),
+            title: "Unified memory chat".to_string(),
+            mode_label: "Full trace".to_string(),
+            markdown: "### 1. User\nFull trace tool outputs included".to_string(),
+        });
+        thread.persist_base_session_to_dir(dir.path()).unwrap();
+
+        let reloaded = AgentmuxThread::load_from_file(&file).unwrap();
+        let base = reloaded.base_session.as_ref().expect("base_session persisted");
+        assert_eq!(base.mode_label, "Full trace");
+        assert_eq!(reloaded.turns.len(), 1);
+
+        let fused = render_memory_markdown(&reloaded, None, MemoryMode::Thread).unwrap();
+        assert!(fused.contains("## Imported IDE Session (Antigravity · 0e27640e · Full trace)"));
+        assert!(fused.contains("Full trace tool outputs included"));
+        assert!(fused.contains("## Active agentmux Thread"));
+        assert!(fused.contains("Continue from Antigravity chat"));
     }
 }

@@ -16,7 +16,7 @@ use crate::backends::{
 };
 use crate::config::{AgentRoleConfig, AppConfig};
 use crate::mcp::server::{RunAgentArgs, resolve_run_request};
-use crate::memory::{self, AgentmuxThread, MemoryMode};
+use crate::memory::{self, AgentmuxThread, ImportedSessionSnapshot, MemoryMode};
 use crate::process::ProcessEvent;
 use crate::roles::{
     ImportedRole, RoleTemplate, builtin_templates, load_roles_from_path, unique_role_name,
@@ -990,6 +990,15 @@ impl App {
             let size_bytes = std::fs::metadata(&attach.context_file)
                 .map(|m| m.len())
                 .unwrap_or(0);
+            if let Ok(markdown) = std::fs::read_to_string(&attach.context_file) {
+                self.thread.attach_base_session(ImportedSessionSnapshot {
+                    ide_label: label.clone(),
+                    short_id: attach.short_id.clone(),
+                    title: attach.title.clone(),
+                    mode_label: mode_label.clone(),
+                    markdown,
+                });
+            }
             self.ide_context = Some(AttachedIdeContext {
                 ide_label: label.clone(),
                 short_id: attach.short_id.clone(),
@@ -1000,7 +1009,7 @@ impl App {
             });
             self.set_status(
                 format!(
-                    "Attached {label} session {} ({mode_label} · {} · {} · 0 IDE credits).",
+                    "Attached {label} session {} ({mode_label} · {} · {} · fused into memory).",
                     attach.short_id,
                     format_size_kb(size_bytes),
                     format_approx_tokens(size_bytes),
@@ -2412,6 +2421,7 @@ impl App {
     pub fn start_new_thread(&mut self) {
         let cwd = self.effective_cwd().to_string_lossy().into_owned();
         self.thread = AgentmuxThread::new(Some(cwd));
+        self.ide_context = None;
         self.session.clear();
         self.set_status(
             format!("Started fresh agentmux thread ({}).", self.thread.id),
@@ -2443,6 +2453,19 @@ impl App {
                     }
                     let count = loaded.turns.len();
                     let tid = loaded.id.clone();
+                    self.ide_context = loaded.base_session.as_ref().map(|b| AttachedIdeContext {
+                        ide_label: b.ide_label.clone(),
+                        short_id: b.short_id.clone(),
+                        title: b.title.clone(),
+                        mode_label: b.mode_label.clone(),
+                        context_path: PathBuf::new(),
+                        size_bytes: b.markdown.len() as u64,
+                    });
+                    let base_note = loaded
+                        .base_session
+                        .as_ref()
+                        .map(|b| format!(" + {}", b.mode_label))
+                        .unwrap_or_default();
                     self.thread = loaded;
                     if self.memory_mode == MemoryMode::Off {
                         self.memory_mode = MemoryMode::Thread;
@@ -2457,7 +2480,7 @@ impl App {
                     self.run_focus = RunFocus::Field(FieldId::Prompt);
                     self.set_status(
                         format!(
-                            "Resumed agentmux thread {tid} ({count} turn(s) · {} · {} · cross-CLI memory active).",
+                            "Resumed agentmux thread {tid} ({count} turn(s){base_note} · {} · {} · unified memory active).",
                             format_size_kb(mem_bytes),
                             format_approx_tokens(mem_bytes),
                         ),
@@ -2479,6 +2502,15 @@ impl App {
                     self.cwd.set_value(cwd);
                 }
                 let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                if let Ok(markdown) = std::fs::read_to_string(&path) {
+                    self.thread.attach_base_session(ImportedSessionSnapshot {
+                        ide_label: sess.ide.label().to_string(),
+                        short_id: sess.short_id.clone(),
+                        title: sess.title.clone(),
+                        mode_label: mode.label().to_string(),
+                        markdown,
+                    });
+                }
                 self.ide_context = Some(AttachedIdeContext {
                     ide_label: sess.ide.label().to_string(),
                     short_id: sess.short_id.clone(),
@@ -2492,7 +2524,7 @@ impl App {
                 self.run_focus = RunFocus::Field(FieldId::Prompt);
                 self.set_status(
                     format!(
-                        "Attached {} session {} ({} · {} · {} · 0 IDE credits).",
+                        "Attached {} session {} ({} · {} · {} · fused into memory).",
                         sess.ide.label(),
                         sess.short_id,
                         mode.label(),
@@ -3486,6 +3518,7 @@ impl App {
         };
 
         let mut files = parse_attached_files(&self.files.value());
+        let mut memory_attached = false;
         if let Ok(Some(mem_path)) =
             memory::export_memory_context(&self.thread, Path::new(&cwd), self.memory_mode)
         {
@@ -3493,8 +3526,11 @@ impl App {
             if !mem_str.is_empty() && !files.iter().any(|f| f == &mem_str) {
                 files.insert(0, mem_str);
             }
+            memory_attached = true;
         }
-        if let Some(ctx) = &self.ide_context {
+        // Only attach standalone IDE context file when Memory is Off or base_session isn't fused yet.
+        let fused_in_memory = memory_attached && self.thread.base_session.is_some();
+        if !fused_in_memory && let Some(ctx) = &self.ide_context {
             let ctx_path = ctx.context_path.to_string_lossy().replace('\\', "/");
             if !ctx_path.is_empty() && !files.iter().any(|f| f == &ctx_path) {
                 files.insert(0, ctx_path);
@@ -4133,6 +4169,39 @@ mod tests {
         assert!(!app.show_thinking);
         app.handle_key(key(KeyCode::F(8)));
         assert!(app.show_thinking);
+    }
+
+    #[test]
+    fn unified_memory_fuses_session_clears_on_ctrl_n_and_resumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx_path = dir.path().join("ide-ctx.md");
+        std::fs::write(&ctx_path, "### 1. User\nHello from IDE").unwrap();
+
+        let mut app = test_app();
+        app.apply_startup_attach(StartupAttach {
+            ide_label: "Antigravity".to_string(),
+            short_id: "0e27640e".to_string(),
+            title: "Unified test".to_string(),
+            mode_label: "Full trace".to_string(),
+            context_file: ctx_path,
+            cwd: None,
+        });
+        assert!(app.thread.base_session.is_some());
+        assert_eq!(
+            app.thread.base_session.as_ref().unwrap().mode_label,
+            "Full trace"
+        );
+        assert!(
+            app.status
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("fused into memory")
+        );
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+        assert!(app.thread.base_session.is_none());
+        assert!(app.ide_context.is_none());
     }
 
     #[test]

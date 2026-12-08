@@ -1749,6 +1749,11 @@ fn selector_value(app: &App, field: FieldId) -> String {
                 std::path::Path::new(app.cwd.value().trim()),
                 app.memory_mode,
             );
+            let base_tag = app
+                .thread
+                .base_session
+                .as_ref()
+                .map(|b| format!("+{}", b.mode_label));
             let mem_tag = if mem_bytes > 0 {
                 format!("{} · {}", format_size_kb(mem_bytes), format_approx_tokens(mem_bytes))
             } else {
@@ -1756,26 +1761,29 @@ fn selector_value(app: &App, field: FieldId) -> String {
             };
             match app.memory_mode {
                 crate::memory::MemoryMode::Off => "off".to_string(),
-                crate::memory::MemoryMode::Thread => {
-                    if n == 0 {
-                        "thread (new · cross-CLI)".to_string()
-                    } else if mem_tag.is_empty() {
-                        format!("thread ({n}t · cross-CLI)")
-                    } else {
-                        format!("thread ({n}t · {mem_tag})")
-                    }
-                }
+                crate::memory::MemoryMode::Thread => match (base_tag.as_deref(), n) {
+                    (Some(b), 0) => format!("thread ({b} · {mem_tag})"),
+                    (Some(b), _) => format!("thread ({b} · {n}t · {mem_tag})"),
+                    (None, 0) => "thread (new · cross-CLI)".to_string(),
+                    (None, _) if mem_tag.is_empty() => format!("thread ({n}t · cross-CLI)"),
+                    (None, _) => format!("thread ({n}t · {mem_tag})"),
+                },
                 crate::memory::MemoryMode::ThreadAndProject => {
                     let has_proj = crate::memory::project_memory_path(std::path::Path::new(
                         app.cwd.value().trim(),
                     ))
                     .is_file();
                     let proj_tag = if has_proj { "+md" } else { "no .md" };
-                    if mem_tag.is_empty() {
-                        format!("thread+proj ({n}t · {proj_tag})")
-                    } else {
-                        format!("thread+proj ({n}t · {mem_tag} · {proj_tag})")
+                    let mut parts = Vec::new();
+                    if let Some(b) = base_tag {
+                        parts.push(b);
                     }
+                    parts.push(format!("{n}t"));
+                    if !mem_tag.is_empty() {
+                        parts.push(mem_tag);
+                    }
+                    parts.push(proj_tag.to_string());
+                    format!("thread+proj ({})", parts.join(" · "))
                 }
             }
         }

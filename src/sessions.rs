@@ -260,6 +260,17 @@ pub fn extract_clean_markdown(
     mode: ContextMode,
     max_chars: usize,
 ) -> Result<String> {
+    if session.ide == IdeKind::Agentmux {
+        let thread = crate::memory::AgentmuxThread::load_from_file(&session.source_path)?;
+        return Ok(crate::memory::render_memory_markdown(
+            &thread,
+            None,
+            crate::memory::MemoryMode::Thread,
+        )
+        .unwrap_or_else(|| {
+            format!("# agentmux Thread ({})\n\n_(empty thread)_\n", session.short_id)
+        }));
+    }
     let content = fs::read_to_string(&session.source_path).with_context(|| {
         format!(
             "Failed to read session log {}",
@@ -500,13 +511,17 @@ fn scan_agentmux_sessions(max_real: usize) -> Vec<IdeSession> {
         let Ok(thread) = crate::memory::AgentmuxThread::load_from_file(&source_path) else {
             continue;
         };
-        if thread.turns.is_empty() {
+        if thread.turns.is_empty() && thread.base_session.is_none() {
             continue;
         }
-        let title = if thread.title.trim().is_empty() {
-            single_line_preview(&thread.turns[0].prompt, 72)
-        } else {
+        let title = if !thread.title.trim().is_empty() {
             single_line_preview(&thread.title, 72)
+        } else if let Some(turn0) = thread.turns.first() {
+            single_line_preview(&turn0.prompt, 72)
+        } else if let Some(base) = &thread.base_session {
+            single_line_preview(&base.title, 72)
+        } else {
+            thread.id.clone()
         };
         let short_id: String = thread.id.chars().take(12).collect();
         out.push(IdeSession {
@@ -1236,5 +1251,58 @@ mod tests {
         assert_eq!(format_approx_tokens(1_600), "~400 tok");
         assert_eq!(format_approx_tokens(16_800), "~4.2k tok");
         assert_eq!(format_approx_tokens(480_000), "~120k tok");
+    }
+
+    #[test]
+    fn extracts_unified_markdown_for_agentmux_thread_with_base_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mux_1234.jsonl");
+        let lines = [
+            serde_json::json!({
+                "type": "thread",
+                "id": "mux_1234",
+                "cwd": "E:/agentmux",
+                "title": "Follow up",
+                "created_unix": 100
+            }),
+            serde_json::json!({
+                "type": "base_session",
+                "ide_label": "Claude Code",
+                "short_id": "cld-99",
+                "title": "Base",
+                "mode_label": "Chat only",
+                "markdown": "Base IDE chat body"
+            }),
+            serde_json::json!({
+                "type": "turn",
+                "ts_unix": 101,
+                "backend": "opencode",
+                "status": "success",
+                "prompt": "Now finish step 2",
+                "result": "Finished step 2"
+            }),
+        ];
+        let body = lines
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, body).unwrap();
+
+        let sess = IdeSession {
+            ide: IdeKind::Agentmux,
+            id: "mux_1234".to_string(),
+            short_id: "mux_1234".to_string(),
+            title: "Follow up".to_string(),
+            cwd: None,
+            source_path: path,
+            modified_unix: 101,
+            size_bytes: 512,
+        };
+        let md = extract_clean_markdown(&sess, ContextMode::ChatOnly, 10_000).unwrap();
+        assert!(md.contains("## Imported IDE Session (Claude Code · cld-99 · Chat only)"));
+        assert!(md.contains("Base IDE chat body"));
+        assert!(md.contains("## Active agentmux Thread"));
+        assert!(md.contains("Now finish step 2"));
     }
 }
