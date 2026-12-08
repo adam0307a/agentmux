@@ -713,6 +713,8 @@ pub struct App {
     pub ide_context: Option<AttachedIdeContext>,
     pub session: TextInput,
     pub prompt: TextArea,
+    pub last_prompt: String,
+    pub last_worktree_path: Option<String>,
     pub run_focus: RunFocus,
 
     // Live run state.
@@ -782,6 +784,8 @@ impl App {
             ide_context: None,
             session: TextInput::default(),
             prompt: TextArea::default(),
+            last_prompt: String::new(),
+            last_worktree_path: None,
             run_focus: RunFocus::Field(FieldId::Prompt),
             active: None,
             activity: Vec::new(),
@@ -1110,6 +1114,10 @@ impl App {
                     self.open_session_picker();
                     return;
                 }
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.copy_worktree_path();
+                    return;
+                }
                 KeyCode::Char('v') | KeyCode::Char('V')
                     if self.tab == Tab::Run && self.session_picker.is_none() =>
                 {
@@ -1135,12 +1143,17 @@ impl App {
             return;
         }
 
-        if alt && !ctrl && !is_altgr_char
-            && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
-            && self.tab == Tab::Run
-        {
-            self.paste_clipboard_image_or_text();
-            return;
+        if alt && !ctrl && !is_altgr_char && self.tab == Tab::Run {
+            if matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V')) {
+                self.paste_clipboard_image_or_text();
+                return;
+            }
+            if key.code == KeyCode::Up && !self.last_prompt.is_empty() {
+                self.prompt = TextArea::from_text(&self.last_prompt);
+                self.run_focus = RunFocus::Field(FieldId::Prompt);
+                self.set_status("Recalled last prompt.", MsgKind::Info);
+                return;
+            }
         }
 
         if !ctrl && !alt
@@ -1849,6 +1862,28 @@ impl App {
         }
     }
 
+    pub fn copy_worktree_path(&mut self) {
+        let path = self
+            .diff_modal
+            .as_ref()
+            .map(|m| m.diff.worktree_path.clone())
+            .or_else(|| {
+                self.result
+                    .as_ref()
+                    .and_then(|r| r.worktree.as_ref())
+                    .map(|w| w.worktree_path.clone())
+            })
+            .or_else(|| self.last_worktree_path.clone());
+        let Some(path) = path else {
+            self.set_status("No worktree path to copy yet.", MsgKind::Info);
+            return;
+        };
+        match write_clipboard_text(&path) {
+            Ok(()) => self.set_status(format!("Copied worktree path: {path}"), MsgKind::Ok),
+            Err(err) => self.set_status(format!("Clipboard copy failed: {err}"), MsgKind::Error),
+        }
+    }
+
     fn open_diff_modal(&mut self) {
         let Some(diff) = self.result.as_ref().and_then(|r| r.worktree.clone()) else {
             self.set_status(
@@ -1867,6 +1902,8 @@ impl App {
             Close,
             Apply,
             Discard,
+            CopyPath,
+            OpenFolder,
         }
         let mut action = Action::None;
         if let Some(modal) = self.diff_modal.as_mut() {
@@ -1876,6 +1913,8 @@ impl App {
                 KeyCode::Char('x') | KeyCode::Char('X') | KeyCode::Char('d') => {
                     action = Action::Discard
                 }
+                KeyCode::Char('c') | KeyCode::Char('C') => action = Action::CopyPath,
+                KeyCode::Char('o') | KeyCode::Char('O') => action = Action::OpenFolder,
                 KeyCode::Up | KeyCode::Char('k') => {
                     modal.scroll = modal.scroll.saturating_sub(1);
                 }
@@ -1891,6 +1930,18 @@ impl App {
             Action::None => {}
             Action::Close => {
                 self.diff_modal = None;
+            }
+            Action::CopyPath => self.copy_worktree_path(),
+            Action::OpenFolder => {
+                if let Some(modal) = self.diff_modal.as_ref() {
+                    let path = modal.diff.worktree_path.clone();
+                    match open_folder_in_os(&path) {
+                        Ok(()) => self.set_status(format!("Opened folder: {path}"), MsgKind::Ok),
+                        Err(err) => {
+                            self.set_status(format!("Open folder failed: {err}"), MsgKind::Error)
+                        }
+                    }
+                }
             }
             Action::Apply => {
                 if let Some(modal) = self.diff_modal.take() {
@@ -2932,13 +2983,15 @@ impl App {
             let _ = done_tx.send(RunEvent::Finished(result));
         });
 
+        self.last_prompt = prompt.clone();
+        self.last_worktree_path = None;
         self.prompt.clear();
         self.file_picker = None;
         self.cancel_tx = Some(cancel_tx);
         self.active = Some(ActiveRun {
             label: label.clone(),
             backend,
-            prompt,
+            prompt: prompt.clone(),
             started: Instant::now(),
             cancel_requested: false,
         });
@@ -2946,7 +2999,7 @@ impl App {
         self.activity.clear();
         self.activity_back = 0;
         self.result = None;
-        self.result_prompt.clear();
+        self.result_prompt = prompt.clone();
         self.result_scroll = 0;
         self.partial_out.clear();
         self.partial_err.clear();
@@ -2954,6 +3007,15 @@ impl App {
             ActivityKind::Info,
             format!("▶ {label} · {backend} · {model_label} · cwd={cwd}"),
         );
+        let prompt_preview: String = prompt
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !prompt_preview.is_empty() {
+            self.push_activity(ActivityKind::Info, format!("prompt: {prompt_preview}"));
+        }
         self.tab = Tab::Run;
         self.set_status(format!("Running {label}…"), MsgKind::Info);
     }
@@ -2987,6 +3049,12 @@ impl App {
         self.partial_out.push_str(chunk);
         while let Some(idx) = self.partial_out.find('\n') {
             let line: String = self.partial_out.drain(..=idx).collect();
+            if let Some(rest) = line.trim().strip_prefix("[worktree] isolated at ") {
+                let p = rest.trim();
+                if !p.is_empty() {
+                    self.last_worktree_path = Some(p.to_string());
+                }
+            }
             if let Some((kind, text)) = summarize_stdout_line(&line) {
                 self.push_activity(kind, text);
             }
@@ -3088,6 +3156,9 @@ impl App {
             ),
         );
 
+        if let Some(wt) = &worktree_diff {
+            self.last_worktree_path = Some(wt.worktree_path.clone());
+        }
         let wt_notice = worktree_diff.as_ref().map(|wt| {
             format!(
                 " · diff: {} file(s) (+{} -{}) [F6]",
@@ -4188,6 +4259,98 @@ fn read_clipboard_text() -> Option<String> {
     {
         None
     }
+}
+
+fn write_clipboard_text(text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    #[cfg(windows)]
+    {
+        let mut child = Command::new("clip.exe")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed to launch clip.exe: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(text.as_bytes())
+                .map_err(|e| format!("failed to write clipboard: {e}"))?;
+        }
+        let status = child
+            .wait()
+            .map_err(|e| format!("clip.exe wait failed: {e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("clip.exe exited with {:?}", status.code()))
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut child = Command::new("pbcopy")
+            .stdin(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed to launch pbcopy: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(text.as_bytes())
+                .map_err(|e| format!("failed to write pbcopy: {e}"))?;
+        }
+        let status = child.wait().map_err(|e| e.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("pbcopy exited with {:?}", status.code()))
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for (cmd, args) in [
+            ("wl-copy", &[][..]),
+            ("xclip", &["-selection", "clipboard"][..]),
+            ("xsel", &["--clipboard", "--input"][..]),
+        ] {
+            if let Ok(mut child) = Command::new(cmd).args(args).stdin(Stdio::piped()).spawn() {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                if child.wait().is_ok_and(|s| s.success()) {
+                    return Ok(());
+                }
+            }
+        }
+        Err("no clipboard tool found (install wl-copy, xclip, or xsel)".to_string())
+    }
+}
+
+fn open_folder_in_os(path: &str) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+
+    #[cfg(windows)]
+    let res = Command::new("explorer.exe")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let res = Command::new("open")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let res = Command::new("xdg-open")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+
+    res.map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// Extract the active `@query` token ending at the cursor in a comma/space-separated `Files` field.

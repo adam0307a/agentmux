@@ -158,7 +158,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
     let hints = if app.diff_modal.is_some() {
-        "↑↓/PgUp/PgDn/wheel scroll diff · a / Enter Apply to repo · x Discard worktree · Esc close"
+        "↑↓/PgUp/PgDn/wheel scroll · a/Enter Apply · x Discard · c copy path · o open folder · Esc close"
     } else if app.session_picker.is_some() {
         "Type to search · ↑↓ select · F2 IDE filter · F3/Ctrl+O Chat only/Full trace · Enter attach · Ctrl+R refresh · Tab preview · Esc close"
     } else {
@@ -188,12 +188,12 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                     .and_then(|r| r.worktree.as_ref())
                     .is_some()
                 {
-                    "F6 review worktree diff (Apply/Discard) · @ pick file · Ctrl+G IDE session · Ctrl+R run"
+                    "F6 review diff (Apply/Discard) · Ctrl+Y copy worktree path · Alt+↑ recall last prompt · Ctrl+R run"
                 } else if matches!(
                     app.run_focus,
                     RunFocus::Field(FieldId::Files | FieldId::Prompt)
                 ) {
-                    "@ pick file · Ctrl+G IDE session · drag & drop · Alt+V/Ctrl+V image · Ctrl+R run"
+                    "@ pick file · Alt+↑ last prompt · Ctrl+G IDE session · Ctrl+Y copy worktree · Ctrl+R run"
                 } else {
                     "Tab/↑↓ field · Ctrl+G IDE session · Ctrl+R run · Ctrl+X cancel · Ctrl+Q quit"
                 }
@@ -262,7 +262,20 @@ fn draw_diff_modal(frame: &mut Frame, area: Rect, app: &mut App) {
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw("  "),
-                Span::styled(" [Esc] Close (keep worktree) ", Style::default().fg(DIM)),
+                Span::styled(
+                    " [c] Copy path ",
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(ACCENT)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled(
+                    " [o] Open folder ",
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled(" [Esc] Close ", Style::default().fg(DIM)),
             ]),
         ];
         frame.render_widget(Paragraph::new(info_lines), header_inner);
@@ -1400,16 +1413,30 @@ fn render_prompt(frame: &mut Frame, area: Rect, app: &mut App) {
     let height = inner.height as usize;
     let width = inner.width as usize;
     let (wrapped, cur_y, cur_x) = app.prompt.wrapped_view(width, height);
-    let text_style = if selected_all {
-        Style::default().bg(ACCENT).fg(Color::Black)
+    if app.prompt.is_empty() && !app.last_prompt.is_empty() {
+        let mut hint_lines = vec![Line::from(Span::styled(
+            truncate_end("Last prompt (Alt+↑ to recall):", width),
+            Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
+        ))];
+        for l in app.last_prompt.lines().take(height.saturating_sub(1)) {
+            hint_lines.push(Line::from(Span::styled(
+                truncate_end(l, width),
+                Style::default().fg(DIM),
+            )));
+        }
+        frame.render_widget(Paragraph::new(hint_lines), inner);
     } else {
-        Style::default()
-    };
-    let lines: Vec<Line> = wrapped
-        .into_iter()
-        .map(|l| Line::from(Span::styled(l, text_style)))
-        .collect();
-    frame.render_widget(Paragraph::new(lines), inner);
+        let text_style = if selected_all {
+            Style::default().bg(ACCENT).fg(Color::Black)
+        } else {
+            Style::default()
+        };
+        let lines: Vec<Line> = wrapped
+            .into_iter()
+            .map(|l| Line::from(Span::styled(l, text_style)))
+            .collect();
+        frame.render_widget(Paragraph::new(lines), inner);
+    }
 
     if focused {
         let cy = inner.y + cur_y as u16;
@@ -1473,6 +1500,29 @@ fn draw_result(frame: &mut Frame, area: Rect, app: &mut App) {
 
 fn result_lines(app: &App) -> Vec<Line<'static>> {
     let Some(res) = &app.result else {
+        if let Some(active) = &app.active {
+            let mut lines = vec![
+                kv("status", format!("running {}…", active.label)),
+                kv("backend", active.backend.to_string()),
+            ];
+            if let Some(wt) = &app.last_worktree_path {
+                lines.push(kv("worktree", format!("{wt} (Ctrl+Y copy)")));
+            }
+            lines.push(Line::from(""));
+            if !app.result_prompt.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "prompt",
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                )));
+                for line in app.result_prompt.lines().take(8) {
+                    lines.push(Line::from(Span::styled(
+                        line.to_string(),
+                        Style::default().fg(Color::White),
+                    )));
+                }
+            }
+            return lines;
+        }
         return vec![Line::from(Span::styled(
             "No result yet — Ctrl+R starts a run.",
             Style::default().fg(DIM),
@@ -1511,12 +1561,13 @@ fn result_lines(app: &App) -> Vec<Line<'static>> {
             Span::styled(format!("{:<12}", "worktree"), Style::default().fg(DIM)),
             Span::styled(
                 format!(
-                    "{} file(s) (+{} -{}) · press F6 to review & Apply / Discard",
+                    "{} file(s) (+{} -{}) · F6 review & Apply/Discard · Ctrl+Y copy path",
                     wt.files_changed, wt.insertions, wt.deletions
                 ),
                 Style::default().fg(OK).add_modifier(Modifier::BOLD),
             ),
         ]));
+        lines.push(kv("wt path", wt.worktree_path.clone()));
     }
 
     lines.push(Line::from(""));
