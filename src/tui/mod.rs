@@ -3,6 +3,7 @@
 mod activity;
 mod app;
 mod text;
+mod theme;
 mod ui;
 
 use std::io;

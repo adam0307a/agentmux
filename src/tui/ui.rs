@@ -1,5 +1,7 @@
 //! Rendering for the agentmux TUI.
 
+use std::cell::Cell;
+
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -13,36 +15,30 @@ use super::app::{
     App, FieldId, ImportFocus, MsgKind, PickerTarget, RoleField, RunFocus, Tab,
 };
 use super::text::TextInput;
+use super::theme::{Theme, ThemeKind};
 
-// Midnight Indigo / Tokyo Night-inspired true-color palette.
-const BG_CANVAS: Color = Color::Rgb(22, 24, 34);
-const BG_SURFACE: Color = Color::Rgb(16, 17, 26);
-const BG_ELEVATED: Color = Color::Rgb(30, 33, 48);
-const BORDER_DIM: Color = Color::Rgb(54, 60, 86);
-const BORDER_FOCUS: Color = Color::Rgb(122, 162, 247);
-const ACCENT: Color = Color::Rgb(122, 162, 247);
-const ACCENT_ALT: Color = Color::Rgb(187, 154, 247);
-const ACCENT_CYAN: Color = Color::Rgb(125, 207, 255);
-const TEXT: Color = Color::Rgb(205, 214, 244);
-const TEXT_MUTED: Color = Color::Rgb(138, 147, 184);
-const DIM: Color = Color::Rgb(86, 95, 137);
-const OK: Color = Color::Rgb(115, 218, 202);
-const WARN: Color = Color::Rgb(224, 175, 104);
-const ERR: Color = Color::Rgb(247, 118, 142);
-const SELECT_BG: Color = Color::Rgb(40, 45, 68);
-const INK_DARK: Color = Color::Rgb(16, 17, 26);
-const LOGO_AGENT: Color = Color::Rgb(137, 180, 250);
-const LOGO_AGENT_SH: Color = Color::Rgb(64, 73, 112);
-const LOGO_MUX: Color = Color::Rgb(187, 154, 247);
-const LOGO_MUX_SH: Color = Color::Rgb(86, 70, 124);
+thread_local! {
+    static ACTIVE_THEME: Cell<Theme> = Cell::new(ThemeKind::default().palette());
+}
+
+fn set_active_theme(kind: ThemeKind) {
+    ACTIVE_THEME.with(|cell| cell.set(kind.palette()));
+}
+
+#[inline]
+fn th() -> Theme {
+    ACTIVE_THEME.with(|cell| cell.get())
+}
+
 const LABEL_W: usize = 14;
 const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
+    set_active_theme(app.theme);
     let area = frame.area();
-    // Fill entire canvas with cohesive Midnight Indigo background.
+    // Fill entire canvas with cohesive theme background.
     frame.render_widget(
-        Block::default().style(Style::default().bg(BG_CANVAS).fg(TEXT)),
+        Block::default().style(Style::default().bg(th().bg_canvas).fg(th().text)),
         area,
     );
 
@@ -86,33 +82,33 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
     frame.render_widget(
-        Block::default().style(Style::default().bg(BG_SURFACE)),
+        Block::default().style(Style::default().bg(th().bg_surface)),
         area,
     );
-    let cols = Layout::horizontal([Constraint::Min(10), Constraint::Length(56)]).split(area);
+    let cols = Layout::horizontal([Constraint::Min(10), Constraint::Length(60)]).split(area);
 
     let title = Line::from(vec![
         Span::styled(
             " ◆ agentmux ",
             Style::default()
-                .fg(INK_DARK)
-                .bg(ACCENT)
+                .fg(th().ink_dark)
+                .bg(th().accent)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(" ", Style::default().bg(BG_SURFACE)),
+        Span::styled(" ", Style::default().bg(th().bg_surface)),
         Span::styled(
             format!("v{}", env!("CARGO_PKG_VERSION")),
             Style::default()
-                .fg(ACCENT_ALT)
-                .bg(BG_SURFACE)
+                .fg(th().accent_alt)
+                .bg(th().bg_surface)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             "  ·  external subagent orchestrator",
-            Style::default().fg(TEXT_MUTED).bg(BG_SURFACE),
+            Style::default().fg(th().text_muted).bg(th().bg_surface),
         ),
     ]);
-    frame.render_widget(Paragraph::new(title).style(Style::default().bg(BG_SURFACE)), cols[0]);
+    frame.render_widget(Paragraph::new(title).style(Style::default().bg(th().bg_surface)), cols[0]);
 
     let ready_count = app.backends.iter().filter(|b| b.available).count();
     let total_count = app.backends.len();
@@ -122,26 +118,32 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         .as_ref()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "no config (defaults)".to_string());
+    let theme_badge = format!("◇ {}  ", app.theme.display_name());
     let badge = format!("● {ready_count}/{total_count} CLIs  ");
-    let cfg_budget = (cols[1].width as usize).saturating_sub(badge.chars().count() + 1);
+    let cfg_budget = (cols[1].width as usize)
+        .saturating_sub(theme_badge.chars().count() + badge.chars().count() + 1);
     let right_line = Line::from(vec![
+        Span::styled(
+            theme_badge,
+            Style::default().fg(th().accent_cyan).bg(th().bg_surface),
+        ),
         Span::styled(
             badge,
             Style::default()
-                .fg(if ready_count > 0 { OK } else { WARN })
-                .bg(BG_SURFACE)
+                .fg(if ready_count > 0 { th().ok } else { th().warn })
+                .bg(th().bg_surface)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             truncate_end(&cfg, cfg_budget),
-            Style::default().fg(DIM).bg(BG_SURFACE),
+            Style::default().fg(th().dim).bg(th().bg_surface),
         ),
-        Span::styled(" ", Style::default().bg(BG_SURFACE)),
+        Span::styled(" ", Style::default().bg(th().bg_surface)),
     ]);
     frame.render_widget(
         Paragraph::new(right_line)
             .alignment(Alignment::Right)
-            .style(Style::default().bg(BG_SURFACE)),
+            .style(Style::default().bg(th().bg_surface)),
         cols[1],
     );
 }
@@ -159,21 +161,21 @@ fn draw_tabs(frame: &mut Frame, area: Rect, app: &App) {
             spans.push(Span::styled(
                 format!(" F{} {} ", i + 1, tab.title()),
                 Style::default()
-                    .fg(INK_DARK)
-                    .bg(ACCENT)
+                    .fg(th().ink_dark)
+                    .bg(th().accent)
                     .add_modifier(Modifier::BOLD),
             ));
         } else {
             spans.push(Span::styled(
                 format!(" F{}", i + 1),
                 Style::default()
-                    .fg(ACCENT_ALT)
-                    .bg(BG_ELEVATED)
+                    .fg(th().accent_alt)
+                    .bg(th().bg_elevated)
                     .add_modifier(Modifier::BOLD),
             ));
             spans.push(Span::styled(
                 format!(" {} ", tab.title()),
-                Style::default().fg(TEXT_MUTED).bg(BG_ELEVATED),
+                Style::default().fg(th().text_muted).bg(th().bg_elevated),
             ));
         }
         spans.push(Span::raw(" "));
@@ -192,14 +194,14 @@ fn draw_tabs(frame: &mut Frame, area: Rect, app: &App) {
         );
         Line::from(Span::styled(
             truncate_end(&text, width),
-            Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+            Style::default().fg(th().warn).add_modifier(Modifier::BOLD),
         ))
     } else if let Some(msg) = &app.status {
         let (icon, color) = match msg.kind {
-            MsgKind::Info => ("● ", ACCENT_CYAN),
-            MsgKind::Ok => ("✓ ", OK),
-            MsgKind::Warn => ("▲ ", WARN),
-            MsgKind::Error => ("✗ ", ERR),
+            MsgKind::Info => ("● ", th().accent_cyan),
+            MsgKind::Ok => ("✓ ", th().ok),
+            MsgKind::Warn => ("▲ ", th().warn),
+            MsgKind::Error => ("✗ ", th().err),
         };
         let text = format!("{icon}{} ", msg.text);
         Line::from(Span::styled(
@@ -217,7 +219,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
     frame.render_widget(
-        Block::default().style(Style::default().bg(BG_SURFACE)),
+        Block::default().style(Style::default().bg(th().bg_surface)),
         area,
     );
     let pairs: &[(&str, &str)] = if app.diff_modal.is_some() {
@@ -246,6 +248,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                 ("r", "re-detect"),
                 ("Enter", "use backend"),
                 ("Ctrl+G", "IDE session"),
+                ("F7", "theme"),
                 ("F1-F4", "tabs"),
                 ("q", "quit"),
             ],
@@ -286,6 +289,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                         ("e", "edit"),
                         ("d", "delete"),
                         ("Ctrl+G", "session"),
+                        ("F7", "theme"),
                         ("q", "quit"),
                     ]
                 }
@@ -310,6 +314,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                         ("Ctrl+Y", "copy path"),
                         ("Alt+↑", "last prompt"),
                         ("Ctrl+N", "new thread"),
+                        ("F7", "theme"),
                     ]
                 } else if matches!(
                     app.run_focus,
@@ -322,6 +327,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                         ("Alt+↑", "last"),
                         ("Ctrl+G", "session"),
                         ("Ctrl+N", "new thread"),
+                        ("F7", "theme"),
                     ]
                 } else {
                     &[
@@ -329,6 +335,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                         ("←→", "cycle"),
                         ("Ctrl+G", "session"),
                         ("Ctrl+N", "new thread"),
+                        ("F7", "theme"),
                         ("Ctrl+R", "run"),
                         ("Ctrl+Q", "quit"),
                     ]
@@ -339,13 +346,14 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                 ("s", "continue session"),
                 ("w", "export .md"),
                 ("Ctrl+G", "session"),
+                ("F7", "theme"),
                 ("Tab", "detail"),
                 ("q", "quit"),
             ],
         }
     };
 
-    let mut spans = vec![Span::styled(" ", Style::default().bg(BG_SURFACE))];
+    let mut spans = vec![Span::styled(" ", Style::default().bg(th().bg_surface))];
     let mut used = 1usize;
     let max_w = area.width as usize;
     for (idx, (key, desc)) in pairs.iter().enumerate() {
@@ -355,24 +363,24 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             break;
         }
         if !sep.is_empty() {
-            spans.push(Span::styled(sep, Style::default().bg(BG_SURFACE)));
+            spans.push(Span::styled(sep, Style::default().bg(th().bg_surface)));
         }
         spans.push(Span::styled(
             (*key).to_string(),
             Style::default()
-                .fg(TEXT)
-                .bg(BG_SURFACE)
+                .fg(th().text)
+                .bg(th().bg_surface)
                 .add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::styled(
             format!(" {desc}"),
-            Style::default().fg(TEXT_MUTED).bg(BG_SURFACE),
+            Style::default().fg(th().text_muted).bg(th().bg_surface),
         ));
         used += piece_len;
     }
 
     frame.render_widget(
-        Paragraph::new(Line::from(spans)).style(Style::default().bg(BG_SURFACE)),
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(th().bg_surface)),
         area,
     );
 }
@@ -393,7 +401,7 @@ fn draw_diff_modal(frame: &mut Frame, area: Rect, app: &mut App) {
     if header_inner.height >= 2 {
         let info_lines = vec![
             Line::from(vec![
-                Span::styled(" Changes: ", Style::default().fg(DIM)),
+                Span::styled(" Changes: ", Style::default().fg(th().dim)),
                 Span::styled(
                     format!("{} file(s) ", modal.diff.files_changed),
                     Style::default()
@@ -402,22 +410,22 @@ fn draw_diff_modal(frame: &mut Frame, area: Rect, app: &mut App) {
                 ),
                 Span::styled(
                     format!("+{} ", modal.diff.insertions),
-                    Style::default().fg(OK).add_modifier(Modifier::BOLD),
+                    Style::default().fg(th().ok).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     format!("-{} ", modal.diff.deletions),
-                    Style::default().fg(ERR).add_modifier(Modifier::BOLD),
+                    Style::default().fg(th().err).add_modifier(Modifier::BOLD),
                 ),
-                Span::styled("  Repo: ", Style::default().fg(DIM)),
+                Span::styled("  Repo: ", Style::default().fg(th().dim)),
                 Span::raw(modal.diff.repo_root.clone()),
             ]),
             Line::from(vec![
-                Span::styled(" Actions: ", Style::default().fg(DIM)),
+                Span::styled(" Actions: ", Style::default().fg(th().dim)),
                 Span::styled(
                     " [a / Enter] Apply patch ",
                     Style::default()
                         .fg(Color::Black)
-                        .bg(OK)
+                        .bg(th().ok)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw("  "),
@@ -425,7 +433,7 @@ fn draw_diff_modal(frame: &mut Frame, area: Rect, app: &mut App) {
                     " [x] Discard ",
                     Style::default()
                         .fg(Color::White)
-                        .bg(ERR)
+                        .bg(th().err)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw("  "),
@@ -433,16 +441,16 @@ fn draw_diff_modal(frame: &mut Frame, area: Rect, app: &mut App) {
                     " [c] Copy path ",
                     Style::default()
                         .fg(Color::Black)
-                        .bg(ACCENT)
+                        .bg(th().accent)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw("  "),
                 Span::styled(
                     " [o] Open folder ",
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    Style::default().fg(th().accent).add_modifier(Modifier::BOLD),
                 ),
                 Span::raw("  "),
-                Span::styled(" [Esc] Close ", Style::default().fg(DIM)),
+                Span::styled(" [Esc] Close ", Style::default().fg(th().dim)),
             ]),
         ];
         frame.render_widget(Paragraph::new(info_lines), header_inner);
@@ -453,20 +461,20 @@ fn draw_diff_modal(frame: &mut Frame, area: Rect, app: &mut App) {
         for line in modal.diff.stat.lines() {
             diff_lines.push(Line::from(Span::styled(
                 line.to_string(),
-                Style::default().fg(DIM),
+                Style::default().fg(th().dim),
             )));
         }
         diff_lines.push(Line::from(""));
     }
     for line in modal.diff.diff.lines() {
         let style = if line.starts_with("diff --git") || line.starts_with("+++") || line.starts_with("---") {
-            Style::default().fg(WARN).add_modifier(Modifier::BOLD)
+            Style::default().fg(th().warn).add_modifier(Modifier::BOLD)
         } else if line.starts_with("@@") {
-            Style::default().fg(ACCENT)
+            Style::default().fg(th().accent)
         } else if line.starts_with('+') {
-            Style::default().fg(OK)
+            Style::default().fg(th().ok)
         } else if line.starts_with('-') {
-            Style::default().fg(ERR)
+            Style::default().fg(th().err)
         } else {
             Style::default().fg(Color::White)
         };
@@ -511,37 +519,37 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
         (Some(IdeKind::Codex), " Codex "),
         (Some(IdeKind::Agentmux), " agentmux "),
     ];
-    let mut filter_spans = vec![Span::styled(" Filter (F2 / Alt+←→): ", Style::default().fg(DIM))];
+    let mut filter_spans = vec![Span::styled(" Filter (F2 / Alt+←→): ", Style::default().fg(th().dim))];
     for (opt, label) in options {
         let active = picker.filter == opt;
         let style = if active {
             Style::default()
                 .fg(Color::Black)
-                .bg(ACCENT)
+                .bg(th().accent)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(DIM)
+            Style::default().fg(th().dim)
         };
         filter_spans.push(Span::styled(label, style));
         filter_spans.push(Span::raw(" "));
     }
-    filter_spans.push(Span::styled("  Mode (F3): ", Style::default().fg(DIM)));
+    filter_spans.push(Span::styled("  Mode (F3): ", Style::default().fg(th().dim)));
     for mode in [ContextMode::ChatOnly, ContextMode::FullTrace] {
         let active = picker.mode == mode;
         let style = if active {
             Style::default()
                 .fg(Color::Black)
-                .bg(OK)
+                .bg(th().ok)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(DIM)
+            Style::default().fg(th().dim)
         };
         filter_spans.push(Span::styled(format!(" {} ", mode.label()), style));
         filter_spans.push(Span::raw(" "));
     }
     filter_spans.push(Span::styled(
         format!(" ({}/{})", picker.filtered.len(), picker.all_sessions.len()),
-        Style::default().fg(DIM),
+        Style::default().fg(th().dim),
     ));
     frame.render_widget(Paragraph::new(Line::from(filter_spans)), top_rows[0]);
 
@@ -572,7 +580,7 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
         let list_lines: Vec<Line> = if picker.filtered.is_empty() {
             vec![Line::from(Span::styled(
                 " No local IDE sessions found. Press r to refresh or ←/→ to change filter.",
-                Style::default().fg(DIM),
+                Style::default().fg(th().dim),
             ))]
         } else {
             picker
@@ -596,21 +604,21 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
                     let title_w = width.saturating_sub(meta.chars().count());
                     let title = truncate_end(&s.title, title_w);
                     let row_bg = if selected {
-                        Style::default().bg(SELECT_BG)
+                        Style::default().bg(th().select_bg)
                     } else {
                         Style::default()
                     };
                     let tag_fg = match s.ide {
-                        IdeKind::Antigravity => ACCENT_CYAN,
-                        IdeKind::Claude => WARN,
-                        IdeKind::Codex => OK,
-                        IdeKind::Agentmux => ACCENT_ALT,
+                        IdeKind::Antigravity => th().accent_cyan,
+                        IdeKind::Claude => th().warn,
+                        IdeKind::Codex => th().ok,
+                        IdeKind::Agentmux => th().accent_alt,
                     };
                     Some(Line::from(vec![
-                        Span::styled(prefix, row_bg.fg(ACCENT)),
+                        Span::styled(prefix, row_bg.fg(th().accent)),
                         Span::styled(format!("[{tag}] "), row_bg.fg(tag_fg).add_modifier(Modifier::BOLD)),
                         Span::styled(format!("{} ", s.short_id), row_bg.fg(Color::White)),
-                        Span::styled(format!("{age:>7}  "), row_bg.fg(DIM)),
+                        Span::styled(format!("{age:>7}  "), row_bg.fg(th().dim)),
                         Span::styled(
                             title,
                             if selected {
@@ -633,15 +641,15 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
         .lines()
         .map(|l| {
             let style = if l.starts_with("## ") && l.ends_with(". User") {
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                Style::default().fg(th().accent).add_modifier(Modifier::BOLD)
             } else if l.starts_with("## ") && l.ends_with(". Assistant") {
-                Style::default().fg(OK).add_modifier(Modifier::BOLD)
+                Style::default().fg(th().ok).add_modifier(Modifier::BOLD)
             } else if l.starts_with("## ") && (l.ends_with(". Tool") || l.ends_with(". Tool Output")) {
-                Style::default().fg(WARN).add_modifier(Modifier::BOLD)
+                Style::default().fg(th().warn).add_modifier(Modifier::BOLD)
             } else if l.starts_with("# ") {
                 Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
             } else if l.starts_with("- ") || l == "---" || l.starts_with("_(") {
-                Style::default().fg(DIM)
+                Style::default().fg(th().dim)
             } else {
                 Style::default().fg(Color::Gray)
             };
@@ -689,13 +697,13 @@ fn draw_backends(frame: &mut Frame, area: Rect, app: &mut App) {
             "  {:<11}{:<9}{:<24}{}",
             "BACKEND", "STATUS", "RESOLUTION", "COMMAND"
         ),
-        Style::default().fg(TEXT_MUTED).add_modifier(Modifier::BOLD),
+        Style::default().fg(th().text_muted).add_modifier(Modifier::BOLD),
     ))];
 
     for (i, b) in app.backends.iter().enumerate() {
         let selected = i == app.backend_sel;
         let status = if b.available { "ready" } else { "missing" };
-        let status_color = if b.available { OK } else { ERR };
+        let status_color = if b.available { th().ok } else { th().err };
         let resolution = b
             .resolution_kind
             .map(|r| format!("{r:?}"))
@@ -713,9 +721,9 @@ fn draw_backends(frame: &mut Frame, area: Rect, app: &mut App) {
                     Style::default().fg(status_color),
                 ),
                 Span::styled(
-                    format!("{:<11}", b.backend),
+                    format!("{:<11}", b.backend.as_str()),
                     Style::default()
-                        .fg(if selected { TEXT } else { TEXT_MUTED })
+                        .fg(if selected { th().text } else { th().text_muted })
                         .add_modifier(bold_if(selected)),
                 ),
                 Span::styled(
@@ -724,9 +732,9 @@ fn draw_backends(frame: &mut Frame, area: Rect, app: &mut App) {
                 ),
                 Span::styled(
                     format!("{:<24}", resolution),
-                    Style::default().fg(DIM),
+                    Style::default().fg(th().dim),
                 ),
-                Span::styled(truncate_end(&command, cmd_width), Style::default().fg(DIM)),
+                Span::styled(truncate_end(&command, cmd_width), Style::default().fg(th().dim)),
             ])
             .style(row_style(selected)),
         );
@@ -739,28 +747,28 @@ fn draw_backends(frame: &mut Frame, area: Rect, app: &mut App) {
 }
 
 fn draw_logo_hero(frame: &mut Frame, area: Rect, app: &App) {
-    let mut lines = render_agentmux_logo(BG_CANVAS);
+    let mut lines = render_agentmux_logo(th().bg_canvas);
     let ready = app.backends.iter().filter(|b| b.available).count();
     let total = app.backends.len();
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
         Span::styled(
             "Save premium IDE credits",
-            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+            Style::default().fg(th().text).add_modifier(Modifier::BOLD),
         ),
-        Span::styled("  ·  ", Style::default().fg(DIM)),
+        Span::styled("  ·  ", Style::default().fg(th().dim)),
         Span::styled(
             format!("● {ready}/{total} CLIs ready"),
-            Style::default().fg(OK).add_modifier(Modifier::BOLD),
+            Style::default().fg(th().ok).add_modifier(Modifier::BOLD),
         ),
-        Span::styled("  ·  ", Style::default().fg(DIM)),
-        Span::styled("Ctrl+G ", Style::default().fg(ACCENT_ALT).add_modifier(Modifier::BOLD)),
-        Span::styled("shared IDE memory", Style::default().fg(TEXT_MUTED)),
+        Span::styled("  ·  ", Style::default().fg(th().dim)),
+        Span::styled("Ctrl+G ", Style::default().fg(th().accent_alt).add_modifier(Modifier::BOLD)),
+        Span::styled("shared IDE memory", Style::default().fg(th().text_muted)),
     ]));
     frame.render_widget(
         Paragraph::new(lines)
             .alignment(Alignment::Center)
-            .style(Style::default().bg(BG_CANVAS)),
+            .style(Style::default().bg(th().bg_canvas)),
         area,
     );
 }
@@ -773,11 +781,11 @@ fn backend_detail_lines(app: &App) -> Vec<Line<'static>> {
         Line::from(vec![
             Span::styled(
                 format!("{} ", b.backend),
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                Style::default().fg(th().accent).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 if b.available { "ready" } else { "missing" },
-                Style::default().fg(if b.available { OK } else { ERR }),
+                Style::default().fg(if b.available { th().ok } else { th().err }),
             ),
         ]),
         kv("resolution", b.resolution_kind.map(|r| format!("{r:?}")).unwrap_or_else(|| "-".to_string())),
@@ -794,7 +802,7 @@ fn backend_detail_lines(app: &App) -> Vec<Line<'static>> {
     if !b.available {
         lines.push(Line::from(Span::styled(
             format!("'{}' was not found on PATH.", b.backend),
-            Style::default().fg(WARN),
+            Style::default().fg(th().warn),
         )));
     }
     lines
@@ -815,7 +823,7 @@ fn draw_roles(frame: &mut Frame, area: Rect, app: &mut App) {
     if app.roles.is_empty() {
         lines.push(Line::from(Span::styled(
             " (none configured)",
-            Style::default().fg(DIM),
+            Style::default().fg(th().dim),
         )));
     }
     for (i, (name, role)) in app.roles.iter().enumerate() {
@@ -826,7 +834,7 @@ fn draw_roles(frame: &mut Frame, area: Rect, app: &mut App) {
                     format!(" {:<17}", truncate_end(name, 16)),
                     Style::default().add_modifier(bold_if(selected)),
                 ),
-                Span::styled(role.backend.to_string(), Style::default().fg(DIM)),
+                Span::styled(role.backend.to_string(), Style::default().fg(th().dim)),
             ])
             .style(row_style(selected)),
         );
@@ -857,40 +865,40 @@ fn role_detail_lines(app: &App) -> Vec<Line<'static>> {
         return vec![
             Line::from(Span::styled(
                 "No agent roles configured.",
-                Style::default().fg(WARN),
+                Style::default().fg(th().warn),
             )),
             Line::from(""),
             Line::from(Span::styled(
                 "Press t for built-in templates, i to import .md roles, or n to create one.",
-                Style::default().fg(ACCENT),
+                Style::default().fg(th().accent),
             )),
             Line::from(""),
             Line::from(Span::styled(
                 "Or add them to agentmux.toml:",
-                Style::default().fg(DIM),
+                Style::default().fg(th().dim),
             )),
             Line::from(Span::styled(
                 "[agents.reviewer]",
-                Style::default().fg(ACCENT),
+                Style::default().fg(th().accent),
             )),
             Line::from(Span::styled(
                 "backend = \"opencode\"",
-                Style::default().fg(ACCENT),
+                Style::default().fg(th().accent),
             )),
             Line::from(Span::styled(
                 "model = \"opencode/big-pickle\"",
-                Style::default().fg(ACCENT),
+                Style::default().fg(th().accent),
             )),
             Line::from(Span::styled(
                 "prompt_file = \"agents/reviewer.md\"",
-                Style::default().fg(ACCENT),
+                Style::default().fg(th().accent),
             )),
         ];
     };
 
     let mut lines = vec![Line::from(Span::styled(
         name.clone(),
-        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        Style::default().fg(th().accent).add_modifier(Modifier::BOLD),
     ))];
     if let Some(desc) = &role.description {
         lines.push(Line::from(Span::raw(desc.clone())));
@@ -932,7 +940,7 @@ fn role_detail_lines(app: &App) -> Vec<Line<'static>> {
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         "system prompt",
-        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        Style::default().fg(th().accent).add_modifier(Modifier::BOLD),
     )));
     match app.cfg.resolve_role_prompt(role) {
         Ok(Some(prompt)) => {
@@ -942,11 +950,11 @@ fn role_detail_lines(app: &App) -> Vec<Line<'static>> {
         }
         Ok(None) => lines.push(Line::from(Span::styled(
             "(none)",
-            Style::default().fg(DIM),
+            Style::default().fg(th().dim),
         ))),
         Err(e) => lines.push(Line::from(Span::styled(
             format!("failed to load prompt: {e}"),
-            Style::default().fg(ERR),
+            Style::default().fg(th().err),
         ))),
     }
     lines
@@ -1017,7 +1025,7 @@ fn draw_role_editor(frame: &mut Frame, area: Rect, app: &mut App) {
     let width = prompt_inner.width as usize;
     let (wrapped, cur_y, cur_x) = draft.system_prompt.wrapped_view(width, height);
     let text_style = if selected_all {
-        Style::default().bg(ACCENT).fg(Color::Black)
+        Style::default().bg(th().accent).fg(Color::Black)
     } else {
         Style::default()
     };
@@ -1049,15 +1057,15 @@ fn draw_template_picker(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_widget(header_block, rows[0]);
     if header_inner.height > 0 {
         let line = Line::from(vec![
-            Span::styled(" Target backend: ", Style::default().fg(DIM)),
+            Span::styled(" Target backend: ", Style::default().fg(th().dim)),
             Span::styled(
                 format!("{backend}"),
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                Style::default().fg(th().accent).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" ◂ ▸   ", Style::default().fg(ACCENT)),
+            Span::styled(" ◂ ▸   ", Style::default().fg(th().accent)),
             Span::styled(
                 "(a: add immediately · Enter: customize in editor)",
-                Style::default().fg(DIM),
+                Style::default().fg(th().dim),
             ),
         ]);
         frame.render_widget(Paragraph::new(line), header_inner);
@@ -1090,14 +1098,14 @@ fn draw_template_picker(frame: &mut Frame, area: Rect, app: &mut App) {
                         tpl.permission,
                         crate::backends::PermissionMode::ReadOnly
                     ) {
-                        OK
+                        th().ok
                     } else {
-                        WARN
+                        th().warn
                     }),
                 ),
             ];
             if exists {
-                spans.push(Span::styled(" *", Style::default().fg(DIM)));
+                spans.push(Span::styled(" *", Style::default().fg(th().dim)));
             }
             Line::from(spans).style(row_style(selected))
         })
@@ -1114,7 +1122,7 @@ fn draw_template_picker(frame: &mut Frame, area: Rect, app: &mut App) {
     if let Some(tpl) = picker.templates.get(picker.selected) {
         preview.push(Line::from(Span::styled(
             tpl.name.to_string(),
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            Style::default().fg(th().accent).add_modifier(Modifier::BOLD),
         )));
         preview.push(Line::from(Span::raw(tpl.description.to_string())));
         preview.push(Line::from(""));
@@ -1126,13 +1134,13 @@ fn draw_template_picker(frame: &mut Frame, area: Rect, app: &mut App) {
                     "Note: '{}' already exists — adding will create a unique copy.",
                     tpl.name
                 ),
-                Style::default().fg(WARN),
+                Style::default().fg(th().warn),
             )));
         }
         preview.push(Line::from(""));
         preview.push(Line::from(Span::styled(
             "System prompt preview:",
-            Style::default().fg(DIM),
+            Style::default().fg(th().dim),
         )));
         for line in tpl.system_prompt.lines() {
             preview.push(Line::from(Span::raw(line.to_string())));
@@ -1195,12 +1203,12 @@ fn draw_import_modal(frame: &mut Frame, area: Rect, app: &mut App) {
         let info_line = if let Some(err) = &modal.error {
             Line::from(Span::styled(
                 truncate_end(err, top_rows[2].width as usize),
-                Style::default().fg(ERR),
+                Style::default().fg(th().err),
             ))
         } else {
             Line::from(Span::styled(
                 "Paste/type a .md file or directory path and press Enter to scan.",
-                Style::default().fg(DIM),
+                Style::default().fg(th().dim),
             ))
         };
         frame.render_widget(Paragraph::new(info_line), top_rows[2]);
@@ -1219,7 +1227,7 @@ fn draw_import_modal(frame: &mut Frame, area: Rect, app: &mut App) {
     if modal.candidates.is_empty() {
         list_lines.push(Line::from(Span::styled(
             " (no files scanned yet)",
-            Style::default().fg(DIM),
+            Style::default().fg(th().dim),
         )));
     }
     for (i, cand) in modal.candidates.iter().enumerate() {
@@ -1230,10 +1238,10 @@ fn draw_import_modal(frame: &mut Frame, area: Rect, app: &mut App) {
                 format!(" {:<18}", truncate_end(&cand.name, 17)),
                 Style::default().add_modifier(bold_if(selected)),
             ),
-            Span::styled(cand.role.backend.to_string(), Style::default().fg(DIM)),
+            Span::styled(cand.role.backend.to_string(), Style::default().fg(th().dim)),
         ];
         if exists {
-            spans.push(Span::styled(" *", Style::default().fg(WARN)));
+            spans.push(Span::styled(" *", Style::default().fg(th().warn)));
         }
         list_lines.push(Line::from(spans).style(row_style(selected)));
     }
@@ -1249,7 +1257,7 @@ fn draw_import_modal(frame: &mut Frame, area: Rect, app: &mut App) {
     if let Some(cand) = modal.candidates.get(modal.selected) {
         preview.push(Line::from(Span::styled(
             cand.name.clone(),
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            Style::default().fg(th().accent).add_modifier(Modifier::BOLD),
         )));
         if let Some(desc) = &cand.role.description {
             preview.push(Line::from(Span::raw(desc.clone())));
@@ -1277,14 +1285,14 @@ fn draw_import_modal(frame: &mut Frame, area: Rect, app: &mut App) {
                     "Note: '{}' already exists — importing will create a unique copy.",
                     cand.name
                 ),
-                Style::default().fg(WARN),
+                Style::default().fg(th().warn),
             )));
         }
         if let Some(prompt) = &cand.role.system_prompt {
             preview.push(Line::from(""));
             preview.push(Line::from(Span::styled(
                 "System prompt preview:",
-                Style::default().fg(DIM),
+                Style::default().fg(th().dim),
             )));
             for line in prompt.lines() {
                 preview.push(Line::from(Span::raw(line.to_string())));
@@ -1293,7 +1301,7 @@ fn draw_import_modal(frame: &mut Frame, area: Rect, app: &mut App) {
     } else {
         preview.push(Line::from(Span::styled(
             "Supported formats:",
-            Style::default().fg(ACCENT),
+            Style::default().fg(th().accent),
         )));
         preview.push(Line::from("• Single .md file or directory of .md files"));
         preview.push(Line::from(
@@ -1372,8 +1380,8 @@ fn draw_file_picker(frame: &mut Frame, area: Rect, app: &mut App) {
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .title(title)
-        .border_style(Style::default().fg(ACCENT))
-        .style(Style::default().bg(BG_SURFACE).fg(TEXT));
+        .border_style(Style::default().fg(th().accent))
+        .style(Style::default().bg(th().bg_surface).fg(th().text));
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
     if inner.width == 0 || inner.height == 0 {
@@ -1390,7 +1398,7 @@ fn draw_file_picker(frame: &mut Frame, area: Rect, app: &mut App) {
                 &format!(" No files matching \"{}\" in {}", picker.query, picker.root.display()),
                 width,
             ),
-            Style::default().fg(DIM),
+            Style::default().fg(th().dim),
         ))]
     } else {
         picker
@@ -1406,11 +1414,11 @@ fn draw_file_picker(frame: &mut Frame, area: Rect, app: &mut App) {
                 let text = truncate_end(&format!("{prefix}{badge}{path}"), width);
                 let style = if selected {
                     Style::default()
-                        .fg(ACCENT)
-                        .bg(SELECT_BG)
+                        .fg(th().accent)
+                        .bg(th().select_bg)
                         .add_modifier(Modifier::BOLD)
                 } else if is_image_path(path) {
-                    Style::default().fg(WARN)
+                    Style::default().fg(th().warn)
                 } else {
                     Style::default().fg(Color::White)
                 };
@@ -1479,17 +1487,17 @@ fn render_ide_context_row(
         Some(c) => (
             format!("[{}] {} ({}) · {}", c.ide_label, c.short_id, c.mode_label, c.title),
             if focused {
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                Style::default().fg(th().accent).add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(OK)
+                Style::default().fg(th().ok)
             },
         ),
         None => (
             "(none · Ctrl+G)".to_string(),
             if focused {
-                Style::default().fg(ACCENT)
+                Style::default().fg(th().accent)
             } else {
-                Style::default().fg(DIM)
+                Style::default().fg(th().dim)
             },
         ),
     };
@@ -1554,7 +1562,7 @@ fn render_selector_row(frame: &mut Frame, row: Rect, label: &str, value: &str, f
     let line = Line::from(vec![
         Span::styled(format!("{label:<LABEL_W$}"), label_style(focused)),
         Span::styled(truncate_end(value, value_width), value_style(focused)),
-        Span::styled(arrow.to_string(), Style::default().fg(ACCENT)),
+        Span::styled(arrow.to_string(), Style::default().fg(th().accent)),
     ]);
     frame.render_widget(Paragraph::new(line).style(row_style(focused)), row);
 }
@@ -1571,10 +1579,10 @@ fn render_text_row(
     let offset = if focused { input.scroll_offset(width) } else { 0 };
     let is_empty = input.value().is_empty();
     let (display_text, val_style) = if is_empty && let Some(ph) = placeholder {
-        (truncate_end(ph, width), Style::default().fg(DIM))
+        (truncate_end(ph, width), Style::default().fg(th().dim))
     } else {
         let style = if focused && input.is_all_selected() {
-            Style::default().bg(ACCENT).fg(Color::Black)
+            Style::default().bg(th().accent).fg(Color::Black)
         } else {
             value_style(focused)
         };
@@ -1613,7 +1621,7 @@ fn render_prompt(frame: &mut Frame, area: Rect, app: &mut App) {
     let title = format!(" {} ", parts.join(" · "));
 
     // Kilo-inspired recessed dark command bar with a glowing lavender left rail.
-    let rail_color = if focused { ACCENT_ALT } else { BORDER_DIM };
+    let rail_color = if focused { th().accent_alt } else { th().border_dim };
     let block = Block::default()
         .borders(Borders::LEFT | Borders::TOP | Borders::BOTTOM)
         .border_type(if focused {
@@ -1625,11 +1633,11 @@ fn render_prompt(frame: &mut Frame, area: Rect, app: &mut App) {
         .title(Span::styled(
             title,
             Style::default()
-                .fg(if focused { ACCENT_ALT } else { TEXT_MUTED })
+                .fg(if focused { th().accent_alt } else { th().text_muted })
                 .add_modifier(bold_if(focused)),
         ))
         .border_style(Style::default().fg(rail_color))
-        .style(Style::default().bg(BG_SURFACE).fg(TEXT));
+        .style(Style::default().bg(th().bg_surface).fg(th().text));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -1652,39 +1660,39 @@ fn render_prompt(frame: &mut Frame, area: Rect, app: &mut App) {
             let mut h = vec![Line::from(Span::styled(
                 truncate_end("Last prompt (Alt+↑ to recall):", width),
                 Style::default()
-                    .fg(DIM)
-                    .bg(BG_SURFACE)
+                    .fg(th().dim)
+                    .bg(th().bg_surface)
                     .add_modifier(Modifier::ITALIC),
             ))];
             for l in app.last_prompt.lines().take(height.saturating_sub(1)) {
                 h.push(Line::from(Span::styled(
                     truncate_end(l, width),
-                    Style::default().fg(TEXT_MUTED).bg(BG_SURFACE),
+                    Style::default().fg(th().text_muted).bg(th().bg_surface),
                 )));
             }
             h
         } else {
             vec![Line::from(Span::styled(
                 truncate_end("Ask anything…  (Enter to run · @ files · Ctrl+G IDE session)", width),
-                Style::default().fg(DIM).bg(BG_SURFACE),
+                Style::default().fg(th().dim).bg(th().bg_surface),
             ))]
         };
         frame.render_widget(
-            Paragraph::new(hint_lines).style(Style::default().bg(BG_SURFACE)),
+            Paragraph::new(hint_lines).style(Style::default().bg(th().bg_surface)),
             input_area,
         );
     } else {
         let text_style = if selected_all {
-            Style::default().bg(ACCENT).fg(INK_DARK)
+            Style::default().bg(th().accent).fg(th().ink_dark)
         } else {
-            Style::default().fg(TEXT).bg(BG_SURFACE)
+            Style::default().fg(th().text).bg(th().bg_surface)
         };
         let lines: Vec<Line> = wrapped
             .into_iter()
             .map(|l| Line::from(Span::styled(l, text_style)))
             .collect();
         frame.render_widget(
-            Paragraph::new(lines).style(Style::default().bg(BG_SURFACE)),
+            Paragraph::new(lines).style(Style::default().bg(th().bg_surface)),
             input_area,
         );
     }
@@ -1713,20 +1721,20 @@ fn render_prompt(frame: &mut Frame, area: Rect, app: &mut App) {
             Span::styled(
                 backend_lbl,
                 Style::default()
-                    .fg(ACCENT_ALT)
-                    .bg(BG_SURFACE)
+                    .fg(th().accent_alt)
+                    .bg(th().bg_surface)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" · ", Style::default().fg(DIM).bg(BG_SURFACE)),
+            Span::styled(" · ", Style::default().fg(th().dim).bg(th().bg_surface)),
             Span::styled(
                 truncate_end(&model_lbl, model_budget),
-                Style::default().fg(TEXT_MUTED).bg(BG_SURFACE),
+                Style::default().fg(th().text_muted).bg(th().bg_surface),
             ),
-            Span::styled(" · ", Style::default().fg(DIM).bg(BG_SURFACE)),
-            Span::styled(perm_lbl, Style::default().fg(OK).bg(BG_SURFACE)),
+            Span::styled(" · ", Style::default().fg(th().dim).bg(th().bg_surface)),
+            Span::styled(perm_lbl, Style::default().fg(th().ok).bg(th().bg_surface)),
         ]);
         frame.render_widget(
-            Paragraph::new(meta_line).style(Style::default().bg(BG_SURFACE)),
+            Paragraph::new(meta_line).style(Style::default().bg(th().bg_surface)),
             meta_rect,
         );
     }
@@ -1789,37 +1797,37 @@ fn draw_result(frame: &mut Frame, area: Rect, app: &mut App) {
             for _ in 0..top_pad {
                 lines.push(Line::from(""));
             }
-            lines.extend(render_agentmux_logo(BG_CANVAS));
+            lines.extend(render_agentmux_logo(th().bg_canvas));
             lines.push(Line::from(""));
             lines.push(Line::from(vec![
-                Span::styled("● ", Style::default().fg(OK)),
-                Span::styled("Ctrl+G ", Style::default().fg(TEXT).add_modifier(Modifier::BOLD)),
+                Span::styled("● ", Style::default().fg(th().ok)),
+                Span::styled("Ctrl+G ", Style::default().fg(th().text).add_modifier(Modifier::BOLD)),
                 Span::styled(
                     "Attach IDE / [MUX] session (0 credits)",
-                    Style::default().fg(TEXT_MUTED),
+                    Style::default().fg(th().text_muted),
                 ),
             ]));
             lines.push(Line::from(vec![
-                Span::styled("● ", Style::default().fg(ACCENT_ALT)),
-                Span::styled("Enter  ", Style::default().fg(TEXT).add_modifier(Modifier::BOLD)),
+                Span::styled("● ", Style::default().fg(th().accent_alt)),
+                Span::styled("Enter  ", Style::default().fg(th().text).add_modifier(Modifier::BOLD)),
                 Span::styled(
                     "Run prompt on 7 CLIs · Shift+Enter newline",
-                    Style::default().fg(TEXT_MUTED),
+                    Style::default().fg(th().text_muted),
                 ),
             ]));
             lines.push(Line::from(vec![
-                Span::styled("● ", Style::default().fg(WARN)),
-                Span::styled("F6     ", Style::default().fg(TEXT).add_modifier(Modifier::BOLD)),
+                Span::styled("● ", Style::default().fg(th().warn)),
+                Span::styled("F6     ", Style::default().fg(th().text).add_modifier(Modifier::BOLD)),
                 Span::styled(
                     "Review isolated git worktree diff & Apply",
-                    Style::default().fg(TEXT_MUTED),
+                    Style::default().fg(th().text_muted),
                 ),
             ]));
             frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), inner);
         } else {
             let msg = Line::from(Span::styled(
                 "No result yet — press Enter in Prompt (or Ctrl+R) to run.",
-                Style::default().fg(DIM),
+                Style::default().fg(th().dim),
             ));
             frame.render_widget(Paragraph::new(msg), inner);
         }
@@ -1854,7 +1862,7 @@ fn result_lines(app: &App) -> Vec<Line<'static>> {
             if !app.result_prompt.is_empty() {
                 lines.push(Line::from(Span::styled(
                     "prompt",
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    Style::default().fg(th().accent).add_modifier(Modifier::BOLD),
                 )));
                 for line in app.result_prompt.lines().take(8) {
                     lines.push(Line::from(Span::styled(
@@ -1867,7 +1875,7 @@ fn result_lines(app: &App) -> Vec<Line<'static>> {
         }
         return vec![Line::from(Span::styled(
             "No result yet — press Enter in Prompt (or Ctrl+R) to run.",
-            Style::default().fg(DIM),
+            Style::default().fg(th().dim),
         ))];
     };
 
@@ -1890,23 +1898,23 @@ fn result_lines(app: &App) -> Vec<Line<'static>> {
 
     if let Some(orig) = res.fallback_from {
         lines.push(Line::from(vec![
-            Span::styled(format!("{:<12}", "fallback"), Style::default().fg(DIM)),
+            Span::styled(format!("{:<12}", "fallback"), Style::default().fg(th().dim)),
             Span::styled(
                 format!("{orig} -> {} (auto-recovered)", res.backend),
-                Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+                Style::default().fg(th().warn).add_modifier(Modifier::BOLD),
             ),
         ]));
     }
 
     if let Some(wt) = &res.worktree {
         lines.push(Line::from(vec![
-            Span::styled(format!("{:<12}", "worktree"), Style::default().fg(DIM)),
+            Span::styled(format!("{:<12}", "worktree"), Style::default().fg(th().dim)),
             Span::styled(
                 format!(
                     "{} file(s) (+{} -{}) · F6 review & Apply/Discard · Ctrl+Y copy path",
                     wt.files_changed, wt.insertions, wt.deletions
                 ),
-                Style::default().fg(OK).add_modifier(Modifier::BOLD),
+                Style::default().fg(th().ok).add_modifier(Modifier::BOLD),
             ),
         ]));
         lines.push(kv("wt path", wt.worktree_path.clone()));
@@ -1917,12 +1925,12 @@ fn result_lines(app: &App) -> Vec<Line<'static>> {
     if !app.result_prompt.is_empty() {
         lines.push(Line::from(Span::styled(
             "prompt",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            Style::default().fg(th().accent).add_modifier(Modifier::BOLD),
         )));
         for line in app.result_prompt.lines().take(8) {
             lines.push(Line::from(Span::styled(
                 line.to_string(),
-                Style::default().fg(DIM),
+                Style::default().fg(th().dim),
             )));
         }
         lines.push(Line::from(""));
@@ -1930,7 +1938,7 @@ fn result_lines(app: &App) -> Vec<Line<'static>> {
 
     lines.push(Line::from(Span::styled(
         "result",
-        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        Style::default().fg(th().accent).add_modifier(Modifier::BOLD),
     )));
     for line in res.result.lines() {
         lines.push(Line::from(Span::raw(line.to_string())));
@@ -1953,21 +1961,21 @@ fn draw_history(frame: &mut Frame, area: Rect, app: &mut App) {
     if app.history.is_empty() {
         lines.push(Line::from(Span::styled(
             " no runs yet",
-            Style::default().fg(DIM),
+            Style::default().fg(th().dim),
         )));
     }
     for (i, entry) in app.history.iter().enumerate() {
         let selected = i == app.history_sel;
         let status_color = match entry.status.as_str() {
-            "success" => OK,
-            "timeout" | "cancelled" => WARN,
-            _ => ERR,
+            "success" => th().ok,
+            "timeout" | "cancelled" => th().warn,
+            _ => th().err,
         };
         lines.push(
             Line::from(vec![
                 Span::styled(
                     format!(" #{:<3}", entry.index),
-                    Style::default().fg(DIM),
+                    Style::default().fg(th().dim),
                 ),
                 Span::styled(
                     format!("{:<15}", truncate_end(&entry.label, 14)),
@@ -1979,7 +1987,7 @@ fn draw_history(frame: &mut Frame, area: Rect, app: &mut App) {
                 ),
                 Span::styled(
                     format!("{:>7.1}s", entry.elapsed_ms as f64 / 1000.0),
-                    Style::default().fg(DIM),
+                    Style::default().fg(th().dim),
                 ),
             ])
             .style(row_style(selected)),
@@ -2010,14 +2018,14 @@ fn history_detail_lines(app: &App) -> Vec<Line<'static>> {
     let Some(entry) = app.history.get(app.history_sel) else {
         return vec![Line::from(Span::styled(
             "No runs yet — start one in the Run tab with Ctrl+R.",
-            Style::default().fg(DIM),
+            Style::default().fg(th().dim),
         ))];
     };
 
     let mut lines = vec![
         Line::from(Span::styled(
             format!("#{} {}", entry.index, entry.label),
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            Style::default().fg(th().accent).add_modifier(Modifier::BOLD),
         )),
         kv("backend", entry.backend.to_string()),
         kv(
@@ -2042,7 +2050,7 @@ fn history_detail_lines(app: &App) -> Vec<Line<'static>> {
         Line::from(""),
         Line::from(Span::styled(
             "prompt",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            Style::default().fg(th().accent).add_modifier(Modifier::BOLD),
         )),
     ];
     for line in entry.prompt.lines() {
@@ -2051,7 +2059,7 @@ fn history_detail_lines(app: &App) -> Vec<Line<'static>> {
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         "result",
-        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        Style::default().fg(th().accent).add_modifier(Modifier::BOLD),
     )));
     for line in entry.result.lines() {
         lines.push(Line::from(Span::raw(line.to_string())));
@@ -2068,11 +2076,11 @@ fn panel_block(title: impl Into<String>, focused: bool) -> Block<'static> {
         .title(Span::styled(
             title.into(),
             Style::default()
-                .fg(if focused { ACCENT } else { TEXT_MUTED })
+                .fg(if focused { th().accent } else { th().text_muted })
                 .add_modifier(bold_if(focused)),
         ))
         .border_style(border_style(focused))
-        .style(Style::default().bg(BG_CANVAS).fg(TEXT))
+        .style(Style::default().bg(th().bg_canvas).fg(th().text))
 }
 
 fn surface_block(title: impl Into<String>, focused: bool) -> Block<'static> {
@@ -2082,15 +2090,15 @@ fn surface_block(title: impl Into<String>, focused: bool) -> Block<'static> {
         .title(Span::styled(
             title.into(),
             Style::default()
-                .fg(if focused { ACCENT_ALT } else { TEXT_MUTED })
+                .fg(if focused { th().accent_alt } else { th().text_muted })
                 .add_modifier(bold_if(focused)),
         ))
         .border_style(if focused {
-            Style::default().fg(ACCENT_ALT)
+            Style::default().fg(th().accent_alt)
         } else {
-            Style::default().fg(BORDER_DIM)
+            Style::default().fg(th().border_dim)
         })
-        .style(Style::default().bg(BG_SURFACE).fg(TEXT))
+        .style(Style::default().bg(th().bg_surface).fg(th().text))
 }
 
 /// Render a crisp 4-row 2-tone half-block pixel `AGENTMUX` wordmark with a 1px drop shadow,
@@ -2126,10 +2134,10 @@ fn render_agentmux_logo(bg: Color) -> Vec<Line<'static>> {
 
     let color_of = |code: u8| -> Color {
         match code {
-            1 => LOGO_AGENT,
-            2 => LOGO_AGENT_SH,
-            3 => LOGO_MUX,
-            4 => LOGO_MUX_SH,
+            1 => th().logo_agent,
+            2 => th().logo_agent_sh,
+            3 => th().logo_mux,
+            4 => th().logo_mux_sh,
             _ => bg,
         }
     };
@@ -2159,8 +2167,8 @@ fn render_agentmux_logo(bg: Color) -> Vec<Line<'static>> {
 
 fn kv(key: &str, value: String) -> Line<'static> {
     Line::from(vec![
-        Span::styled(format!("{key:<13}"), Style::default().fg(TEXT_MUTED)),
-        Span::styled(value, Style::default().fg(TEXT)),
+        Span::styled(format!("{key:<13}"), Style::default().fg(th().text_muted)),
+        Span::styled(value, Style::default().fg(th().text)),
     ])
 }
 
@@ -2189,7 +2197,7 @@ fn render_scrollable(
     let paragraph = Paragraph::new(lines)
         .wrap(Wrap { trim: false })
         .scroll((*scroll as u16, 0))
-        .style(Style::default().bg(BG_CANVAS).fg(TEXT));
+        .style(Style::default().bg(th().bg_canvas).fg(th().text));
     frame.render_widget(paragraph, inner);
 }
 
@@ -2215,33 +2223,33 @@ fn truncate_end(s: &str, width: usize) -> String {
 
 fn border_style(focused: bool) -> Style {
     if focused {
-        Style::default().fg(BORDER_FOCUS)
+        Style::default().fg(th().border_focus)
     } else {
-        Style::default().fg(BORDER_DIM)
+        Style::default().fg(th().border_dim)
     }
 }
 
 fn row_style(selected: bool) -> Style {
     if selected {
-        Style::default().bg(SELECT_BG)
+        Style::default().bg(th().select_bg)
     } else {
-        Style::default().bg(BG_CANVAS)
+        Style::default().bg(th().bg_canvas)
     }
 }
 
 fn label_style(focused: bool) -> Style {
     if focused {
-        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+        Style::default().fg(th().accent).add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(TEXT_MUTED)
+        Style::default().fg(th().text_muted)
     }
 }
 
 fn value_style(focused: bool) -> Style {
     if focused {
-        Style::default().fg(TEXT).add_modifier(Modifier::BOLD)
+        Style::default().fg(th().text).add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(TEXT)
+        Style::default().fg(th().text)
     }
 }
 
@@ -2255,12 +2263,12 @@ fn bold_if(cond: bool) -> Modifier {
 
 fn kind_style(kind: ActivityKind) -> Style {
     let color = match kind {
-        ActivityKind::Info => TEXT_MUTED,
-        ActivityKind::Event => TEXT_MUTED,
-        ActivityKind::Text => TEXT,
-        ActivityKind::Tool => WARN,
-        ActivityKind::Warn => WARN,
-        ActivityKind::Error => ERR,
+        ActivityKind::Info => th().text_muted,
+        ActivityKind::Event => th().text_muted,
+        ActivityKind::Text => th().text,
+        ActivityKind::Tool => th().warn,
+        ActivityKind::Warn => th().warn,
+        ActivityKind::Error => th().err,
     };
     Style::default().fg(color)
 }
@@ -2389,7 +2397,8 @@ mod tests {
 
     #[test]
     fn pixel_logo_renders_two_tone_half_blocks() {
-        let lines = render_agentmux_logo(BG_CANVAS);
+        set_active_theme(ThemeKind::TokyoNight);
+        let lines = render_agentmux_logo(th().bg_canvas);
         assert_eq!(lines.len(), 3);
         let joined: String = lines
             .iter()
@@ -2397,6 +2406,28 @@ mod tests {
             .collect();
         assert!(joined.contains('█'));
         assert!(joined.contains('▀') || joined.contains('▄'));
+    }
+
+    #[test]
+    fn all_themes_render_cleanly_and_backends_pad() {
+        let mut app = test_app();
+        app.tab = Tab::Backends;
+        let backends_text = render(&mut app, 120, 40);
+        assert!(backends_text.contains("opencode   "), "backend column should be padded");
+        assert!(!backends_text.contains("opencodeready"));
+
+        for &theme in &ThemeKind::ALL {
+            app.theme = theme;
+            for &tab in Tab::all() {
+                app.tab = tab;
+                let text = render(&mut app, 120, 40);
+                assert!(
+                    text.contains(theme.display_name()),
+                    "missing theme label for {theme:?}"
+                );
+                assert!(text.contains(tab.title()), "missing title for {tab:?}");
+            }
+        }
     }
 
     #[test]

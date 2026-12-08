@@ -95,6 +95,7 @@ Top-tier AI IDEs like **Antigravity**, **Claude Desktop**, **Claude Code**, **Co
 | Drag & drop / `Alt+V` (`Ctrl+V`) | Drop files/images or paste a clipboard screenshot (`Win+Shift+S`) as a PNG attachment |
 | `Enter` (in `Prompt`) / `Ctrl+R` / `F5` | Start a run (auto-clears `Prompt`; use `Shift+Enter` or `Ctrl+J` for a newline, `Alt+↑` to recall last prompt) |
 | `F6` / `Ctrl+Y` | Open Worktree Diff Review (`a` Apply, `x` Discard, `c` copy path, `o` open folder) / copy worktree path |
+| `F7` / `Shift+F7` / `Ctrl+T` | Cycle between 6 TUI themes (`Tokyo Night`, `Catppuccin Mocha`, `Gruvbox Warm`, `Nord Frost`, `Cyberpunk Obsidian`, `Rose Pine Moon` — saved to `~/.agentmux/theme`) |
 | `Ctrl+X` | Cancel the active run (terminates the full process tree) |
 | `Ctrl+A` / `Ctrl+D` / `Ctrl+Backspace` | Select all / clear field / delete word backwards |
 | `Ctrl+L` | Clear activity log and result |

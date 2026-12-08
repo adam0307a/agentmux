@@ -31,6 +31,7 @@ use super::StartupAttach;
 
 use super::activity::{ActivityKind, summarize_stderr_line, summarize_stdout_line};
 use super::text::{TextArea, TextInput};
+use super::theme::ThemeKind;
 
 const MAX_ACTIVITY_LINES: usize = 1000;
 const PERMISSIONS: [PermissionMode; 3] = [
@@ -693,6 +694,7 @@ pub struct HitAreas {
 pub struct App {
     pub cfg: AppConfig,
     pub tab: Tab,
+    pub theme: ThemeKind,
     pub should_quit: bool,
     pub tick: usize,
 
@@ -770,6 +772,11 @@ impl App {
         Self {
             cfg,
             tab: Tab::Backends,
+            theme: if cfg!(test) {
+                ThemeKind::default()
+            } else {
+                super::theme::load_saved_theme()
+            },
             should_quit: false,
             tick: 0,
             backends,
@@ -1000,6 +1007,23 @@ impl App {
         self.tick = self.tick.wrapping_add(1);
     }
 
+    /// Cycle active TUI theme (`forward` = next, `false` = previous) and persist it.
+    pub fn cycle_theme(&mut self, forward: bool) {
+        self.theme = self.theme.cycle(forward);
+        if !cfg!(test) {
+            super::theme::save_theme(self.theme);
+        }
+        self.set_status(
+            format!(
+                "Theme: {} ({}/{})",
+                self.theme.display_name(),
+                self.theme.index_1_based(),
+                ThemeKind::ALL.len()
+            ),
+            MsgKind::Info,
+        );
+    }
+
     pub fn quit(&mut self) {
         if let Some(tx) = &self.cancel_tx {
             let _ = tx.send(true);
@@ -1135,6 +1159,10 @@ impl App {
                     self.copy_worktree_path();
                     return;
                 }
+                KeyCode::Char('t') | KeyCode::Char('T') => {
+                    self.cycle_theme(true);
+                    return;
+                }
                 KeyCode::Char('n') | KeyCode::Char('N')
                     if self.session_picker.is_none() && self.diff_modal.is_none() =>
                 {
@@ -1149,6 +1177,12 @@ impl App {
                 }
                 _ => {}
             }
+        }
+
+        if !ctrl && !alt && key.code == KeyCode::F(7) {
+            let forward = !key.modifiers.contains(KeyModifiers::SHIFT);
+            self.cycle_theme(forward);
+            return;
         }
 
         if self.diff_modal.is_some() {
@@ -3512,6 +3546,21 @@ mod tests {
         app.handle_key(key(KeyCode::Enter));
         assert!(app.prompt.is_empty());
         assert_eq!(app.prompt.line_count(), 1);
+    }
+
+    #[test]
+    fn f7_shift_f7_and_ctrl_t_cycle_themes() {
+        let mut app = test_app();
+        assert_eq!(app.theme, ThemeKind::TokyoNight);
+
+        app.handle_key(key(KeyCode::F(7)));
+        assert_eq!(app.theme, ThemeKind::CatppuccinMocha);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        assert_eq!(app.theme, ThemeKind::GruvboxWarm);
+
+        app.handle_key(KeyEvent::new(KeyCode::F(7), KeyModifiers::SHIFT));
+        assert_eq!(app.theme, ThemeKind::CatppuccinMocha);
     }
 
     #[test]
