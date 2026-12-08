@@ -193,9 +193,9 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                     app.run_focus,
                     RunFocus::Field(FieldId::Files | FieldId::Prompt)
                 ) {
-                    "Enter run · Shift+Enter/Ctrl+J newline · @ file · Alt+↑ last · Ctrl+G session"
+                    "Enter run · Shift+Enter/Ctrl+J newline · @ file · Alt+↑ last · Ctrl+G session · Ctrl+N new thread"
                 } else {
-                    "Tab/↑↓ field · Ctrl+G IDE session · Enter/Ctrl+R run · Ctrl+X cancel · Ctrl+Q quit"
+                    "Tab/↑↓ field · Ctrl+G session · Ctrl+N new thread · Enter/Ctrl+R run · Ctrl+Q quit"
                 }
             }
             Tab::History => {
@@ -337,11 +337,12 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
     let top_rows =
         Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(filter_inner);
 
-    let options: [(Option<IdeKind>, &str); 4] = [
+    let options: [(Option<IdeKind>, &str); 5] = [
         (None, " All "),
         (Some(IdeKind::Antigravity), " Antigravity "),
         (Some(IdeKind::Claude), " Claude Code "),
         (Some(IdeKind::Codex), " Codex "),
+        (Some(IdeKind::Agentmux), " agentmux "),
     ];
     let mut filter_spans = vec![Span::styled(" Filter (F2 / Alt+←→): ", Style::default().fg(DIM))];
     for (opt, label) in options {
@@ -425,6 +426,7 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
                         IdeKind::Antigravity => "AGY",
                         IdeKind::Claude => "CLD",
                         IdeKind::Codex => "CDX",
+                        IdeKind::Agentmux => "MUX",
                     };
                     let meta = format!("{prefix}[{tag}] {} {:>7}  ", s.short_id, age);
                     let title_w = width.saturating_sub(meta.chars().count());
@@ -438,6 +440,7 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
                         IdeKind::Antigravity => ACCENT,
                         IdeKind::Claude => WARN,
                         IdeKind::Codex => OK,
+                        IdeKind::Agentmux => Color::Magenta,
                     };
                     Some(Line::from(vec![
                         Span::styled(prefix, row_bg.fg(ACCENT)),
@@ -1332,6 +1335,27 @@ fn selector_value(app: &App, field: FieldId) -> String {
         } else {
             "off".to_string()
         },
+        FieldId::Memory => {
+            let n = app.thread.turns.len();
+            match app.memory_mode {
+                crate::memory::MemoryMode::Off => "off".to_string(),
+                crate::memory::MemoryMode::Thread => {
+                    if n == 0 {
+                        "thread (new · cross-CLI)".to_string()
+                    } else {
+                        format!("thread ({n} turn{} · cross-CLI)", if n == 1 { "" } else { "s" })
+                    }
+                }
+                crate::memory::MemoryMode::ThreadAndProject => {
+                    let has_proj = crate::memory::project_memory_path(std::path::Path::new(
+                        app.cwd.value().trim(),
+                    ))
+                    .is_file();
+                    let proj_tag = if has_proj { "+memory.md" } else { "no memory.md" };
+                    format!("thread + project ({n} · {proj_tag})")
+                }
+            }
+        }
         _ => String::new(),
     }
 }

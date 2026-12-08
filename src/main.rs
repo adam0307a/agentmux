@@ -1,6 +1,7 @@
 mod backends;
 mod config;
 mod mcp;
+mod memory;
 mod process;
 mod resolver;
 mod roles;

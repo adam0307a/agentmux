@@ -16,6 +16,7 @@ use crate::backends::{
 };
 use crate::config::{AgentRoleConfig, AppConfig};
 use crate::mcp::server::{RunAgentArgs, resolve_run_request};
+use crate::memory::{self, AgentmuxThread, MemoryMode};
 use crate::process::ProcessEvent;
 use crate::roles::{
     ImportedRole, RoleTemplate, builtin_templates, load_roles_from_path, unique_role_name,
@@ -74,11 +75,12 @@ pub enum FieldId {
     Files,
     Session,
     IdeContext,
+    Memory,
     Prompt,
 }
 
 impl FieldId {
-    pub const ALL: [FieldId; 10] = [
+    pub const ALL: [FieldId; 11] = [
         FieldId::Role,
         FieldId::Backend,
         FieldId::Model,
@@ -88,6 +90,7 @@ impl FieldId {
         FieldId::Files,
         FieldId::Session,
         FieldId::IdeContext,
+        FieldId::Memory,
         FieldId::Prompt,
     ];
 
@@ -102,6 +105,7 @@ impl FieldId {
             FieldId::Files => "Files",
             FieldId::Session => "Session",
             FieldId::IdeContext => "IDE Ctx",
+            FieldId::Memory => "Memory",
             FieldId::Prompt => "Prompt",
         }
     }
@@ -109,7 +113,11 @@ impl FieldId {
     pub fn is_selector(self) -> bool {
         matches!(
             self,
-            FieldId::Role | FieldId::Backend | FieldId::Permission | FieldId::Worktree
+            FieldId::Role
+                | FieldId::Backend
+                | FieldId::Permission
+                | FieldId::Worktree
+                | FieldId::Memory
         )
     }
 }
@@ -348,7 +356,7 @@ pub enum RunFocus {
 }
 
 impl RunFocus {
-    fn stops() -> [RunFocus; 12] {
+    fn stops() -> [RunFocus; 13] {
         [
             RunFocus::Field(FieldId::Role),
             RunFocus::Field(FieldId::Backend),
@@ -359,6 +367,7 @@ impl RunFocus {
             RunFocus::Field(FieldId::Files),
             RunFocus::Field(FieldId::Session),
             RunFocus::Field(FieldId::IdeContext),
+            RunFocus::Field(FieldId::Memory),
             RunFocus::Field(FieldId::Prompt),
             RunFocus::Activity,
             RunFocus::Result,
@@ -567,11 +576,12 @@ impl SessionPicker {
     }
 
     pub fn cycle_filter(&mut self, delta: isize) {
-        const OPTIONS: [Option<IdeKind>; 4] = [
+        const OPTIONS: [Option<IdeKind>; 5] = [
             None,
             Some(IdeKind::Antigravity),
             Some(IdeKind::Claude),
             Some(IdeKind::Codex),
+            Some(IdeKind::Agentmux),
         ];
         let cur = OPTIONS.iter().position(|o| *o == self.filter).unwrap_or(0);
         let next = (cur as isize + delta).rem_euclid(OPTIONS.len() as isize) as usize;
@@ -711,6 +721,8 @@ pub struct App {
     pub session_picker: Option<SessionPicker>,
     pub diff_modal: Option<DiffModal>,
     pub ide_context: Option<AttachedIdeContext>,
+    pub memory_mode: MemoryMode,
+    pub thread: AgentmuxThread,
     pub session: TextInput,
     pub prompt: TextArea,
     pub last_prompt: String,
@@ -782,6 +794,8 @@ impl App {
             session_picker: None,
             diff_modal: None,
             ide_context: None,
+            memory_mode: MemoryMode::Thread,
+            thread: AgentmuxThread::new(if cwd.is_empty() { None } else { Some(cwd.clone()) }),
             session: TextInput::default(),
             prompt: TextArea::default(),
             last_prompt: String::new(),
@@ -915,6 +929,7 @@ impl App {
             FieldId::Backend => BackendKind::all().len() + 1,
             FieldId::Permission => PERMISSIONS.len() + 1,
             FieldId::Worktree => 2,
+            FieldId::Memory => MemoryMode::ALL.len(),
             _ => 1,
         }
     }
@@ -925,6 +940,7 @@ impl App {
             FieldId::Backend => self.backend_idx,
             FieldId::Permission => self.perm_idx,
             FieldId::Worktree => usize::from(self.worktree_enabled),
+            FieldId::Memory => self.memory_mode.to_index(),
             _ => 0,
         }
     }
@@ -935,6 +951,7 @@ impl App {
             FieldId::Backend => self.backend_idx = idx,
             FieldId::Permission => self.perm_idx = idx,
             FieldId::Worktree => self.worktree_enabled = idx != 0,
+            FieldId::Memory => self.memory_mode = MemoryMode::from_index(idx),
             _ => {}
         }
     }
@@ -1116,6 +1133,12 @@ impl App {
                 }
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
                     self.copy_worktree_path();
+                    return;
+                }
+                KeyCode::Char('n') | KeyCode::Char('N')
+                    if self.session_picker.is_none() && self.diff_modal.is_none() =>
+                {
+                    self.start_new_thread();
                     return;
                 }
                 KeyCode::Char('v') | KeyCode::Char('V')
@@ -2056,6 +2079,16 @@ impl App {
         }
     }
 
+    pub fn start_new_thread(&mut self) {
+        let cwd = self.effective_cwd().to_string_lossy().into_owned();
+        self.thread = AgentmuxThread::new(Some(cwd));
+        self.session.clear();
+        self.set_status(
+            format!("Started fresh agentmux thread ({}).", self.thread.id),
+            MsgKind::Ok,
+        );
+    }
+
     fn attach_selected_ide_session(&mut self) {
         let Some((sess, mode)) = self
             .session_picker
@@ -2065,6 +2098,42 @@ impl App {
             self.session_picker = None;
             return;
         };
+
+        // Selecting a saved [MUX] thread resumes it directly as the active cross-CLI agentmux thread.
+        if sess.ide == IdeKind::Agentmux {
+            match AgentmuxThread::load_from_file(&sess.source_path) {
+                Ok(loaded) => {
+                    if let Some(cwd) = &loaded.cwd
+                        && Path::new(cwd).is_dir()
+                    {
+                        self.cwd.set_value(cwd);
+                    }
+                    if let Some(last) = loaded.turns.last() {
+                        self.last_prompt = last.prompt.clone();
+                    }
+                    let count = loaded.turns.len();
+                    let tid = loaded.id.clone();
+                    self.thread = loaded;
+                    if self.memory_mode == MemoryMode::Off {
+                        self.memory_mode = MemoryMode::Thread;
+                    }
+                    self.session_picker = None;
+                    self.tab = Tab::Run;
+                    self.run_focus = RunFocus::Field(FieldId::Prompt);
+                    self.set_status(
+                        format!(
+                            "Resumed agentmux thread {tid} ({count} turn(s) · cross-CLI memory active)."
+                        ),
+                        MsgKind::Ok,
+                    );
+                }
+                Err(err) => {
+                    self.set_status(format!("Failed to load thread: {err}"), MsgKind::Error);
+                }
+            }
+            return;
+        }
+
         match export_session_context(&sess, mode, false) {
             Ok(path) => {
                 if let Some(cwd) = &sess.cwd
@@ -2920,6 +2989,14 @@ impl App {
         };
 
         let mut files = parse_attached_files(&self.files.value());
+        if let Ok(Some(mem_path)) =
+            memory::export_memory_context(&self.thread, Path::new(&cwd), self.memory_mode)
+        {
+            let mem_str = mem_path.to_string_lossy().replace('\\', "/");
+            if !mem_str.is_empty() && !files.iter().any(|f| f == &mem_str) {
+                files.insert(0, mem_str);
+            }
+        }
         if let Some(ctx) = &self.ide_context {
             let ctx_path = ctx.context_path.to_string_lossy().replace('\\', "/");
             if !ctx_path.is_empty() && !files.iter().any(|f| f == &ctx_path) {
@@ -3190,6 +3267,21 @@ impl App {
         });
         self.result_prompt = prompt.clone();
         self.result_scroll = 0;
+
+        if status == "success"
+            && self.memory_mode != MemoryMode::Off
+            && !prompt.trim().is_empty()
+        {
+            let cwd_now = self.effective_cwd().to_string_lossy().into_owned();
+            let _ = self.thread.record_turn(
+                backend.as_str(),
+                model.clone(),
+                &status,
+                &prompt,
+                &text,
+                Some(&cwd_now),
+            );
+        }
 
         self.history.push(HistoryEntry {
             index: self.history.len() + 1,

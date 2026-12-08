@@ -67,7 +67,7 @@ Top-tier AI IDEs like **Antigravity**, **Claude Desktop**, **Claude Code**, **Co
 ## Why `agentmux`?
 
 - **Zero-config start:** Works out of the box with `agentmux tui` — MCP and `agentmux.toml` are completely optional.
-- **Zero-credit IDE session bridge (`Ctrl+G`):** Extracts clean recent turns from **Antigravity**, **Claude Code**, and **Codex** logs locally (with automatic secret/API-key redaction) so cheaper workers have full context.
+- **Dual Memory (IDE Session Bridge + Cross-CLI Thread Memory):** Combine `Ctrl+G` local IDE context (**Antigravity**, **Claude Code**, **Codex**) with `agentmux`'s own persistent cross-CLI thread memory (`~/.agentmux/threads/`) and optional project notes (`.agentmux/memory.md`) — start on `opencode`, continue on `deepseek` or `cline` with zero lost context, and resume old `[MUX]` threads anytime via `Ctrl+G` (`Ctrl+N` starts a fresh thread).
 - **Safe `git worktree` isolation + TUI Diff Review (`F6`):** Toggle `Worktree: on` (or `--worktree` / MCP `worktree: true`) to run edit tasks in a detached temporary worktree, inspect the color-coded unified diff in the TUI, and press **`a` Apply** or **`x` Discard** — your main working copy is never touched until you approve.
 - **Automatic fallback chains:** Configure `fallback = ["kilo", "cline", "deepseek"]` in `agentmux.toml` (or `--fallback kilo,cline`) so if a free-tier model hits a rate limit or fails, `agentmux` automatically retries on the next installed CLI with zero interruption.
 - **7 CLI backends in one ~2 MB Rust binary:** Route tasks to `opencode`, `kilo`, `gemini`, `claude`, `codex`, `cline`, or `deepseek` (`dsh`) with zero Node/Python wrapper overhead.

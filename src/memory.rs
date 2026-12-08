@@ -1,0 +1,442 @@
+//! Persistent local `agentmux` conversation threads and optional project memory.
+//!
+//! Enables **cross-CLI continuity**: ask Turn 1 on `opencode`, switch to
+//! `deepseek` or `cline` on Turn 2 (or recover via automatic fallback), and
+//! keep the exact same conversation memory — all locally on disk with zero LLM
+//! calls and automatic API-key redaction.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::config::home_dir;
+use crate::sessions::redact_secrets;
+
+const MAX_THREAD_CONTEXT_CHARS: usize = 48 * 1024;
+const MAX_PROJECT_MEMORY_CHARS: usize = 16 * 1024;
+const MAX_TURN_PROMPT_CHARS: usize = 4_000;
+const MAX_TURN_RESULT_CHARS: usize = 8_000;
+
+/// Controls which `agentmux`-owned memory layers are injected into a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MemoryMode {
+    /// Do not inject `agentmux` thread or project memory.
+    Off,
+    /// Inject and persist the active cross-CLI `agentmux` thread (default).
+    #[default]
+    Thread,
+    /// Inject the active `agentmux` thread plus `<cwd>/.agentmux/memory.md` if present.
+    ThreadAndProject,
+}
+
+impl MemoryMode {
+    pub const ALL: [MemoryMode; 3] = [
+        MemoryMode::Thread,
+        MemoryMode::ThreadAndProject,
+        MemoryMode::Off,
+    ];
+
+    pub fn from_index(idx: usize) -> Self {
+        Self::ALL.get(idx).copied().unwrap_or(MemoryMode::Thread)
+    }
+
+    pub fn to_index(self) -> usize {
+        Self::ALL.iter().position(|m| *m == self).unwrap_or(0)
+    }
+}
+
+/// One completed turn recorded inside an `agentmux` conversation thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadTurn {
+    pub ts_unix: u64,
+    pub backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub status: String,
+    pub prompt: String,
+    pub result: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ThreadRecord {
+    Thread {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        title: String,
+        created_unix: u64,
+    },
+    Turn(ThreadTurn),
+}
+
+/// Active `agentmux` cross-CLI conversation thread backed by `~/.agentmux/threads/<id>.jsonl`.
+#[derive(Debug, Clone)]
+pub struct AgentmuxThread {
+    pub id: String,
+    pub cwd: Option<String>,
+    pub title: String,
+    pub created_unix: u64,
+    pub turns: Vec<ThreadTurn>,
+    persisted_header: bool,
+}
+
+impl AgentmuxThread {
+    pub fn new(cwd: Option<String>) -> Self {
+        let short = &Uuid::new_v4().simple().to_string()[..8];
+        Self {
+            id: format!("mux_{short}"),
+            cwd,
+            title: String::new(),
+            created_unix: now_unix(),
+            turns: Vec::new(),
+            persisted_header: false,
+        }
+    }
+
+    /// Append a completed turn (redacting secrets) and persist it under `~/.agentmux/threads/`.
+    pub fn record_turn(
+        &mut self,
+        backend: &str,
+        model: Option<String>,
+        status: &str,
+        prompt: &str,
+        result: &str,
+        cwd: Option<&str>,
+    ) -> Result<PathBuf> {
+        let clean_prompt = redact_secrets(prompt.trim());
+        let clean_result = redact_secrets(result.trim());
+        if self.title.is_empty() {
+            self.title = first_line_title(&clean_prompt);
+        }
+        if self.cwd.is_none()
+            && let Some(c) = cwd
+            && !c.trim().is_empty()
+        {
+            self.cwd = Some(c.trim().to_string());
+        }
+
+        let turn = ThreadTurn {
+            ts_unix: now_unix(),
+            backend: backend.to_string(),
+            model,
+            status: status.to_string(),
+            prompt: clean_prompt,
+            result: clean_result,
+        };
+        self.turns.push(turn.clone());
+
+        let dir = threads_dir().ok_or_else(|| anyhow::anyhow!("Could not resolve home directory"))?;
+        self.append_turn_to_dir(&dir, &turn)
+    }
+
+    fn append_turn_to_dir(&mut self, dir: &Path, turn: &ThreadTurn) -> Result<PathBuf> {
+        fs::create_dir_all(dir)
+            .with_context(|| format!("Failed to create threads dir {}", dir.display()))?;
+        let path = dir.join(format!("{}.jsonl", self.id));
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .with_context(|| format!("Failed to open thread file {}", path.display()))?;
+
+        if !self.persisted_header {
+            let header = ThreadRecord::Thread {
+                id: self.id.clone(),
+                cwd: self.cwd.clone(),
+                title: self.title.clone(),
+                created_unix: self.created_unix,
+            };
+            writeln!(file, "{}", serde_json::to_string(&header)?)?;
+            self.persisted_header = true;
+        }
+
+        let rec = ThreadRecord::Turn(turn.clone());
+        writeln!(file, "{}", serde_json::to_string(&rec)?)?;
+        Ok(path)
+    }
+
+    /// Load an existing persisted `agentmux` thread from its `.jsonl` file.
+    pub fn load_from_file(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read agentmux thread {}", path.display()))?;
+        let mut id = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("mux_thread")
+            .to_string();
+        let mut cwd = None;
+        let mut title = String::new();
+        let mut created_unix = 0u64;
+        let mut turns = Vec::new();
+
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with('{') {
+                continue;
+            }
+            let Ok(rec) = serde_json::from_str::<ThreadRecord>(trimmed) else {
+                continue;
+            };
+            match rec {
+                ThreadRecord::Thread {
+                    id: h_id,
+                    cwd: h_cwd,
+                    title: h_title,
+                    created_unix: h_ts,
+                } => {
+                    id = h_id;
+                    cwd = h_cwd;
+                    title = h_title;
+                    created_unix = h_ts;
+                }
+                ThreadRecord::Turn(turn) => {
+                    if title.is_empty() {
+                        title = first_line_title(&turn.prompt);
+                    }
+                    turns.push(turn);
+                }
+            }
+        }
+
+        Ok(Self {
+            id,
+            cwd,
+            title,
+            created_unix,
+            turns,
+            persisted_header: true,
+        })
+    }
+}
+
+/// Directory storing persisted `agentmux` cross-CLI conversation threads (`~/.agentmux/threads`).
+pub fn threads_dir() -> Option<PathBuf> {
+    if let Ok(custom) = std::env::var("AGENTMUX_HOME") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("threads"));
+        }
+    }
+    home_dir().map(|h| h.join(".agentmux").join("threads"))
+}
+
+/// Optional per-repository persistent notes file (`<cwd>/.agentmux/memory.md`).
+pub fn project_memory_path(cwd: &Path) -> PathBuf {
+    cwd.join(".agentmux").join("memory.md")
+}
+
+/// Render the active `agentmux` thread + optional project memory into a clean,
+/// secret-redacted Markdown snapshot ready to attach to any CLI backend.
+pub fn render_memory_markdown(
+    thread: &AgentmuxThread,
+    project_memory: Option<&str>,
+    mode: MemoryMode,
+) -> Option<String> {
+    if mode == MemoryMode::Off {
+        return None;
+    }
+
+    let proj = if mode == MemoryMode::ThreadAndProject {
+        project_memory
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_chars(&redact_secrets(s), MAX_PROJECT_MEMORY_CHARS))
+    } else {
+        None
+    };
+
+    if thread.turns.is_empty() && proj.is_none() {
+        return None;
+    }
+
+    let mut out = String::new();
+    out.push_str("# agentmux Memory Context (local · 0 IDE credits · secrets redacted)\n\n");
+    out.push_str(
+        "Use this shared conversation history across backends to continue seamlessly without asking the user to repeat themselves.\n\n",
+    );
+
+    if let Some(notes) = proj {
+        out.push_str("## Project Memory (`.agentmux/memory.md`)\n\n");
+        out.push_str(&notes);
+        out.push_str("\n\n---\n\n");
+    }
+
+    if !thread.turns.is_empty() {
+        out.push_str(&format!(
+            "## Active agentmux Thread (`{}` · {} turn(s))\n\n",
+            thread.id,
+            thread.turns.len()
+        ));
+
+        // Format every turn cleanly, then keep Turn #1 + as many latest turns as fit in budget.
+        let formatted: Vec<String> = thread
+            .turns
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let model_part = t
+                    .model
+                    .as_deref()
+                    .filter(|m| !m.trim().is_empty())
+                    .map(|m| format!(" · {m}"))
+                    .unwrap_or_default();
+                let p = truncate_chars(&t.prompt, MAX_TURN_PROMPT_CHARS);
+                let r = truncate_chars(&t.result, MAX_TURN_RESULT_CHARS);
+                format!(
+                    "### Turn #{} ({}{})\n**User:**\n{}\n\n**Assistant ({}):**\n{}\n",
+                    i + 1,
+                    t.backend,
+                    model_part,
+                    p,
+                    t.backend,
+                    r
+                )
+            })
+            .collect();
+
+        let total_chars: usize = formatted.iter().map(String::len).sum();
+        if total_chars <= MAX_THREAD_CONTEXT_CHARS {
+            out.push_str(&formatted.join("\n"));
+        } else {
+            // Keep Turn #1 for initial goal + as many recent turns as fit.
+            let first = &formatted[0];
+            let mut budget = MAX_THREAD_CONTEXT_CHARS.saturating_sub(first.len() + 120);
+            let mut tail_indices = Vec::new();
+            for i in (1..formatted.len()).rev() {
+                if formatted[i].len() <= budget {
+                    budget -= formatted[i].len();
+                    tail_indices.push(i);
+                } else {
+                    break;
+                }
+            }
+            tail_indices.reverse();
+            out.push_str(first);
+            let omitted = formatted
+                .len()
+                .saturating_sub(1 + tail_indices.len());
+            if omitted > 0 {
+                out.push_str(&format!(
+                    "\n*... ({omitted} middle turn(s) omitted to stay within context budget) ...*\n\n"
+                ));
+            }
+            for idx in tail_indices {
+                out.push_str(&formatted[idx]);
+                out.push('\n');
+            }
+        }
+    }
+
+    Some(out)
+}
+
+/// Export the active memory snapshot to a temp Markdown file so every CLI backend
+/// receives it cleanly via existing file-attachment wiring.
+pub fn export_memory_context(
+    thread: &AgentmuxThread,
+    cwd: &Path,
+    mode: MemoryMode,
+) -> Result<Option<PathBuf>> {
+    if mode == MemoryMode::Off {
+        return Ok(None);
+    }
+    let proj_raw = if mode == MemoryMode::ThreadAndProject {
+        fs::read_to_string(project_memory_path(cwd)).ok()
+    } else {
+        None
+    };
+
+    let Some(md) = render_memory_markdown(thread, proj_raw.as_deref(), mode) else {
+        return Ok(None);
+    };
+
+    let out_dir = std::env::temp_dir().join("agentmux-memory");
+    fs::create_dir_all(&out_dir)?;
+    let out_path = out_dir.join(format!("{}.md", thread.id));
+    fs::write(&out_path, md)?;
+    Ok(Some(out_path))
+}
+
+fn first_line_title(prompt: &str) -> String {
+    let line = prompt
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("agentmux thread");
+    truncate_chars(line, 96)
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let kept: String = s.chars().take(max.saturating_sub(1)).collect();
+    format!("{kept}…")
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persists_redacts_and_reloads_cross_cli_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut thread = AgentmuxThread::new(Some("E:/agentmux".to_string()));
+        let turn1 = ThreadTurn {
+            ts_unix: 100,
+            backend: "opencode".to_string(),
+            model: Some("opencode/big-pickle".to_string()),
+            status: "success".to_string(),
+            prompt: redact_secrets("Use key sk-or-v1-1234567890abcdef1234567890abcdef to check auth"),
+            result: "Auth lives in src/auth.rs".to_string(),
+        };
+        thread.title = first_line_title(&turn1.prompt);
+        thread.turns.push(turn1.clone());
+        let file = thread.append_turn_to_dir(dir.path(), &turn1).unwrap();
+
+        let turn2 = ThreadTurn {
+            ts_unix: 110,
+            backend: "deepseek".to_string(),
+            model: Some("nvidia/nemotron-3.5-super-vl:free".to_string()),
+            status: "success".to_string(),
+            prompt: "Now write a test for it".to_string(),
+            result: "Added test in src/auth.rs".to_string(),
+        };
+        thread.turns.push(turn2.clone());
+        thread.append_turn_to_dir(dir.path(), &turn2).unwrap();
+
+        let loaded = AgentmuxThread::load_from_file(&file).unwrap();
+        assert_eq!(loaded.id, thread.id);
+        assert_eq!(loaded.turns.len(), 2);
+        assert_eq!(loaded.turns[0].backend, "opencode");
+        assert_eq!(loaded.turns[1].backend, "deepseek");
+        assert!(loaded.turns[0].prompt.contains("[REDACTED]"));
+        assert!(!loaded.turns[0].prompt.contains("1234567890abcdef"));
+
+        let md = render_memory_markdown(
+            &loaded,
+            Some("Always run cargo test --offline."),
+            MemoryMode::ThreadAndProject,
+        )
+        .unwrap();
+        assert!(md.contains("Project Memory"));
+        assert!(md.contains("cargo test --offline"));
+        assert!(md.contains("Turn #1 (opencode"));
+        assert!(md.contains("Turn #2 (deepseek"));
+
+        assert!(render_memory_markdown(&loaded, Some("notes"), MemoryMode::Off).is_none());
+    }
+}

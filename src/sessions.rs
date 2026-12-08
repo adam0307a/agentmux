@@ -25,11 +25,17 @@ pub enum IdeKind {
     Antigravity,
     Claude,
     Codex,
+    Agentmux,
 }
 
 impl IdeKind {
     pub const fn all() -> &'static [IdeKind] {
-        &[IdeKind::Antigravity, IdeKind::Claude, IdeKind::Codex]
+        &[
+            IdeKind::Antigravity,
+            IdeKind::Claude,
+            IdeKind::Codex,
+            IdeKind::Agentmux,
+        ]
     }
 
     pub const fn label(self) -> &'static str {
@@ -37,6 +43,7 @@ impl IdeKind {
             IdeKind::Antigravity => "Antigravity",
             IdeKind::Claude => "Claude Code",
             IdeKind::Codex => "Codex",
+            IdeKind::Agentmux => "agentmux",
         }
     }
 
@@ -45,6 +52,7 @@ impl IdeKind {
             IdeKind::Antigravity => "antigravity",
             IdeKind::Claude => "claude",
             IdeKind::Codex => "codex",
+            IdeKind::Agentmux => "agentmux",
         }
     }
 }
@@ -63,8 +71,9 @@ impl FromStr for IdeKind {
             "antigravity" | "agy" | "ag" => Ok(IdeKind::Antigravity),
             "claude" | "claude-code" | "claudecode" | "cc" => Ok(IdeKind::Claude),
             "codex" | "cx" => Ok(IdeKind::Codex),
+            "agentmux" | "mux" => Ok(IdeKind::Agentmux),
             other => Err(anyhow!(
-                "Unknown IDE '{other}'. Expected one of: antigravity, claude, codex"
+                "Unknown IDE '{other}'. Expected one of: antigravity, claude, codex, agentmux"
             )),
         }
     }
@@ -147,6 +156,7 @@ pub fn discover_sessions(filter: Option<IdeKind>, limit: usize) -> Vec<IdeSessio
         Some(IdeKind::Antigravity) => &[IdeKind::Antigravity],
         Some(IdeKind::Claude) => &[IdeKind::Claude],
         Some(IdeKind::Codex) => &[IdeKind::Codex],
+        Some(IdeKind::Agentmux) => &[IdeKind::Agentmux],
         None => IdeKind::all(),
     };
 
@@ -156,6 +166,7 @@ pub fn discover_sessions(filter: Option<IdeKind>, limit: usize) -> Vec<IdeSessio
             IdeKind::Antigravity => sessions.extend(scan_antigravity_sessions(&home, per_ide)),
             IdeKind::Claude => sessions.extend(scan_claude_sessions(&home, per_ide)),
             IdeKind::Codex => sessions.extend(scan_codex_sessions(&home, per_ide)),
+            IdeKind::Agentmux => sessions.extend(scan_agentmux_sessions(per_ide)),
         }
     }
 
@@ -433,6 +444,59 @@ fn scan_codex_sessions(home: &Path, max_real: usize) -> Vec<IdeSession> {
     out
 }
 
+fn scan_agentmux_sessions(max_real: usize) -> Vec<IdeSession> {
+    let Some(root) = crate::memory::threads_dir() else {
+        return Vec::new();
+    };
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let mut files = Vec::new();
+    collect_jsonl_recursive(&root, 2, &mut files);
+
+    let mut candidates: Vec<(u64, u64, PathBuf)> = files
+        .into_iter()
+        .filter_map(|p| {
+            let meta = fs::metadata(&p).ok()?;
+            if meta.len() == 0 {
+                return None;
+            }
+            Some((file_mtime_unix(&meta), meta.len(), p))
+        })
+        .collect();
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let mut out = Vec::new();
+    for (modified_unix, size_bytes, source_path) in candidates {
+        if out.len() >= max_real {
+            break;
+        }
+        let Ok(thread) = crate::memory::AgentmuxThread::load_from_file(&source_path) else {
+            continue;
+        };
+        if thread.turns.is_empty() {
+            continue;
+        }
+        let title = if thread.title.trim().is_empty() {
+            single_line_preview(&thread.turns[0].prompt, 72)
+        } else {
+            single_line_preview(&thread.title, 72)
+        };
+        let short_id: String = thread.id.chars().take(12).collect();
+        out.push(IdeSession {
+            ide: IdeKind::Agentmux,
+            id: thread.id,
+            short_id,
+            title,
+            cwd: thread.cwd,
+            source_path,
+            modified_unix,
+            size_bytes,
+        });
+    }
+    out
+}
+
 fn collect_jsonl_recursive(dir: &Path, max_depth: usize, out: &mut Vec<PathBuf>) {
     if max_depth == 0 {
         return;
@@ -512,6 +576,9 @@ fn peek_session_summary(ide: IdeKind, path: &Path) -> Option<(String, Option<Str
             IdeKind::Codex => {
                 trimmed.contains("\"session_meta\"")
                     || (trimmed.contains("\"response_item\"") && trimmed.contains("\"user\""))
+            }
+            IdeKind::Agentmux => {
+                trimmed.contains("\"type\":\"thread\"") || trimmed.contains("\"type\":\"turn\"")
             }
         };
         if !relevant {
@@ -699,13 +766,39 @@ fn parse_full_trace_turns(ide: IdeKind, v: &Value, out: &mut Vec<Turn>) {
                 }
             }
         }
+        IdeKind::Agentmux => {
+            if v.get("type").and_then(Value::as_str) == Some("turn") {
+                if let Some(prompt) = v.get("prompt").and_then(Value::as_str) {
+                    let trimmed = prompt.trim();
+                    if !trimmed.is_empty() {
+                        out.push(Turn {
+                            role: "User",
+                            text: trimmed.to_string(),
+                        });
+                    }
+                }
+                if let Some(result) = v.get("result").and_then(Value::as_str) {
+                    let trimmed = result.trim();
+                    if !trimmed.is_empty() {
+                        let backend = v
+                            .get("backend")
+                            .and_then(Value::as_str)
+                            .unwrap_or("agentmux");
+                        out.push(Turn {
+                            role: "Assistant",
+                            text: format!("[{backend}] {trimmed}"),
+                        });
+                    }
+                }
+            }
+        }
     }
 }
 
 fn extract_cwd_from_record(ide: IdeKind, v: &Value) -> Option<String> {
     match ide {
         IdeKind::Antigravity => None,
-        IdeKind::Claude => v
+        IdeKind::Claude | IdeKind::Agentmux => v
             .get("cwd")
             .and_then(Value::as_str)
             .map(str::trim)
@@ -731,6 +824,19 @@ fn parse_single_turn(ide: IdeKind, v: &Value) -> Option<Turn> {
         IdeKind::Antigravity => parse_antigravity_turn(v),
         IdeKind::Claude => parse_claude_turn(v),
         IdeKind::Codex => parse_codex_turn(v),
+        IdeKind::Agentmux => {
+            if v.get("type").and_then(Value::as_str) == Some("turn")
+                && let Some(p) = v.get("prompt").and_then(Value::as_str)
+                && !p.trim().is_empty()
+            {
+                Some(Turn {
+                    role: "User",
+                    text: p.trim().to_string(),
+                })
+            } else {
+                None
+            }
+        }
     }
 }
 
