@@ -1709,6 +1709,13 @@ impl App {
         }
 
         if field == FieldId::Prompt {
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+            let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+            let alt = key.modifiers.contains(KeyModifiers::ALT);
+            if key.code == KeyCode::Enter && !shift && !ctrl && !alt {
+                self.start_run();
+                return;
+            }
             handle_textarea_key(&mut self.prompt, key);
             self.sync_file_picker();
             return;
@@ -3231,6 +3238,7 @@ fn handle_textarea_key(area: &mut TextArea, key: KeyEvent) {
         match key.code {
             KeyCode::Char('a' | 'A') => area.select_all(),
             KeyCode::Char('d' | 'D') => area.clear(),
+            KeyCode::Char('j' | 'J') | KeyCode::Enter => area.insert_newline(),
             KeyCode::Char('w' | 'W' | 'h' | 'H') | KeyCode::Backspace => area.delete_word_back(),
             KeyCode::Delete => area.delete_word_forward(),
             KeyCode::Char('u' | 'U') => area.delete_to_line_start(),
@@ -3392,6 +3400,26 @@ mod tests {
         assert!(app.active.is_none());
         assert_eq!(app.tab, Tab::Run);
         assert_eq!(app.run_focus, RunFocus::Field(FieldId::Prompt));
+    }
+
+    #[test]
+    fn prompt_enter_runs_while_shift_enter_and_ctrl_j_insert_newlines() {
+        let mut app = test_app();
+        app.tab = Tab::Run;
+        app.run_focus = RunFocus::Field(FieldId::Prompt);
+
+        app.handle_key(key(KeyCode::Char('a')));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        app.handle_key(key(KeyCode::Char('b')));
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        app.handle_key(key(KeyCode::Char('c')));
+        assert_eq!(app.prompt.text(), "a\nb\nc");
+
+        // Plain Enter on empty prompt triggers start_run validation instead of inserting a newline.
+        app.prompt.clear();
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.prompt.is_empty());
+        assert_eq!(app.prompt.line_count(), 1);
     }
 
     #[test]

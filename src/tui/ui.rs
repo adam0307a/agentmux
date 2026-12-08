@@ -188,14 +188,14 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                     .and_then(|r| r.worktree.as_ref())
                     .is_some()
                 {
-                    "F6 review diff (Apply/Discard) · Ctrl+Y copy worktree path · Alt+↑ recall last prompt · Ctrl+R run"
+                    "Enter run · Shift+Enter/Ctrl+J newline · F6 diff (Apply/Discard) · Ctrl+Y copy path"
                 } else if matches!(
                     app.run_focus,
                     RunFocus::Field(FieldId::Files | FieldId::Prompt)
                 ) {
-                    "@ pick file · Alt+↑ last prompt · Ctrl+G IDE session · Ctrl+Y copy worktree · Ctrl+R run"
+                    "Enter run · Shift+Enter/Ctrl+J newline · @ file · Alt+↑ last · Ctrl+G session"
                 } else {
-                    "Tab/↑↓ field · Ctrl+G IDE session · Ctrl+R run · Ctrl+X cancel · Ctrl+Q quit"
+                    "Tab/↑↓ field · Ctrl+G IDE session · Enter/Ctrl+R run · Ctrl+X cancel · Ctrl+Q quit"
                 }
             }
             Tab::History => {
@@ -1524,7 +1524,7 @@ fn result_lines(app: &App) -> Vec<Line<'static>> {
             return lines;
         }
         return vec![Line::from(Span::styled(
-            "No result yet — Ctrl+R starts a run.",
+            "No result yet — press Enter in Prompt (or Ctrl+R) to run.",
             Style::default().fg(DIM),
         ))];
     };

@@ -42,7 +42,7 @@ cargo build --release
 
 That's it — **no JSON config, no TOML file, no MCP setup needed.** `agentmux` auto-detects every coding CLI installed on your machine and lets you start immediately:
 
-- **Free / low-cost Q&A & coding tasks:** Pick any installed CLI (including free-tier models via **OpenCode**, **Kilo**, **Cline**, **DeepSeek Harness**, or **Gemini CLI**), leave `Model` blank to use its automatic default, type a prompt, and press `Ctrl+R`.
+- **Free / low-cost Q&A & coding tasks:** Pick any installed CLI (including free-tier models via **OpenCode**, **Kilo**, **Cline**, **DeepSeek Harness**, or **Gemini CLI**), leave `Model` blank to use its automatic default, type a prompt, and press `Enter`.
 - **Continue your IDE chat with 0 credits (`Ctrl+G`):** Attach your recent **Antigravity**, **Claude Code**, or **Codex** session directly from local disk — no LLM calls, automatic API-key redaction (`[REDACTED]`), toggleable `Chat only` vs `Full trace` preview — then ask follow-up questions or delegate edits to cheaper/free workers.
 - **Attach files & screenshots effortlessly:** Type `@` inside `Prompt` or `Files` for fuzzy file/image autocomplete, drag-and-drop paths, or press `Alt+V` / `Ctrl+V` to paste a clipboard screenshot (`Win+Shift+S`).
 - **One-shot CLI without even opening the TUI:**
@@ -93,7 +93,8 @@ Top-tier AI IDEs like **Antigravity**, **Claude Desktop**, **Claude Code**, **Co
 | `@` (in `Files` or `Prompt`) | Open fuzzy file & image picker for `Cwd` (`[IMG]` badges, `↑` `↓` / mouse scroll, `Enter`/`Tab` attach) |
 | `Ctrl+G` | Open **Attach IDE Session** picker (Antigravity, Claude Code, Codex) — `F2` filter IDE, `F3`/`Ctrl+O` toggle `Chat only` vs `Full trace`, `Enter` attach with 0 IDE credits |
 | Drag & drop / `Alt+V` (`Ctrl+V`) | Drop files/images or paste a clipboard screenshot (`Win+Shift+S`) as a PNG attachment |
-| `Ctrl+R` or `F5` | Start a run (auto-clears `Prompt` on launch) |
+| `Enter` (in `Prompt`) / `Ctrl+R` / `F5` | Start a run (auto-clears `Prompt`; use `Shift+Enter` or `Ctrl+J` for a newline, `Alt+↑` to recall last prompt) |
+| `F6` / `Ctrl+Y` | Open Worktree Diff Review (`a` Apply, `x` Discard, `c` copy path, `o` open folder) / copy worktree path |
 | `Ctrl+X` | Cancel the active run (terminates the full process tree) |
 | `Ctrl+A` / `Ctrl+D` / `Ctrl+Backspace` | Select all / clear field / delete word backwards |
 | `Ctrl+L` | Clear activity log and result |
