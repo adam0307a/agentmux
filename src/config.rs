@@ -12,10 +12,56 @@ use crate::backends::{BackendKind, PermissionMode};
 pub struct AppConfig {
     pub defaults: DefaultsConfig,
     pub agents: BTreeMap<String, AgentRoleConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pipelines: BTreeMap<String, PipelineConfig>,
     #[serde(skip)]
     pub base_dir: Option<PathBuf>,
     #[serde(skip)]
     pub loaded_from: Option<PathBuf>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Reusable multi-step pipeline (`[[pipelines.<name>.steps]]`) where each step feeds the next.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PipelineConfig {
+    pub description: Option<String>,
+    #[serde(default = "default_true")]
+    pub stop_on_error: bool,
+    pub steps: Vec<PipelineStepConfig>,
+}
+
+impl Default for PipelineConfig {
+    fn default() -> Self {
+        Self {
+            description: None,
+            stop_on_error: true,
+            steps: Vec::new(),
+        }
+    }
+}
+
+/// One step inside a multi-agent pipeline.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PipelineStepConfig {
+    pub name: Option<String>,
+    pub agent: Option<String>,
+    pub backend: Option<BackendKind>,
+    pub model: Option<String>,
+    pub cli_agent: Option<String>,
+    pub variant: Option<String>,
+    pub permission: Option<PermissionMode>,
+    pub prompt: Option<String>,
+    pub timeout_sec: Option<u64>,
+    pub isolate_state: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback: Vec<BackendKind>,
+    #[serde(default)]
+    pub worktree: bool,
 }
 
 /// Global defaults applied when an agent role or request omits optional fields.
@@ -189,5 +235,41 @@ prompt_file = "agents/reviewer.md"
         assert_eq!(role.model.as_deref(), Some("opencode/big-pickle"));
         let prompt = cfg.resolve_role_prompt(role).unwrap().unwrap();
         assert!(prompt.contains("# Reviewer"));
+        assert!(cfg.pipelines.is_empty());
+    }
+
+    #[test]
+    fn parses_pipelines_from_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml_path = dir.path().join("agentmux.toml");
+        std::fs::write(
+            &toml_path,
+            r#"
+[pipelines.review-and-fix]
+description = "Investigate and fix safely"
+
+[[pipelines.review-and-fix.steps]]
+name = "investigate"
+backend = "deepseek"
+permission = "read-only"
+
+[[pipelines.review-and-fix.steps]]
+name = "fix"
+backend = "opencode"
+permission = "safe-edit"
+worktree = true
+prompt = "Fix: {{prev}}"
+"#,
+        )
+        .unwrap();
+
+        let cfg = AppConfig::load(Some(&toml_path)).unwrap();
+        let pipe = cfg.pipelines.get("review-and-fix").unwrap();
+        assert!(pipe.stop_on_error);
+        assert_eq!(pipe.steps.len(), 2);
+        assert_eq!(pipe.steps[0].name.as_deref(), Some("investigate"));
+        assert_eq!(pipe.steps[0].backend, Some(BackendKind::Deepseek));
+        assert!(pipe.steps[1].worktree);
+        assert_eq!(pipe.steps[1].prompt.as_deref(), Some("Fix: {{prev}}"));
     }
 }

@@ -69,6 +69,7 @@ impl Tab {
 pub enum FieldId {
     Role,
     Backend,
+    Chain,
     Model,
     Permission,
     Worktree,
@@ -81,9 +82,10 @@ pub enum FieldId {
 }
 
 impl FieldId {
-    pub const ALL: [FieldId; 11] = [
+    pub const ALL: [FieldId; 12] = [
         FieldId::Role,
         FieldId::Backend,
+        FieldId::Chain,
         FieldId::Model,
         FieldId::Permission,
         FieldId::Worktree,
@@ -99,6 +101,7 @@ impl FieldId {
         match self {
             FieldId::Role => "Role",
             FieldId::Backend => "Backend",
+            FieldId::Chain => "Chain",
             FieldId::Model => "Model",
             FieldId::Permission => "Permission",
             FieldId::Worktree => "Worktree",
@@ -357,10 +360,11 @@ pub enum RunFocus {
 }
 
 impl RunFocus {
-    fn stops() -> [RunFocus; 13] {
+    fn stops() -> [RunFocus; 14] {
         [
             RunFocus::Field(FieldId::Role),
             RunFocus::Field(FieldId::Backend),
+            RunFocus::Field(FieldId::Chain),
             RunFocus::Field(FieldId::Model),
             RunFocus::Field(FieldId::Permission),
             RunFocus::Field(FieldId::Worktree),
@@ -717,6 +721,7 @@ pub struct App {
     pub backend_idx: usize,
     pub perm_idx: usize,
     pub worktree_enabled: bool,
+    pub chain: TextInput,
     pub model: TextInput,
     pub cwd: TextInput,
     pub files: TextInput,
@@ -796,6 +801,7 @@ impl App {
             backend_idx,
             perm_idx: 0,
             worktree_enabled: false,
+            chain: TextInput::default(),
             model: TextInput::default(),
             cwd: TextInput::new(&cwd),
             files: TextInput::default(),
@@ -913,6 +919,15 @@ impl App {
         })
     }
 
+    /// Context-aware dimmed placeholder shown in the empty `Chain` input row.
+    pub fn chain_placeholder(&self) -> String {
+        if let Some((first_name, _)) = self.cfg.pipelines.iter().next() {
+            format!("(off · {first_name} or a->b)")
+        } else {
+            "(off · e.g. deepseek->opencode)".to_string()
+        }
+    }
+
     /// Context-aware dimmed placeholder shown in the empty `Model` input row.
     pub fn model_placeholder(&self) -> String {
         if let Some((_, role)) = self
@@ -977,6 +992,7 @@ impl App {
 
     fn text_field_mut(&mut self, field: FieldId) -> Option<&mut TextInput> {
         match field {
+            FieldId::Chain => Some(&mut self.chain),
             FieldId::Model => Some(&mut self.model),
             FieldId::Cwd => Some(&mut self.cwd),
             FieldId::Files => Some(&mut self.files),
@@ -3054,6 +3070,84 @@ impl App {
             }
         }
 
+        let chain_spec = self.chain.value();
+        let chain_trimmed = chain_spec.trim();
+        if !chain_trimmed.is_empty() {
+            let (pipeline_name, pipe_cfg) =
+                match crate::pipeline::resolve_pipeline_spec(&self.cfg, chain_trimmed) {
+                    Ok(resolved) => resolved,
+                    Err(msg) => {
+                        self.set_status(msg, MsgKind::Error);
+                        return;
+                    }
+                };
+            let cwd_path = PathBuf::from(&cwd);
+            if !cwd_path.is_dir() {
+                self.set_status(
+                    format!("Working directory does not exist or is not a directory: {cwd}"),
+                    MsgKind::Error,
+                );
+                return;
+            }
+            let first_backend = pipe_cfg
+                .steps
+                .first()
+                .and_then(|s| s.backend)
+                .or_else(|| {
+                    pipe_cfg
+                        .steps
+                        .first()
+                        .and_then(|s| s.agent.as_deref())
+                        .and_then(|a| self.cfg.agents.get(a))
+                        .map(|r| r.backend)
+                })
+                .unwrap_or(BackendKind::Opencode);
+            let label = format!("chain: {chain_trimmed}");
+            let step_count = pipe_cfg.steps.len();
+
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel::<ProcessEvent>();
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+
+            let forward_tx = self.run_tx.clone();
+            tokio::spawn(async move {
+                while let Some(ev) = event_rx.recv().await {
+                    if forward_tx.send(RunEvent::Output(ev)).is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let cfg_clone = self.cfg.clone();
+            let req = crate::pipeline::PipelineRequest {
+                pipeline_name,
+                steps: pipe_cfg.steps,
+                initial_prompt: prompt.clone(),
+                cwd: cwd_path,
+                files,
+                stop_on_error: pipe_cfg.stop_on_error,
+                default_worktree: self.worktree_enabled,
+                events: Some(event_tx),
+                cancel: Some(cancel_rx),
+            };
+            let done_tx = self.run_tx.clone();
+            tokio::spawn(async move {
+                let result = crate::pipeline::execute_pipeline(&cfg_clone, req)
+                    .await
+                    .map(|p| p.into_run_result())
+                    .map_err(|e| format!("{e:#}"));
+                let _ = done_tx.send(RunEvent::Finished(result));
+            });
+
+            self.begin_active_run(
+                label,
+                first_backend,
+                prompt,
+                cancel_tx,
+                format!("▶ chain: {chain_trimmed} ({step_count} steps) · cwd={cwd}"),
+            );
+            return;
+        }
+
         let model = self.model.value();
         let session = self.session.value();
 
@@ -3117,6 +3211,23 @@ impl App {
             let _ = done_tx.send(RunEvent::Finished(result));
         });
 
+        self.begin_active_run(
+            label,
+            backend,
+            prompt,
+            cancel_tx,
+            format!("▶ {backend} · {model_label} · cwd={cwd}"),
+        );
+    }
+
+    fn begin_active_run(
+        &mut self,
+        label: String,
+        backend: BackendKind,
+        prompt: String,
+        cancel_tx: watch::Sender<bool>,
+        banner: String,
+    ) {
         self.last_prompt = prompt.clone();
         self.last_worktree_path = None;
         self.prompt.clear();
@@ -3137,10 +3248,7 @@ impl App {
         self.result_scroll = 0;
         self.partial_out.clear();
         self.partial_err.clear();
-        self.push_activity(
-            ActivityKind::Info,
-            format!("▶ {label} · {backend} · {model_label} · cwd={cwd}"),
-        );
+        self.push_activity(ActivityKind::Info, banner);
         let prompt_preview: String = prompt
             .lines()
             .map(str::trim)
@@ -3597,6 +3705,24 @@ mod tests {
     }
 
     #[test]
+    fn chain_field_validates_spec_before_spawning() {
+        let mut app = test_app();
+        app.tab = Tab::Run;
+        app.run_focus = RunFocus::Field(FieldId::Chain);
+        for c in "bad-backend->opencode".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        assert_eq!(app.chain.value(), "bad-backend->opencode");
+
+        app.prompt = TextArea::from_text("inspect codebase");
+        app.start_run();
+        assert!(app.active.is_none());
+        let status = app.status.as_ref().expect("error status");
+        assert_eq!(status.kind, MsgKind::Error);
+        assert!(status.text.contains("bad-backend"));
+    }
+
+    #[test]
     fn f7_shift_f7_and_ctrl_t_cycle_themes() {
         let mut app = test_app();
         assert_eq!(app.theme, ThemeKind::TokyoNight);
@@ -3637,7 +3763,7 @@ mod tests {
         let before = app.backend_idx;
 
         app.handle_key(key(KeyCode::Down));
-        assert_eq!(app.run_focus, RunFocus::Field(FieldId::Model));
+        assert_eq!(app.run_focus, RunFocus::Field(FieldId::Chain));
         assert_eq!(app.backend_idx, before, "Down must not change the selector");
 
         app.handle_key(key(KeyCode::Up));

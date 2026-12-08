@@ -39,6 +39,9 @@ pub fn summarize_stdout_line(line: &str) -> Option<(ActivityKind, String)> {
         return None;
     }
     if !trimmed.starts_with('{') {
+        if trimmed.starts_with("[chain") {
+            return Some((ActivityKind::Info, truncate(trimmed)));
+        }
         return Some((ActivityKind::Event, truncate(trimmed)));
     }
     match serde_json::from_str::<Value>(trimmed) {
@@ -678,6 +681,11 @@ mod tests {
         let (kind, text) = summarize_stdout_line("plain output").unwrap();
         assert_eq!(kind, ActivityKind::Event);
         assert_eq!(text, "plain output");
+
+        let (kind, text) =
+            summarize_stdout_line("[chain 1/2] deepseek (deepseek) — starting").unwrap();
+        assert_eq!(kind, ActivityKind::Info);
+        assert!(text.starts_with("[chain 1/2]"));
 
         let (kind, _) = summarize_stderr_line("Error: model not found").unwrap();
         assert_eq!(kind, ActivityKind::Error);

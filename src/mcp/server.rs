@@ -10,7 +10,8 @@ use tokio::sync::mpsc;
 use crate::backends::{
     BackendKind, PermissionMode, RunRequest, detect_all_backends, execute_backend,
 };
-use crate::config::AppConfig;
+use crate::config::{AppConfig, PipelineStepConfig};
+use crate::pipeline::{PipelineRequest, execute_pipeline, parse_chain_spec, parse_step_spec};
 
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -339,6 +340,83 @@ fn handle_tools_list() -> Value {
                     },
                     "required": ["prompt", "cwd"]
                 }
+            },
+            {
+                "name": "list_pipelines",
+                "description": "List configured multi-agent pipelines ([pipelines.<name>]) from agentmux.toml / agents.toml along with their step sequences.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {}
+                }
+            },
+            {
+                "name": "run_chain",
+                "description": "Execute a sequential output->input multi-agent pipeline where each step receives the prior step's output (and worktree diff). Use a configured `pipeline` name or inline `steps` (e.g. \"deepseek->opencode\" or step objects).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "pipeline": {
+                            "type": "string",
+                            "description": "Named pipeline from list_pipelines (optional if `steps` is provided)."
+                        },
+                        "steps": {
+                            "description": "Inline chain shorthand string (e.g. \"deepseek->opencode:safe-edit\"), array of shorthand strings, or array of step config objects.",
+                            "oneOf": [
+                                { "type": "string" },
+                                {
+                                    "type": "array",
+                                    "items": { "type": "string" }
+                                },
+                                {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "name": { "type": "string" },
+                                            "agent": { "type": "string" },
+                                            "backend": {
+                                                "type": "string",
+                                                "enum": ["opencode", "kilo", "gemini", "claude", "codex", "cline", "deepseek"]
+                                            },
+                                            "model": { "type": "string" },
+                                            "permission": {
+                                                "type": "string",
+                                                "enum": ["read-only", "safe-edit", "yolo"]
+                                            },
+                                            "prompt": {
+                                                "type": "string",
+                                                "description": "Optional template with {{input}}, {{prev}}, {{prev_diff}}, {{step.N}}, {{steps.<name>}}."
+                                            },
+                                            "worktree": { "type": "boolean" }
+                                        }
+                                    }
+                                }
+                            ]
+                        },
+                        "prompt": {
+                            "type": "string",
+                            "description": "Initial task prompt passed to step 1 and available via {{input}}."
+                        },
+                        "cwd": {
+                            "type": "string",
+                            "description": "Absolute path to the working directory."
+                        },
+                        "files": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional shared file paths attached to steps."
+                        },
+                        "stop_on_error": {
+                            "type": "boolean",
+                            "description": "Stop the chain immediately if any step fails (defaults to pipeline setting or true)."
+                        },
+                        "worktree": {
+                            "type": "boolean",
+                            "description": "Run steps inside isolated git worktrees by default."
+                        }
+                    },
+                    "required": ["prompt", "cwd"]
+                }
             }
         ]
     })
@@ -413,7 +491,136 @@ async fn handle_tools_call(cfg: &AppConfig, params: &Value) -> Value {
                 Err(e) => tool_error(format!("Execution failed: {e}")),
             }
         }
+        "list_pipelines" => {
+            let pipelines: Vec<Value> = cfg
+                .pipelines
+                .iter()
+                .map(|(pname, pipe)| {
+                    json!({
+                        "name": pname,
+                        "description": pipe.description,
+                        "stop_on_error": pipe.stop_on_error,
+                        "steps": pipe.steps,
+                    })
+                })
+                .collect();
+            let payload = json!({
+                "loaded_from": cfg.loaded_from,
+                "pipelines": pipelines,
+            });
+            let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
+            json!({
+                "content": [{ "type": "text", "text": text }],
+                "structuredContent": payload,
+                "isError": false
+            })
+        }
+        "run_chain" => handle_run_chain(cfg, raw_args).await,
         other => tool_error(format!("Unknown tool: {other}")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RunChainArgs {
+    #[serde(default)]
+    pipeline: Option<String>,
+    #[serde(default)]
+    steps: Option<Value>,
+    prompt: String,
+    cwd: String,
+    #[serde(default)]
+    files: Vec<String>,
+    #[serde(default)]
+    stop_on_error: Option<bool>,
+    #[serde(default)]
+    worktree: bool,
+}
+
+async fn handle_run_chain(cfg: &AppConfig, raw_args: Value) -> Value {
+    let args: RunChainArgs = match serde_json::from_value(raw_args) {
+        Ok(a) => a,
+        Err(e) => return tool_error(format!("Invalid arguments for run_chain: {e}")),
+    };
+    if args.prompt.trim().is_empty() {
+        return tool_error("Parameter 'prompt' must not be empty.".to_string());
+    }
+    let cwd_path = PathBuf::from(&args.cwd);
+    if !cwd_path.is_dir() {
+        return tool_error(format!(
+            "Working directory does not exist or is not a directory: {}",
+            args.cwd
+        ));
+    }
+
+    let (pipeline_name, resolved_steps, default_stop) = match (args.pipeline, args.steps) {
+        (Some(name), _) => {
+            let Some(pipe) = cfg.pipelines.get(&name) else {
+                let known: Vec<&str> = cfg.pipelines.keys().map(String::as_str).collect();
+                let msg = if known.is_empty() {
+                    format!("Pipeline '{name}' not found (no pipelines configured; pass 'steps' instead).")
+                } else {
+                    format!("Pipeline '{name}' not found. Configured: {}", known.join(", "))
+                };
+                return tool_error(msg);
+            };
+            (Some(name), pipe.steps.clone(), pipe.stop_on_error)
+        }
+        (None, Some(Value::String(spec))) => match parse_chain_spec(cfg, &spec) {
+            Ok(s) => (Some(spec), s, true),
+            Err(e) => return tool_error(e),
+        },
+        (None, Some(Value::Array(arr))) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                match item {
+                    Value::String(s) => match parse_step_spec(cfg, &s) {
+                        Ok(step) => out.push(step),
+                        Err(e) => return tool_error(e),
+                    },
+                    other @ Value::Object(_) => match serde_json::from_value::<PipelineStepConfig>(other) {
+                        Ok(step) => out.push(step),
+                        Err(e) => return tool_error(format!("Invalid pipeline step object: {e}")),
+                    },
+                    _ => return tool_error("Each item in 'steps' must be a string spec or step object.".to_string()),
+                }
+            }
+            if out.is_empty() {
+                return tool_error("Parameter 'steps' must contain at least one step.".to_string());
+            }
+            (None, out, true)
+        }
+        (None, Some(_)) => {
+            return tool_error("Parameter 'steps' must be a string shorthand or an array.".to_string());
+        }
+        (None, None) => {
+            return tool_error("Either 'pipeline' or 'steps' must be provided.".to_string());
+        }
+    };
+
+    let req = PipelineRequest {
+        pipeline_name,
+        steps: resolved_steps,
+        initial_prompt: args.prompt,
+        cwd: cwd_path,
+        files: args.files,
+        stop_on_error: args.stop_on_error.unwrap_or(default_stop),
+        default_worktree: args.worktree,
+        events: None,
+        cancel: None,
+    };
+
+    match execute_pipeline(cfg, req).await {
+        Ok(res) => {
+            let is_err = res.status != "success";
+            let structured = serde_json::to_value(&res).unwrap_or_else(|_| json!({}));
+            let text = serde_json::to_string_pretty(&structured).unwrap_or_default();
+            json!({
+                "content": [{ "type": "text", "text": text }],
+                "structuredContent": structured,
+                "isError": is_err
+            })
+        }
+        Err(e) => tool_error(format!("Chain execution failed: {e}")),
     }
 }
 
@@ -460,7 +667,59 @@ mod tests {
         .await
         .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 3);
+        assert_eq!(tools.len(), 5);
+        assert!(tools.iter().any(|t| t["name"] == "list_pipelines"));
+        assert!(tools.iter().any(|t| t["name"] == "run_chain"));
+    }
+
+    #[tokio::test]
+    async fn lists_pipelines_and_validates_run_chain() {
+        use crate::config::PipelineConfig;
+        let mut cfg = AppConfig::default();
+        cfg.pipelines.insert(
+            "demo".to_string(),
+            PipelineConfig {
+                description: Some("Demo chain".to_string()),
+                stop_on_error: true,
+                steps: vec![PipelineStepConfig {
+                    backend: Some(BackendKind::Deepseek),
+                    ..Default::default()
+                }],
+            },
+        );
+
+        let listed = handle_jsonrpc_message(
+            &cfg,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": { "name": "list_pipelines", "arguments": {} }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(listed["result"]["isError"], false);
+        assert_eq!(listed["result"]["structuredContent"]["pipelines"][0]["name"], "demo");
+
+        let invalid = handle_jsonrpc_message(
+            &cfg,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "run_chain",
+                    "arguments": {
+                        "prompt": "hello",
+                        "cwd": std::env::current_dir().unwrap().to_string_lossy()
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(invalid["result"]["isError"], true);
     }
 
     #[tokio::test]

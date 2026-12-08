@@ -1457,12 +1457,18 @@ fn draw_form(frame: &mut Frame, area: Rect, app: &mut App) {
         } else if *field == FieldId::IdeContext {
             render_ide_context_row(frame, row, field.label(), app.ide_context.as_ref(), focused);
         } else {
+            let chain_ph = if *field == FieldId::Chain {
+                Some(app.chain_placeholder())
+            } else {
+                None
+            };
             let model_ph = if *field == FieldId::Model {
                 Some(app.model_placeholder())
             } else {
                 None
             };
             let (input, placeholder) = match field {
+                FieldId::Chain => (&app.chain, chain_ph.as_deref()),
                 FieldId::Model => (&app.model, model_ph.as_deref()),
                 FieldId::Cwd => (&app.cwd, None),
                 FieldId::Files => (&app.files, Some("(optional · @ pick)")),

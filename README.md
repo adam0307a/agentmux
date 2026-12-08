@@ -82,6 +82,7 @@ Top-tier AI IDEs like **Antigravity**, **Claude Desktop**, **Claude Code**, **Co
 - **Dual Memory (IDE Session Bridge + Cross-CLI Thread Memory):** Combine `Ctrl+G` local IDE context (**Antigravity**, **Claude Code**, **Codex**) with `agentmux`'s own persistent cross-CLI thread memory (`~/.agentmux/threads/`) and optional project notes (`.agentmux/memory.md`) — start on `opencode`, continue on `deepseek` or `cline` with zero lost context, and resume old `[MUX]` threads anytime via `Ctrl+G` (`Ctrl+N` starts a fresh thread).
 - **Safe `git worktree` isolation + TUI Diff Review (`F6`):** Toggle `Worktree: on` (or `--worktree` / MCP `worktree: true`) to run edit tasks in a detached temporary worktree, inspect the color-coded unified diff in the TUI, and press **`a` Apply** or **`x` Discard** — your main working copy is never touched until you approve.
 - **Automatic fallback chains:** Configure `fallback = ["kilo", "cline", "deepseek"]` in `agentmux.toml` (or `--fallback kilo,cline`) so if a free-tier model hits a rate limit or fails, `agentmux` automatically retries on the next installed CLI with zero interruption.
+- **Agent Pipelines (`agentmux chain` / `Chain` field / `run_chain`):** Feed the output (and `git worktree` diff) of Agent A directly into Agent B using shorthand (`deepseek->opencode:safe-edit->claude`), reusable `[[pipelines.<name>.steps]]` in `agentmux.toml` with `{{input}}`, `{{prev}}`, `{{prev_diff}}`, `{{step.N}}`, `{{steps.<name>}}`, the TUI `Chain` row, or MCP `run_chain`.
 - **7 CLI backends in one ~2 MB Rust binary:** Route tasks to `opencode`, `kilo`, `gemini`, `claude`, `codex`, `cline`, or `deepseek` (`dsh`) with zero Node/Python wrapper overhead.
 - **Pure-Rust `ratatui` TUI (~5–15 MB RAM):** Backends status, built-in role templates (`qa`, `reviewer`, `investigator`, `implementer`, `security-auditor`, `test-writer`, `architect`, `refactorer`, `doc-writer`), `.md` role import, live JSON activity stream, and session history — works over SSH on Windows, macOS, and Linux.
 - **Windows-first reliability:** Unwraps npm/Desktop `.cmd` shims directly to native executables or `node.exe <script>` without spawning `cmd.exe`, closes `stdin = null` to prevent pipe deadlocks, kills full process trees on timeout/cancel, and isolates OpenCode state per run to avoid desktop DB locks.
@@ -92,7 +93,7 @@ Top-tier AI IDEs like **Antigravity**, **Claude Desktop**, **Claude Code**, **Co
 | --- | --- |
 | **`F1` Backends** | All seven CLIs with `ready`/`missing` status, how each npm/Desktop shim was resolved, and the exact command. `r` re-detects, `Enter` sends the backend straight to the Run form. |
 | **`F2` Roles** | Optional reusable roles from `agentmux.toml` plus a scrollable detail pane. `Enter` loads into Run, `n` creates a role, `t` adds from built-in templates, `i` imports `.md` agent files/folders, `e` edits, `d` deletes. |
-| **`F3` Run** | Form (`Role`, `Backend`, `Model` with auto-default hint, `Permission`, `Cwd`, `Files` with `@` picker, `Session`, `IDE Ctx` with `Ctrl+G`, multi-line `Prompt`) next to a live **Activity** log and scrollable **Result** pane. |
+| **`F3` Run** | Form (`Role`, `Backend`, `Chain`, `Model` with auto-default hint, `Permission`, `Cwd`, `Files` with `@` picker, `Session`, `IDE Ctx` with `Ctrl+G`, multi-line `Prompt`) next to a live **Activity** log and scrollable **Result** pane. |
 | **`F4` History** | Every run in the session with status, elapsed time, and `session_id`. `s` continues the conversation in Run, `w` exports the result to Markdown. |
 
 ### Key Bindings
@@ -122,6 +123,7 @@ Top-tier AI IDEs like **Antigravity**, **Claude Desktop**, **Claude Code**, **Co
 | `agentmux tui [--attach antigravity]` | Interactive terminal UI (recommended starting point — no config required) |
 | `agentmux attach <antigravity\|claude\|codex> [id\|latest]` | Extract a clean redacted local session snapshot (0 IDE credits) and open the TUI ready for follow-up questions |
 | `agentmux run --backend <name> [--fallback a,b] [--worktree] "<prompt>"` | One-shot subagent run or quick Q&A from the shell (`-f <file>`, automatic fallback chain, isolated `git worktree` diff) |
+| `agentmux chain --steps "deepseek->opencode:safe-edit" "<prompt>"` | Sequential output → input multi-agent pipeline (`--pipeline <name>`, `-s <step>`, `--worktree`, `--list`) |
 | `agentmux doctor [--json]` | Detect installed CLI backends (`opencode`, `kilo`, `gemini`, `claude`, `codex`, `cline`, `deepseek`) |
 | `agentmux sessions [ide] [--json]` | List recent local IDE sessions with short IDs and titles |
 | `agentmux list [--json]` | List configured roles (if using `agentmux.toml`) |

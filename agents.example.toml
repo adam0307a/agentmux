@@ -21,3 +21,24 @@ description = "Focused implementation and refactoring subagent"
 backend = "gemini"
 permission = "safe-edit"
 prompt_file = "examples/agents/implementer.md"
+
+[pipelines.review-and-fix]
+description = "Investigate root cause, apply fix in a worktree, then review the diff"
+
+[[pipelines.review-and-fix.steps]]
+name = "investigate"
+agent = "investigator"
+permission = "read-only"
+
+[[pipelines.review-and-fix.steps]]
+name = "implement"
+agent = "implementer"
+permission = "safe-edit"
+worktree = true
+prompt = "Apply a minimal fix for:\n{{input}}\n\nFindings from {{prev_name}}:\n{{prev}}"
+
+[[pipelines.review-and-fix.steps]]
+name = "review"
+agent = "reviewer"
+permission = "read-only"
+prompt = "Review this patch for regressions and edge cases:\n\n{{prev_diff}}\n\nSummary:\n{{prev}}"

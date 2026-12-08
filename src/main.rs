@@ -2,6 +2,7 @@ mod backends;
 mod config;
 mod mcp;
 mod memory;
+mod pipeline;
 mod process;
 mod resolver;
 mod roles;
@@ -15,11 +16,14 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use serde_json::json;
+use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 
 use crate::backends::{BackendKind, PermissionMode, detect_all_backends, execute_backend};
 use crate::config::AppConfig;
 use crate::mcp::server::{RunAgentArgs, resolve_run_request, serve_stdio};
+use crate::pipeline::{PipelineRequest, execute_pipeline, parse_chain_spec, parse_step_spec};
+use crate::process::ProcessEvent;
 use crate::sessions::{
     ContextMode, IdeKind, discover_sessions, export_session_context, find_session,
     format_relative_age,
@@ -96,6 +100,37 @@ enum Commands {
         #[arg(long)]
         json: bool,
         #[arg(required = true)]
+        prompt: Vec<String>,
+    },
+    /// Run a multi-agent output->input pipeline from config or shorthand (`a->b`)
+    Chain {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Named pipeline from [pipelines.<name>] in agentmux.toml
+        #[arg(short = 'p', long)]
+        pipeline: Option<String>,
+        /// Inline step chain shorthand, e.g. "deepseek->opencode:safe-edit->claude"
+        #[arg(long)]
+        steps: Option<String>,
+        /// Repeatable individual step spec: <target>[@model][:permission][=<prompt>]
+        #[arg(short = 's', long = "step")]
+        step: Vec<String>,
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(short = 'f', long = "file")]
+        files: Vec<String>,
+        /// Run steps in isolated git worktrees
+        #[arg(long)]
+        worktree: bool,
+        /// Continue executing later steps even if an earlier step fails
+        #[arg(long)]
+        continue_on_error: bool,
+        /// List configured pipelines from agentmux.toml
+        #[arg(long)]
+        list: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(required = false)]
         prompt: Vec<String>,
     },
     /// Launch the interactive terminal UI
@@ -391,6 +426,136 @@ async fn main() -> Result<()> {
         }) => {
             let items = discover_sessions(ide, limit);
             print_sessions(&items, as_json)?;
+        }
+        Some(Commands::Chain {
+            config,
+            pipeline,
+            steps,
+            step,
+            cwd,
+            files,
+            worktree,
+            continue_on_error,
+            list,
+            json: as_json,
+            prompt,
+        }) => {
+            let cfg = AppConfig::load(config.as_deref())?;
+            if list {
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({ "pipelines": cfg.pipelines }))?
+                    );
+                } else if cfg.pipelines.is_empty() {
+                    println!(
+                        "No pipelines configured. Pass --steps \"a->b\" or define [pipelines.<name>] in agentmux.toml."
+                    );
+                } else {
+                    println!("{:<20} {:<6} DESCRIPTION", "PIPELINE", "STEPS");
+                    for (name, pipe) in &cfg.pipelines {
+                        println!(
+                            "{:<20} {:<6} {}",
+                            name,
+                            pipe.steps.len(),
+                            pipe.description.as_deref().unwrap_or("")
+                        );
+                    }
+                }
+                return Ok(());
+            }
+
+            let initial_prompt = prompt.join(" ");
+            if initial_prompt.trim().is_empty() {
+                anyhow::bail!("Prompt is required (unless --list is specified).");
+            }
+            let resolved_cwd = match cwd {
+                Some(p) => p,
+                None => std::env::current_dir()?,
+            };
+
+            let (pipeline_name, resolved_steps, mut stop_on_error) = if let Some(name) = pipeline {
+                let pipe = cfg.pipelines.get(&name).ok_or_else(|| {
+                    anyhow::anyhow!("Pipeline '{name}' not found in configuration.")
+                })?;
+                (Some(name), pipe.steps.clone(), pipe.stop_on_error)
+            } else if let Some(spec) = steps {
+                (Some(spec.clone()), parse_chain_spec(&cfg, &spec).map_err(anyhow::Error::msg)?, true)
+            } else if !step.is_empty() {
+                let mut parsed = Vec::with_capacity(step.len());
+                for s in &step {
+                    parsed.push(parse_step_spec(&cfg, s).map_err(anyhow::Error::msg)?);
+                }
+                (None, parsed, true)
+            } else {
+                anyhow::bail!(
+                    "Specify --pipeline <name>, --steps \"a->b\", or --step <spec> (or pass --list)."
+                );
+            };
+            if continue_on_error {
+                stop_on_error = false;
+            }
+
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel::<ProcessEvent>();
+            let printer = if !as_json {
+                Some(tokio::spawn(async move {
+                    while let Some(ev) = event_rx.recv().await {
+                        if let ProcessEvent::Stdout(chunk) = ev {
+                            for line in chunk.lines() {
+                                if line.starts_with("[chain") {
+                                    eprintln!("{line}");
+                                }
+                            }
+                        }
+                    }
+                }))
+            } else {
+                drop(event_rx);
+                None
+            };
+
+            let res = execute_pipeline(
+                &cfg,
+                PipelineRequest {
+                    pipeline_name,
+                    steps: resolved_steps,
+                    initial_prompt,
+                    cwd: resolved_cwd,
+                    files,
+                    stop_on_error,
+                    default_worktree: worktree,
+                    events: if as_json { None } else { Some(event_tx) },
+                    cancel: None,
+                },
+            )
+            .await?;
+
+            if let Some(handle) = printer {
+                let _ = handle.await;
+            }
+
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!("{}", res.final_output);
+                for st in &res.steps {
+                    if let Some(wt) = &st.worktree {
+                        eprintln!(
+                            "\n[agentmux worktree step {} ({})] {} file(s) changed (+{} -{}) at {}",
+                            st.index, st.name, wt.files_changed, wt.insertions, wt.deletions, wt.worktree_path
+                        );
+                    }
+                }
+                eprintln!(
+                    "[agentmux chain] status={} steps={} elapsed_ms={}",
+                    res.status,
+                    res.steps.len(),
+                    res.total_elapsed_ms
+                );
+            }
+            if res.status != "success" {
+                std::process::exit(1);
+            }
         }
     }
 
