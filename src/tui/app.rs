@@ -21,7 +21,7 @@ use crate::roles::{
     ImportedRole, RoleTemplate, builtin_templates, load_roles_from_path, unique_role_name,
 };
 use crate::sessions::{
-    DEFAULT_CONTEXT_MAX_CHARS, IdeKind, IdeSession, discover_sessions, export_session_context,
+    ContextMode, IdeKind, IdeSession, discover_sessions, export_session_context,
     extract_clean_markdown,
 };
 
@@ -502,6 +502,7 @@ pub struct AttachedIdeContext {
     pub ide_label: String,
     pub short_id: String,
     pub title: String,
+    pub mode_label: String,
     pub context_path: PathBuf,
 }
 
@@ -509,6 +510,7 @@ pub struct AttachedIdeContext {
 #[derive(Debug, Clone)]
 pub struct SessionPicker {
     pub filter: Option<IdeKind>,
+    pub mode: ContextMode,
     pub search: TextInput,
     pub all_sessions: Vec<IdeSession>,
     pub filtered: Vec<usize>,
@@ -528,6 +530,7 @@ impl SessionPicker {
     pub fn from_sessions(filter: Option<IdeKind>, all_sessions: Vec<IdeSession>) -> Self {
         let mut picker = Self {
             filter,
+            mode: ContextMode::ChatOnly,
             search: TextInput::default(),
             all_sessions,
             filtered: Vec::new(),
@@ -540,6 +543,13 @@ impl SessionPicker {
         };
         picker.rebuild_filtered();
         picker
+    }
+
+    pub fn toggle_mode(&mut self) {
+        self.mode = self.mode.toggle();
+        self.preview_cache_id = None;
+        self.preview_scroll = 0;
+        self.refresh_preview();
     }
 
     pub fn refresh(&mut self) {
@@ -629,14 +639,15 @@ impl SessionPicker {
             self.preview_text = "No matching local IDE sessions found.".to_string();
             return;
         };
-        let key = format!("{}:{}", sess.ide.slug(), sess.id);
+        let key = format!("{}:{}:{}", sess.ide.slug(), sess.id, self.mode.short_tag());
         if self.preview_cache_id.as_deref() == Some(key.as_str()) {
             return;
         }
-        self.preview_text = match extract_clean_markdown(&sess, DEFAULT_CONTEXT_MAX_CHARS) {
-            Ok(md) => md,
-            Err(err) => format!("Failed to preview session: {err}"),
-        };
+        self.preview_text =
+            match extract_clean_markdown(&sess, self.mode, self.mode.default_max_chars()) {
+                Ok(md) => md,
+                Err(err) => format!("Failed to preview session: {err}"),
+            };
         self.preview_cache_id = Some(key);
     }
 }
@@ -777,15 +788,21 @@ impl App {
             } else {
                 attach.ide_label.clone()
             };
+            let mode_label = if attach.mode_label.is_empty() {
+                ContextMode::ChatOnly.label().to_string()
+            } else {
+                attach.mode_label
+            };
             self.ide_context = Some(AttachedIdeContext {
                 ide_label: label.clone(),
                 short_id: attach.short_id.clone(),
                 title: attach.title,
+                mode_label: mode_label.clone(),
                 context_path: attach.context_file,
             });
             self.set_status(
                 format!(
-                    "Attached {label} session {} (IDE Ctx · 0 IDE credits).",
+                    "Attached {label} session {} ({mode_label} · 0 IDE credits).",
                     attach.short_id
                 ),
                 MsgKind::Ok,
@@ -1719,8 +1736,7 @@ impl App {
         enum Action {
             None,
             Close,
-            AttachClean,
-            AttachRaw,
+            Attach,
         }
         let mut action = Action::None;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -1740,12 +1756,12 @@ impl App {
                     picker.preview_focus = !picker.preview_focus;
                 }
                 KeyCode::F(2) => picker.cycle_filter(1),
-                KeyCode::F(3) => action = Action::AttachRaw,
-                KeyCode::Char('o' | 'O') if ctrl => action = Action::AttachRaw,
+                KeyCode::F(3) => picker.toggle_mode(),
+                KeyCode::Char('o' | 'O') if ctrl => picker.toggle_mode(),
                 KeyCode::Left if alt => picker.cycle_filter(-1),
                 KeyCode::Right if alt => picker.cycle_filter(1),
                 KeyCode::Char('r' | 'R') if ctrl => picker.refresh(),
-                KeyCode::Enter => action = Action::AttachClean,
+                KeyCode::Enter => action = Action::Attach,
                 _ if picker.preview_focus => match key.code {
                     KeyCode::Up | KeyCode::Char('k') => {
                         picker.preview_scroll = picker.preview_scroll.saturating_sub(1);
@@ -1781,21 +1797,20 @@ impl App {
             Action::Close => {
                 self.session_picker = None;
             }
-            Action::AttachClean => self.attach_selected_ide_session(false),
-            Action::AttachRaw => self.attach_selected_ide_session(true),
+            Action::Attach => self.attach_selected_ide_session(),
         }
     }
 
-    fn attach_selected_ide_session(&mut self, raw: bool) {
-        let Some(sess) = self
+    fn attach_selected_ide_session(&mut self) {
+        let Some((sess, mode)) = self
             .session_picker
             .as_ref()
-            .and_then(|p| p.selected_session().cloned())
+            .and_then(|p| p.selected_session().cloned().map(|s| (s, p.mode)))
         else {
             self.session_picker = None;
             return;
         };
-        match export_session_context(&sess, raw) {
+        match export_session_context(&sess, mode, false) {
             Ok(path) => {
                 if let Some(cwd) = &sess.cwd
                     && Path::new(cwd).is_dir()
@@ -1806,17 +1821,18 @@ impl App {
                     ide_label: sess.ide.label().to_string(),
                     short_id: sess.short_id.clone(),
                     title: sess.title.clone(),
+                    mode_label: mode.label().to_string(),
                     context_path: path,
                 });
                 self.session_picker = None;
                 self.tab = Tab::Run;
                 self.run_focus = RunFocus::Field(FieldId::Prompt);
-                let mode = if raw { "raw log" } else { "clean context" };
                 self.set_status(
                     format!(
-                        "Attached {} session {} to IDE Ctx ({mode}, 0 IDE credits).",
+                        "Attached {} session {} ({} · 0 IDE credits).",
                         sess.ide.label(),
-                        sess.short_id
+                        sess.short_id,
+                        mode.label()
                     ),
                     MsgKind::Ok,
                 );

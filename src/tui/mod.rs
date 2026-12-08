@@ -33,6 +33,7 @@ pub struct StartupAttach {
     pub ide_label: String,
     pub short_id: String,
     pub title: String,
+    pub mode_label: String,
     pub context_file: PathBuf,
     pub cwd: Option<PathBuf>,
 }

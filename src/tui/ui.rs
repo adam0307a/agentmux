@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 use crate::backends::is_image_path;
-use crate::sessions::{IdeKind, format_relative_age};
+use crate::sessions::{ContextMode, IdeKind, format_relative_age};
 use super::activity::ActivityKind;
 use super::app::{
     App, FieldId, ImportFocus, MsgKind, PickerTarget, RoleField, RunFocus, Tab,
@@ -156,7 +156,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
     let hints = if app.session_picker.is_some() {
-        "Type to search · ↑↓ select · F2 IDE filter · Enter attach · F3/Ctrl+O raw · Ctrl+R refresh · Tab preview · Esc close"
+        "Type to search · ↑↓ select · F2 IDE filter · F3/Ctrl+O Chat only/Full trace · Enter attach · Ctrl+R refresh · Tab preview · Esc close"
     } else {
         match app.tab {
             Tab::Backends => {
@@ -237,8 +237,22 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
         filter_spans.push(Span::styled(label, style));
         filter_spans.push(Span::raw(" "));
     }
+    filter_spans.push(Span::styled("  Mode (F3): ", Style::default().fg(DIM)));
+    for mode in [ContextMode::ChatOnly, ContextMode::FullTrace] {
+        let active = picker.mode == mode;
+        let style = if active {
+            Style::default()
+                .fg(Color::Black)
+                .bg(OK)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(DIM)
+        };
+        filter_spans.push(Span::styled(format!(" {} ", mode.label()), style));
+        filter_spans.push(Span::raw(" "));
+    }
     filter_spans.push(Span::styled(
-        format!("  ({}/{})", picker.filtered.len(), picker.all_sessions.len()),
+        format!(" ({}/{})", picker.filtered.len(), picker.all_sessions.len()),
         Style::default().fg(DIM),
     ));
     frame.render_widget(Paragraph::new(Line::from(filter_spans)), top_rows[0]);
@@ -333,6 +347,8 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
                 Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
             } else if l.starts_with("## ") && l.ends_with(". Assistant") {
                 Style::default().fg(OK).add_modifier(Modifier::BOLD)
+            } else if l.starts_with("## ") && (l.ends_with(". Tool") || l.ends_with(". Tool Output")) {
+                Style::default().fg(WARN).add_modifier(Modifier::BOLD)
             } else if l.starts_with("# ") {
                 Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
             } else if l.starts_with("- ") || l == "---" || l.starts_with("_(") {
@@ -346,7 +362,7 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
     render_scrollable(
         frame,
         cols[1],
-        " Clean Context Preview (Enter attach · F3/Ctrl+O raw) ".to_string(),
+        format!(" Preview · {} (F3 switch · Enter attach) ", picker.mode.label()),
         preview_lines,
         &mut scroll,
         picker.preview_focus,
@@ -1130,7 +1146,7 @@ fn render_ide_context_row(
     let width = (row.width as usize).saturating_sub(LABEL_W);
     let (text, style) = match ctx {
         Some(c) => (
-            format!("[{}] {} · {}", c.ide_label, c.short_id, c.title),
+            format!("[{}] {} ({}) · {}", c.ide_label, c.short_id, c.mode_label, c.title),
             if focused {
                 Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
             } else {

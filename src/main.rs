@@ -19,7 +19,8 @@ use crate::backends::{BackendKind, PermissionMode, detect_all_backends, execute_
 use crate::config::AppConfig;
 use crate::mcp::server::{RunAgentArgs, resolve_run_request, serve_stdio};
 use crate::sessions::{
-    IdeKind, discover_sessions, export_session_context, find_session, format_relative_age,
+    ContextMode, IdeKind, discover_sessions, export_session_context, find_session,
+    format_relative_age,
 };
 
 #[derive(Parser, Debug)]
@@ -103,7 +104,10 @@ enum Commands {
         /// Optional working directory override for the Run form
         #[arg(long)]
         cwd: Option<PathBuf>,
-        /// Attach the raw session log instead of a clean redacted Markdown snapshot
+        /// Include tool calls and condensed tool outputs (Full trace) instead of Chat only
+        #[arg(long)]
+        full: bool,
+        /// Attach the untouched raw session log file instead of clean Markdown
         #[arg(long)]
         raw: bool,
     },
@@ -119,7 +123,10 @@ enum Commands {
         /// Optional working directory override for the Run form
         #[arg(long)]
         cwd: Option<PathBuf>,
-        /// Attach the raw transcript file instead of a clean redacted Markdown snapshot
+        /// Include tool calls and condensed tool outputs (Full trace) instead of Chat only
+        #[arg(long)]
+        full: bool,
+        /// Attach the untouched raw transcript file instead of clean Markdown
         #[arg(long)]
         raw: bool,
         /// List recent sessions for this IDE instead of launching the TUI
@@ -260,18 +267,29 @@ async fn main() -> Result<()> {
             attach,
             session,
             cwd,
+            full,
             raw,
         }) => {
             #[cfg(feature = "tui")]
             {
                 let cfg = AppConfig::load(config.as_deref())?;
+                let mode = if full {
+                    ContextMode::FullTrace
+                } else {
+                    ContextMode::ChatOnly
+                };
                 let initial = if let Some(ide) = attach {
                     let found = find_session(ide, session.as_deref())?;
-                    let ctx_path = export_session_context(&found, raw)?;
+                    let ctx_path = export_session_context(&found, mode, raw)?;
                     Some(crate::tui::StartupAttach {
                         ide_label: found.ide.label().to_string(),
                         short_id: found.short_id,
                         title: found.title,
+                        mode_label: if raw {
+                            "raw".to_string()
+                        } else {
+                            mode.label().to_string()
+                        },
                         context_file: ctx_path,
                         cwd: cwd.or_else(|| found.cwd.map(PathBuf::from)),
                     })
@@ -280,6 +298,7 @@ async fn main() -> Result<()> {
                         ide_label: String::new(),
                         short_id: String::new(),
                         title: String::new(),
+                        mode_label: String::new(),
                         context_file: PathBuf::new(),
                         cwd: Some(c),
                     })
@@ -288,7 +307,7 @@ async fn main() -> Result<()> {
             }
             #[cfg(not(feature = "tui"))]
             {
-                let _ = (config, attach, session, cwd, raw);
+                let _ = (config, attach, session, cwd, full, raw);
                 anyhow::bail!(
                     "This build was compiled without the `tui` feature. Rebuild with: cargo build --features tui"
                 );
@@ -299,6 +318,7 @@ async fn main() -> Result<()> {
             session,
             config,
             cwd,
+            full,
             raw,
             list,
             json: as_json,
@@ -311,12 +331,22 @@ async fn main() -> Result<()> {
             #[cfg(feature = "tui")]
             {
                 let cfg = AppConfig::load(config.as_deref())?;
+                let mode = if full {
+                    ContextMode::FullTrace
+                } else {
+                    ContextMode::ChatOnly
+                };
                 let found = find_session(ide, session.as_deref())?;
-                let ctx_path = export_session_context(&found, raw)?;
+                let ctx_path = export_session_context(&found, mode, raw)?;
                 let initial = crate::tui::StartupAttach {
                     ide_label: found.ide.label().to_string(),
                     short_id: found.short_id,
                     title: found.title,
+                    mode_label: if raw {
+                        "raw".to_string()
+                    } else {
+                        mode.label().to_string()
+                    },
                     context_file: ctx_path,
                     cwd: cwd.or_else(|| found.cwd.map(PathBuf::from)),
                 };
@@ -324,7 +354,7 @@ async fn main() -> Result<()> {
             }
             #[cfg(not(feature = "tui"))]
             {
-                let _ = (ide, session, config, cwd, raw);
+                let _ = (ide, session, config, cwd, full, raw);
                 anyhow::bail!(
                     "This build was compiled without the `tui` feature. Rebuild with: cargo build --features tui"
                 );

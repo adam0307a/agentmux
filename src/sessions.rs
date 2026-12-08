@@ -91,9 +91,51 @@ pub struct Turn {
     pub text: String,
 }
 
-/// Default character budget for extracted clean Markdown context (~24k tokens).
+/// How much of an IDE session to include in the extracted clean Markdown context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContextMode {
+    /// Only User and Assistant conversation messages (compact, fast, default).
+    #[default]
+    ChatOnly,
+    /// User and Assistant messages PLUS tool calls and condensed tool outputs (still clean & redacted).
+    FullTrace,
+}
+
+impl ContextMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            ContextMode::ChatOnly => "Chat only",
+            ContextMode::FullTrace => "Full trace",
+        }
+    }
+
+    pub const fn short_tag(self) -> &'static str {
+        match self {
+            ContextMode::ChatOnly => "chat",
+            ContextMode::FullTrace => "full",
+        }
+    }
+
+    pub const fn toggle(self) -> Self {
+        match self {
+            ContextMode::ChatOnly => ContextMode::FullTrace,
+            ContextMode::FullTrace => ContextMode::ChatOnly,
+        }
+    }
+
+    pub const fn default_max_chars(self) -> usize {
+        match self {
+            ContextMode::ChatOnly => DEFAULT_CONTEXT_MAX_CHARS,
+            ContextMode::FullTrace => FULL_TRACE_MAX_CHARS,
+        }
+    }
+}
+
+/// Default character budget for extracted `Chat only` Markdown context (~24k tokens).
 /// Fits most full conversations from Turn 1 to the end while staying ~20x smaller than raw JSONL.
 pub const DEFAULT_CONTEXT_MAX_CHARS: usize = 96_000;
+/// Character budget for `Full trace` Markdown context (messages + tool calls/outputs).
+pub const FULL_TRACE_MAX_CHARS: usize = 180_000;
 
 /// Discover recent local IDE sessions sorted newest-first.
 pub fn discover_sessions(filter: Option<IdeKind>, limit: usize) -> Vec<IdeSession> {
@@ -178,16 +220,22 @@ pub fn find_session(ide: IdeKind, query: Option<&str>) -> Result<IdeSession> {
     ))
 }
 
-/// Export a clean, redacted Markdown context snapshot (or return the raw file when `raw == true`).
-pub fn export_session_context(session: &IdeSession, raw: bool) -> Result<PathBuf> {
+/// Export a clean, redacted Markdown context snapshot (`ChatOnly` or `FullTrace`),
+/// or return the untouched raw log file when `raw == true`.
+pub fn export_session_context(
+    session: &IdeSession,
+    mode: ContextMode,
+    raw: bool,
+) -> Result<PathBuf> {
     if raw {
         return Ok(session.source_path.clone());
     }
-    let md = extract_clean_markdown(session, DEFAULT_CONTEXT_MAX_CHARS)?;
+    let md = extract_clean_markdown(session, mode, mode.default_max_chars())?;
     let filename = format!(
-        "agentmux-ide-ctx-{}-{}.md",
+        "agentmux-ide-ctx-{}-{}-{}.md",
         session.ide.slug(),
-        sanitize_file_part(&session.short_id)
+        sanitize_file_part(&session.short_id),
+        mode.short_tag()
     );
     let out_path = std::env::temp_dir().join(filename);
     fs::write(&out_path, md)
@@ -195,16 +243,20 @@ pub fn export_session_context(session: &IdeSession, raw: bool) -> Result<PathBuf
     Ok(out_path)
 }
 
-/// Extract clean recent User/Assistant turns from a session file into Markdown (0 LLM calls).
-pub fn extract_clean_markdown(session: &IdeSession, max_chars: usize) -> Result<String> {
+/// Extract clean turns (`ChatOnly` or `FullTrace`) from a session file into Markdown (0 LLM calls).
+pub fn extract_clean_markdown(
+    session: &IdeSession,
+    mode: ContextMode,
+    max_chars: usize,
+) -> Result<String> {
     let content = fs::read_to_string(&session.source_path).with_context(|| {
         format!(
             "Failed to read session log {}",
             session.source_path.display()
         )
     })?;
-    let turns = parse_turns(session.ide, &content);
-    Ok(format_turns_markdown(session, &turns, max_chars))
+    let turns = parse_turns_with_mode(session.ide, &content, mode);
+    Ok(format_turns_markdown(session, mode, &turns, max_chars))
 }
 
 /// Format a human-friendly relative age string (`just now`, `4m ago`, `2h ago`, `3d ago`).
@@ -488,7 +540,12 @@ fn peek_session_summary(ide: IdeKind, path: &Path) -> Option<(String, Option<Str
     Some((title, cwd))
 }
 
+#[cfg(test)]
 pub fn parse_turns(ide: IdeKind, raw: &str) -> Vec<Turn> {
+    parse_turns_with_mode(ide, raw, ContextMode::ChatOnly)
+}
+
+pub fn parse_turns_with_mode(ide: IdeKind, raw: &str, mode: ContextMode) -> Vec<Turn> {
     let mut turns = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -498,11 +555,151 @@ pub fn parse_turns(ide: IdeKind, raw: &str) -> Vec<Turn> {
         let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        if let Some(turn) = parse_single_turn(ide, &v) {
-            turns.push(turn);
+        match mode {
+            ContextMode::ChatOnly => {
+                if let Some(turn) = parse_single_turn(ide, &v) {
+                    turns.push(turn);
+                }
+            }
+            ContextMode::FullTrace => {
+                parse_full_trace_turns(ide, &v, &mut turns);
+            }
         }
     }
     turns
+}
+
+fn parse_full_trace_turns(ide: IdeKind, v: &Value, out: &mut Vec<Turn>) {
+    match ide {
+        IdeKind::Antigravity => {
+            if let Some(turn) = parse_antigravity_turn(v) {
+                out.push(turn);
+            }
+            match v.get("type").and_then(Value::as_str).unwrap_or("") {
+                "PLANNER_RESPONSE" => {
+                    if let Some(calls) = v.get("tool_calls").and_then(Value::as_array) {
+                        let summaries: Vec<String> = calls
+                            .iter()
+                            .filter_map(|c| {
+                                let name = c
+                                    .get("name")
+                                    .or_else(|| c.get("tool"))
+                                    .and_then(Value::as_str)?;
+                                let args = c
+                                    .get("args")
+                                    .or_else(|| c.get("arguments"))
+                                    .map(|a| truncate_chars(&a.to_string(), 240))
+                                    .unwrap_or_default();
+                                if args.is_empty() {
+                                    Some(format!("- `{name}`"))
+                                } else {
+                                    Some(format!("- `{name}` {args}"))
+                                }
+                            })
+                            .collect();
+                        if !summaries.is_empty() {
+                            out.push(Turn {
+                                role: "Tool",
+                                text: summaries.join("\n"),
+                            });
+                        }
+                    }
+                }
+                "GENERIC" => {
+                    if let Some(content) = v.get("content").and_then(Value::as_str) {
+                        let trimmed = content.trim();
+                        if !trimmed.is_empty() {
+                            out.push(Turn {
+                                role: "Tool Output",
+                                text: truncate_chars(trimmed, 900),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        IdeKind::Claude => {
+            if v.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+                return;
+            }
+            if let Some(turn) = parse_claude_turn(v) {
+                out.push(turn);
+            }
+            if let Some(arr) = v
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_array)
+            {
+                for item in arr {
+                    match item.get("type").and_then(Value::as_str).unwrap_or("") {
+                        "tool_use" => {
+                            let name = item.get("name").and_then(Value::as_str).unwrap_or("tool");
+                            let input = item
+                                .get("input")
+                                .map(|i| truncate_chars(&i.to_string(), 240))
+                                .unwrap_or_default();
+                            out.push(Turn {
+                                role: "Tool",
+                                text: format!("`{name}` {input}"),
+                            });
+                        }
+                        "tool_result" => {
+                            let text = item
+                                .get("content")
+                                .map(extract_text_from_content_value)
+                                .unwrap_or_default();
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() {
+                                out.push(Turn {
+                                    role: "Tool Output",
+                                    text: truncate_chars(trimmed, 900),
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        IdeKind::Codex => {
+            if let Some(turn) = parse_codex_turn(v) {
+                out.push(turn);
+                return;
+            }
+            if v.get("type").and_then(Value::as_str) == Some("response_item")
+                && let Some(payload) = v.get("payload")
+            {
+                match payload.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "function_call" | "custom_tool_call" => {
+                        let name = payload.get("name").and_then(Value::as_str).unwrap_or("tool");
+                        let args = payload
+                            .get("arguments")
+                            .or_else(|| payload.get("input"))
+                            .and_then(Value::as_str)
+                            .map(|s| truncate_chars(s, 240))
+                            .unwrap_or_default();
+                        out.push(Turn {
+                            role: "Tool",
+                            text: format!("`{name}` {args}"),
+                        });
+                    }
+                    "function_call_output" | "custom_tool_call_output" => {
+                        if let Some(output) = payload.get("output").and_then(Value::as_str) {
+                            let trimmed = output.trim();
+                            if !trimmed.is_empty() {
+                                out.push(Turn {
+                                    role: "Tool Output",
+                                    text: truncate_chars(trimmed, 900),
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 fn extract_cwd_from_record(ide: IdeKind, v: &Value) -> Option<String> {
@@ -659,25 +856,33 @@ fn extract_text_from_content_value(val: &Value) -> String {
 
 // ----- formatting & secret redaction ----------------------------------------
 
-fn format_turns_markdown(session: &IdeSession, turns: &[Turn], max_chars: usize) -> String {
+fn format_turns_markdown(
+    session: &IdeSession,
+    mode: ContextMode,
+    turns: &[Turn],
+    max_chars: usize,
+) -> String {
     const MAX_SINGLE_TURN: usize = 4_000;
     const HEAD_TURNS_ON_TRIM: usize = 4;
 
     let mut header = format!(
-        "# IDE Session Context ({} · {})\n\n\
+        "# IDE Session Context ({} · {} · {})\n\n\
          - Source IDE: {}\n\
-         - Session ID: {}\n",
+         - Session ID: {}\n\
+         - Mode: {}\n",
         session.ide.label(),
         session.short_id,
+        mode.label(),
         session.ide.slug(),
-        session.id
+        session.id,
+        mode.label()
     );
     if let Some(cwd) = &session.cwd {
         header.push_str(&format!("- Workspace: {cwd}\n"));
     }
 
     if turns.is_empty() {
-        header.push_str("\n(No user/assistant text turns found in this session log.)\n");
+        header.push_str("\n(No turns found in this session log.)\n");
         return header;
     }
 
@@ -693,10 +898,14 @@ fn format_turns_markdown(session: &IdeSession, turns: &[Turn], max_chars: usize)
 
     let budget = max_chars.saturating_sub(header.len() + 256);
     let total_len: usize = formatted.iter().map(String::len).sum();
+    let mode_note = match mode {
+        ContextMode::ChatOnly => "messages only; tool outputs stripped; secrets redacted",
+        ContextMode::FullTrace => "messages + tool calls & condensed outputs; secrets redacted",
+    };
 
     if total_len <= budget {
         header.push_str(&format!(
-            "- Turns included: all {} turns (from message #1; tool outputs stripped; secrets redacted)\n\n---\n\n",
+            "- Entries included: all {} (from #1; {mode_note})\n\n---\n\n",
             turns.len()
         ));
         for block in formatted {
@@ -731,7 +940,7 @@ fn format_turns_markdown(session: &IdeSession, turns: &[Turn], max_chars: usize)
 
     let omitted = turns.len().saturating_sub(head_count + tail_rev.len());
     header.push_str(&format!(
-        "- Turns included: first {head_count} + last {} of {} (tool outputs stripped; secrets redacted)\n\n---\n\n",
+        "- Entries included: first {head_count} + last {} of {} ({mode_note})\n\n---\n\n",
         tail_rev.len(),
         turns.len()
     ));
@@ -740,7 +949,7 @@ fn format_turns_markdown(session: &IdeSession, turns: &[Turn], max_chars: usize)
     }
     if omitted > 0 {
         header.push_str(&format!(
-            "---\n\n_({omitted} earlier middle turns omitted to stay concise; press F3 for raw JSONL)_\n\n---\n\n"
+            "---\n\n_({omitted} earlier middle entries omitted to stay concise)_\n\n---\n\n"
         ));
     }
     for block in tail_rev {
@@ -841,11 +1050,18 @@ mod tests {
             modified_unix: 0,
             size_bytes: 0,
         };
-        let md = format_turns_markdown(&session, &turns, 10_000);
+        let md = format_turns_markdown(&session, ContextMode::ChatOnly, &turns, 10_000);
         assert!(md.contains("[REDACTED]"));
         assert!(!md.contains("sk-or-v1-1234567890"));
         assert!(md.contains("Done! Connected everything cleanly."));
         assert!(!md.contains("giant raw tool output"));
+
+        let full_turns = parse_turns_with_mode(IdeKind::Antigravity, raw, ContextMode::FullTrace);
+        assert_eq!(full_turns.len(), 3);
+        let full_md = format_turns_markdown(&session, ContextMode::FullTrace, &full_turns, 10_000);
+        assert!(full_md.contains("Tool Output"));
+        assert!(full_md.contains("giant raw tool output"));
+        assert!(!full_md.contains("sk-or-v1-1234567890"));
     }
 
     #[test]
