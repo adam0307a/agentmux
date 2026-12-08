@@ -672,6 +672,7 @@ pub struct App {
 
     pub backends: Vec<BackendInfo>,
     pub backend_sel: usize,
+    pub deepseek_default_model: Option<String>,
 
     pub roles: Vec<(String, AgentRoleConfig)>,
     pub role_sel: usize,
@@ -741,6 +742,7 @@ impl App {
             tick: 0,
             backends,
             backend_sel: 0,
+            deepseek_default_model: crate::backends::deepseek::detect_active_model_label(),
             roles,
             role_sel: 0,
             roles_detail_focus: false,
@@ -862,6 +864,25 @@ impl App {
                 .and_then(|i| self.roles.get(i))
                 .map(|(_, role)| role.backend)
         })
+    }
+
+    /// Context-aware dimmed placeholder shown in the empty `Model` input row.
+    pub fn model_placeholder(&self) -> String {
+        if let Some((_, role)) = self
+            .role_idx
+            .checked_sub(1)
+            .and_then(|i| self.roles.get(i))
+            && let Some(ref role_model) = role.model
+            && !role_model.trim().is_empty()
+        {
+            return format!("(role · {role_model})");
+        }
+        if self.effective_backend() == Some(BackendKind::Deepseek)
+            && let Some(ref detected) = self.deepseek_default_model
+        {
+            return format!("(auto · {detected})");
+        }
+        "(auto · CLI default)".to_string()
     }
 
     fn selector_len(&self, field: FieldId) -> usize {
@@ -2071,6 +2092,7 @@ impl App {
 
     pub fn refresh_backends(&mut self) {
         self.backends = detect_all_backends();
+        self.deepseek_default_model = crate::backends::deepseek::detect_active_model_label();
         if self.backend_sel >= self.backends.len() {
             self.backend_sel = self.backends.len().saturating_sub(1);
         }

@@ -304,6 +304,35 @@ fn needs_electron_run_as_node(cmd: &ResolvedCommand) -> bool {
     prog.contains("deepseek") && prog.ends_with(".exe")
 }
 
+/// Return the active DeepSeek Harness model configured in `headless` or `desktop` profile patches,
+/// used as a helpful placeholder hint in the TUI `Model` field.
+pub fn detect_active_model_label() -> Option<String> {
+    let dsh_home = std::env::var_os("DSH_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|h| h.join(".dsh")))?;
+    let desktop = std::fs::read_to_string(dsh_home.join("profiles/desktop/cordis.patch.yml")).ok();
+    let headless =
+        std::fs::read_to_string(dsh_home.join("profiles/headless/cordis.patch.yml")).ok();
+    detect_active_model_from_patches(desktop.as_deref(), headless.as_deref())
+}
+
+/// Pure helper extracting the active model label from headless/desktop Cordis patches.
+pub fn detect_active_model_from_patches(
+    desktop_patch: Option<&str>,
+    headless_patch: Option<&str>,
+) -> Option<String> {
+    for src in [headless_patch, desktop_patch].into_iter().flatten() {
+        for (id, block) in extract_cordis_entries(src) {
+            if id == "agent-default-model"
+                && let Some(model) = extract_yaml_scalar(&block, "model")
+            {
+                return Some(model);
+            }
+        }
+    }
+    None
+}
+
 /// If the user configured a model/provider in DeepSeek Harness Desktop (`desktop/cordis.patch.yml`)
 /// while `headless/cordis.patch.yml` is still empty — or passed an explicit `--model` — build a
 /// temporary Cordis patch file containing only the non-UI LLM provider/model entries.
@@ -712,5 +741,10 @@ mod tests {
         .unwrap();
         assert!(implicit_provider.contains("provider: \"openrouter\""));
         assert!(implicit_provider.contains("model: \"nvidia/nemotron-3.5-super-vl:free\""));
+
+        assert_eq!(
+            detect_active_model_from_patches(Some(desktop), Some("[]")).as_deref(),
+            Some("nvidia/nemotron-3.5-super-vl:free")
+        );
     }
 }

@@ -264,6 +264,7 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
         " Search",
         &picker.search,
         !picker.preview_focus,
+        Some("(filter by title, id, or cwd)"),
     );
 
     // Split: left session list, right clean context preview
@@ -665,7 +666,14 @@ fn draw_role_editor(frame: &mut Frame, area: Rect, app: &mut App) {
             let value = draft.selector_value(*field);
             render_selector_row(frame, row, field.label(), &value, focused);
         } else if let Some(input) = draft.text_field(*field) {
-            render_text_row(frame, row, field.label(), input, focused);
+            let placeholder = match field {
+                RoleField::Model => Some("(auto · CLI default)"),
+                RoleField::CliAgent | RoleField::Variant | RoleField::PromptFile => {
+                    Some("(optional)")
+                }
+                _ => None,
+            };
+            render_text_row(frame, row, field.label(), input, focused, placeholder);
         }
     }
 
@@ -862,6 +870,7 @@ fn draw_import_modal(frame: &mut Frame, area: Rect, app: &mut App) {
             "Path (.md/dir)",
             &modal.path,
             modal.focus == ImportFocus::Path,
+            Some("(file.md or directory)"),
         );
         let backend_label = modal.backend().to_string();
         render_selector_row(
@@ -1128,14 +1137,19 @@ fn draw_form(frame: &mut Frame, area: Rect, app: &mut App) {
         } else if *field == FieldId::IdeContext {
             render_ide_context_row(frame, row, field.label(), app.ide_context.as_ref(), focused);
         } else {
-            let input = match field {
-                FieldId::Model => &app.model,
-                FieldId::Cwd => &app.cwd,
-                FieldId::Files => &app.files,
-                FieldId::Session => &app.session,
+            let model_ph = if *field == FieldId::Model {
+                Some(app.model_placeholder())
+            } else {
+                None
+            };
+            let (input, placeholder) = match field {
+                FieldId::Model => (&app.model, model_ph.as_deref()),
+                FieldId::Cwd => (&app.cwd, None),
+                FieldId::Files => (&app.files, Some("(optional · @ pick)")),
+                FieldId::Session => (&app.session, Some("(optional · new)")),
                 _ => continue,
             };
-            render_text_row(frame, row, field.label(), input, focused);
+            render_text_row(frame, row, field.label(), input, focused, placeholder);
         }
     }
 
@@ -1208,17 +1222,30 @@ fn render_selector_row(frame: &mut Frame, row: Rect, label: &str, value: &str, f
     frame.render_widget(Paragraph::new(line).style(row_style(focused)), row);
 }
 
-fn render_text_row(frame: &mut Frame, row: Rect, label: &str, input: &TextInput, focused: bool) {
+fn render_text_row(
+    frame: &mut Frame,
+    row: Rect,
+    label: &str,
+    input: &TextInput,
+    focused: bool,
+    placeholder: Option<&str>,
+) {
     let width = (row.width as usize).saturating_sub(LABEL_W);
     let offset = if focused { input.scroll_offset(width) } else { 0 };
-    let val_style = if focused && input.is_all_selected() {
-        Style::default().bg(ACCENT).fg(Color::Black)
+    let is_empty = input.value().is_empty();
+    let (display_text, val_style) = if is_empty && let Some(ph) = placeholder {
+        (truncate_end(ph, width), Style::default().fg(DIM))
     } else {
-        value_style(focused)
+        let style = if focused && input.is_all_selected() {
+            Style::default().bg(ACCENT).fg(Color::Black)
+        } else {
+            value_style(focused)
+        };
+        (input.visible(offset, width), style)
     };
     let line = Line::from(vec![
         Span::styled(format!("{label:<LABEL_W$}"), label_style(focused)),
-        Span::styled(input.visible(offset, width), val_style),
+        Span::styled(display_text, val_style),
     ]);
     frame.render_widget(Paragraph::new(line).style(row_style(focused)), row);
     if focused {
