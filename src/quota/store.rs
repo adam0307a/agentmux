@@ -15,6 +15,8 @@ pub const DEFAULT_MARK_SECS: i64 = 15 * 60;
 struct Entry {
     fetched: Option<QuotaStatus>,
     marked_until: Option<i64>,
+    /// Time of the last fetch attempt (success or failure); drives `needs_refresh`.
+    last_attempt: Option<i64>,
     runs_day: i64,
     runs: u32,
 }
@@ -102,6 +104,7 @@ impl QuotaStore {
                 }
             };
             e.fetched = Some(fetched);
+            e.last_attempt = Some(now);
             view(e, now)
         };
         let _ = self.tx.send((backend, status.clone()));
@@ -114,6 +117,7 @@ impl QuotaStore {
             let mut map = self.lock();
             let e = map.entry(backend).or_default();
             e.fetched = Some(QuotaStatus::unknown("local", None, Some(now)));
+            e.last_attempt = Some(now);
             view(e, now)
         };
         let _ = self.tx.send((backend, status.clone()));
@@ -126,7 +130,7 @@ impl QuotaStore {
     }
 
     pub fn needs_refresh(&self, backend: BackendKind, now: i64, max_age_secs: i64) -> bool {
-        match self.lock().get(&backend).and_then(|e| e.fetched.as_ref()).and_then(|s| s.fetched_at) {
+        match self.lock().get(&backend).and_then(|e| e.last_attempt) {
             Some(t) => now - t >= max_age_secs,
             None => true,
         }
@@ -230,6 +234,17 @@ mod tests {
         store.apply_fetch(BackendKind::Kilo, "profile/balance", Ok(data), NOW);
         assert!(!store.needs_refresh(BackendKind::Kilo, NOW + 59, 60));
         assert!(store.needs_refresh(BackendKind::Kilo, NOW + 60, 60));
+    }
+
+    #[test]
+    fn failed_refresh_still_backs_off() {
+        let store = QuotaStore::new();
+        store.apply_fetch(BackendKind::Claude, "oauth/usage", Ok(ok_data(10.0)), NOW);
+        let s = store.apply_fetch(BackendKind::Claude, "oauth/usage", Err(FetchError::Network), NOW + 120);
+        assert_eq!(s.fetched_at, Some(NOW));
+        assert!(s.stale);
+        assert!(!store.needs_refresh(BackendKind::Claude, NOW + 130, 60));
+        assert!(store.needs_refresh(BackendKind::Claude, NOW + 180, 60));
     }
 
     #[test]
