@@ -162,6 +162,14 @@ pub fn resolve_run_request(
 /// Run the newline-delimited JSON-RPC 2.0 MCP server over stdio.
 pub async fn serve_stdio(cfg: AppConfig) -> Result<()> {
     let cfg = Arc::new(cfg);
+    tokio::spawn(async {
+        let ready: Vec<BackendKind> = detect_all_backends()
+            .into_iter()
+            .filter(|b| b.available)
+            .map(|b| b.backend)
+            .collect();
+        crate::quota::refresh_many(&ready).await;
+    });
     let stdin = tokio::io::stdin();
     let mut lines = BufReader::new(stdin).lines();
 
@@ -272,7 +280,7 @@ fn handle_tools_list() -> Value {
         "tools": [
             {
                 "name": "list_backends",
-                "description": "Detect installed external coding CLI backends (opencode, kilo, gemini, claude, codex, cline, deepseek, copilot, devin, kiro) and show how Windows shims/binaries are resolved.",
+                "description": "Detect installed external coding CLI backends (opencode, kilo, gemini, claude, codex, cline, deepseek, copilot, devin, kiro) and show how Windows shims/binaries are resolved. Each entry has a `quota` object; avoid backends whose quota.level is \"exhausted\".",
                 "inputSchema": {
                     "type": "object",
                     "properties": {}
@@ -528,6 +536,13 @@ async fn handle_tools_call(cfg: &AppConfig, params: &Value) -> Value {
 
     match name {
         "list_backends" => {
+            let now = crate::quota::now_unix();
+            let due: Vec<BackendKind> = detect_all_backends()
+                .into_iter()
+                .filter(|b| b.available && crate::quota::STORE.needs_refresh(b.backend, now, 60))
+                .map(|b| b.backend)
+                .collect();
+            crate::quota::refresh_many(&due).await;
             let backends = detect_all_backends();
             let payload = json!({ "backends": backends });
             let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
@@ -1136,5 +1151,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(missing["result"]["isError"], true);
+    }
+
+    #[test]
+    fn list_backends_description_mentions_quota() {
+        let tools = handle_tools_list();
+        let desc = tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "list_backends")
+            .unwrap()["description"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(desc.contains("quota.level"));
     }
 }
