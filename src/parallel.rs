@@ -195,7 +195,7 @@ mod tests {
                 },
                 ParallelTask {
                     label: "second".to_string(),
-                    request: non_git_req(BackendKind::Gemini, dir.path()),
+                    request: non_git_req(BackendKind::Codex, dir.path()),
                 },
             ],
             max_concurrency: 2,

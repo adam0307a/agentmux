@@ -88,7 +88,6 @@ impl SkillTargetKind {
         match kind {
             BackendKind::Opencode => SkillTargetKind::Opencode,
             BackendKind::Kilo => SkillTargetKind::Kilo,
-            BackendKind::Gemini => SkillTargetKind::Gemini,
             BackendKind::Claude => SkillTargetKind::Claude,
             BackendKind::Codex => SkillTargetKind::Codex,
             BackendKind::Cline => SkillTargetKind::Cline,
@@ -132,7 +131,7 @@ impl SkillTargetKind {
             }
             SkillTargetKind::Claude => ready(BackendKind::Claude) || home.join(".claude").is_dir(),
             SkillTargetKind::Codex => ready(BackendKind::Codex) || home.join(".codex").is_dir(),
-            SkillTargetKind::Gemini => ready(BackendKind::Gemini) || home.join(".gemini").is_dir(),
+            SkillTargetKind::Gemini => home.join(".gemini").is_dir(),
             SkillTargetKind::Opencode => {
                 ready(BackendKind::Opencode) || home.join(".config").join("opencode").is_dir()
             }

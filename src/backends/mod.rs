@@ -5,7 +5,6 @@ pub mod codex;
 pub mod copilot;
 pub mod deepseek;
 pub mod devin;
-pub mod gemini;
 pub mod kiro;
 pub mod opencode;
 
@@ -28,7 +27,6 @@ use crate::worktree::{self, WorktreeDiff};
 pub enum BackendKind {
     Opencode,
     Kilo,
-    Gemini,
     Claude,
     Codex,
     Cline,
@@ -36,6 +34,9 @@ pub enum BackendKind {
     Copilot,
     Devin,
     Kiro,
+    /// Antigravity CLI. `gemini` / `gemini-cli` are accepted as aliases (Gemini CLI was sunset).
+    #[value(alias = "gemini", alias = "gemini-cli")]
+    #[serde(alias = "gemini", alias = "gemini-cli")]
     Agy,
 }
 
@@ -45,7 +46,6 @@ impl BackendKind {
         &[
             BackendKind::Opencode,
             BackendKind::Kilo,
-            BackendKind::Gemini,
             BackendKind::Claude,
             BackendKind::Codex,
             BackendKind::Cline,
@@ -62,7 +62,6 @@ impl BackendKind {
         match self {
             BackendKind::Opencode => &["opencode"],
             BackendKind::Kilo => &["kilo", "kilocode"],
-            BackendKind::Gemini => &["gemini"],
             BackendKind::Claude => &["claude"],
             BackendKind::Codex => &["codex"],
             BackendKind::Cline => &["cline"],
@@ -81,7 +80,6 @@ impl BackendKind {
         match self {
             BackendKind::Opencode => "opencode",
             BackendKind::Kilo => "kilo",
-            BackendKind::Gemini => "gemini",
             BackendKind::Claude => "claude",
             BackendKind::Codex => "codex",
             BackendKind::Cline => "cline",
@@ -107,7 +105,6 @@ impl FromStr for BackendKind {
         match s.trim().to_ascii_lowercase().as_str() {
             "opencode" => Ok(BackendKind::Opencode),
             "kilo" | "kilocode" => Ok(BackendKind::Kilo),
-            "gemini" => Ok(BackendKind::Gemini),
             "claude" | "claude-code" => Ok(BackendKind::Claude),
             "codex" => Ok(BackendKind::Codex),
             "cline" | "cline-cli" => Ok(BackendKind::Cline),
@@ -115,7 +112,7 @@ impl FromStr for BackendKind {
             "copilot" | "copilot-cli" | "github-copilot" => Ok(BackendKind::Copilot),
             "devin" | "devin-cli" => Ok(BackendKind::Devin),
             "kiro" | "kiro-cli" => Ok(BackendKind::Kiro),
-            "agy" | "antigravity" | "antigravity-cli" | "agy-cli" => Ok(BackendKind::Agy),
+            "agy" | "antigravity" | "antigravity-cli" | "agy-cli" | "gemini" | "gemini-cli" => Ok(BackendKind::Agy),
             other => Err(format!("Unsupported backend '{other}'")),
         }
     }
@@ -553,7 +550,6 @@ fn no_candidate_message(skipped: &[String]) -> String {
 async fn execute_single_backend(req: RunRequest) -> Result<RunResult> {
     match req.backend {
         BackendKind::Opencode | BackendKind::Kilo => opencode::run(req).await,
-        BackendKind::Gemini => gemini::run(req).await,
         BackendKind::Claude => claude::run(req).await,
         BackendKind::Codex => codex::run(req).await,
         BackendKind::Cline => cline::run(req).await,
@@ -568,6 +564,22 @@ async fn execute_single_backend(req: RunRequest) -> Result<RunResult> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gemini_is_an_alias_of_agy() {
+        for s in ["gemini", "gemini-cli", "Gemini"] {
+            assert_eq!(s.parse::<BackendKind>().unwrap(), BackendKind::Agy, "{s}");
+            assert_eq!(
+                <BackendKind as ValueEnum>::from_str(s, true).unwrap(),
+                BackendKind::Agy,
+                "clap {s}"
+            );
+        }
+        let k: BackendKind = serde_json::from_str("\"gemini\"").unwrap();
+        assert_eq!(k, BackendKind::Agy);
+        let k: BackendKind = serde_json::from_str("\"gemini-cli\"").unwrap();
+        assert_eq!(k, BackendKind::Agy);
+    }
 
     #[test]
     fn fallback_chain_deduplicates_preserving_primary_first() {

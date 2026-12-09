@@ -617,16 +617,29 @@ Check authentication and authorization carefully.
     }
 
     #[test]
+    fn legacy_gemini_backend_in_role_parses_as_agy() {
+        let content = "---
+name: legacy
+backend: gemini
+---
+Do things.
+";
+        let parsed = parse_markdown_role(Path::new("legacy.md"), content, BackendKind::Codex);
+        assert!(parsed.explicit_backend);
+        assert_eq!(parsed.role.backend, BackendKind::Agy);
+    }
+
+    #[test]
     fn parses_plain_markdown_without_frontmatter() {
         let content = "# Bug Hunter\n\nFind edge cases and root causes quickly.\n";
         let parsed = parse_markdown_role(
             Path::new("C:\\agents\\Bug Hunter.md"),
             content,
-            BackendKind::Gemini,
+            BackendKind::Codex,
         );
         assert_eq!(parsed.name, "bug-hunter");
         assert!(!parsed.explicit_backend);
-        assert_eq!(parsed.role.backend, BackendKind::Gemini);
+        assert_eq!(parsed.role.backend, BackendKind::Codex);
         assert_eq!(
             parsed.role.description.as_deref(),
             Some("Find edge cases and root causes quickly.")

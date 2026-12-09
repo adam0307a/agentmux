@@ -10,7 +10,6 @@ pub mod claude;
 pub mod codex;
 pub mod copilot;
 pub mod deepseek;
-pub mod gemini;
 pub mod kilo;
 pub mod kiro;
 pub mod display;
@@ -191,7 +190,6 @@ async fn fetch_provider(backend: BackendKind) -> Option<(&'static str, Result<Pr
     let (source, f): (&'static str, FetchFn) = match backend {
         BackendKind::Claude => (claude::SOURCE, claude::fetch),
         BackendKind::Codex => (codex::SOURCE, codex::fetch),
-        BackendKind::Gemini => (gemini::SOURCE, gemini::fetch),
         BackendKind::Copilot => (copilot::SOURCE, copilot::fetch),
         BackendKind::Kilo => (kilo::SOURCE, kilo::fetch),
         BackendKind::Deepseek => (deepseek::SOURCE, deepseek::fetch),
