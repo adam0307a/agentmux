@@ -7,6 +7,8 @@ pub mod store;
 pub mod time;
 pub mod claude;
 pub mod codex;
+pub mod copilot;
+pub mod gemini;
 
 use serde::Serialize;
 

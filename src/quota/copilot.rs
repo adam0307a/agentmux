@@ -1,0 +1,84 @@
+//! GitHub Copilot premium-request quota.
+
+use std::path::Path;
+
+use serde_json::Value;
+
+use super::time::parse_rfc3339;
+use super::{FetchError, ProviderData, QuotaWindow, creds, http};
+
+pub const SOURCE: &str = "copilot_internal/user";
+const URL: &str = "https://api.github.com/copilot_internal/user";
+
+pub fn parse(v: &Value, _now: i64) -> Result<ProviderData, FetchError> {
+    let snaps = v.get("quota_snapshots").filter(|s| s.is_object()).ok_or(FetchError::Unsupported)?;
+    let reset = v.get("quota_reset_date").and_then(Value::as_str).and_then(parse_rfc3339);
+    let mut windows = Vec::new();
+    let mut any_unlimited = false;
+    for (key, label) in [("premium_interactions", "premium"), ("chat", "chat")] {
+        let Some(s) = snaps.get(key).filter(|s| s.is_object()) else { continue };
+        if s.get("unlimited").and_then(Value::as_bool).unwrap_or(false) {
+            any_unlimited = true;
+            continue;
+        }
+        let Some(remaining) = s.get("percent_remaining").and_then(Value::as_f64) else { continue };
+        windows.push(QuotaWindow {
+            label: label.to_string(),
+            used_percent: Some((100.0 - remaining).clamp(0.0, 100.0)),
+            resets_at_unix: reset,
+        });
+    }
+    if windows.is_empty() && any_unlimited {
+        windows.push(QuotaWindow { label: "unlimited".to_string(), used_percent: Some(0.0), resets_at_unix: None });
+    }
+    if windows.is_empty() {
+        return Err(FetchError::Unsupported);
+    }
+    Ok(ProviderData { windows, ..Default::default() })
+}
+
+pub fn fetch(_home: &Path, now: i64) -> Result<ProviderData, FetchError> {
+    let token = creds::copilot_token(creds::real_env, creds::gh_auth_token)?;
+    let auth = format!("token {token}");
+    let v = http::get_json(
+        URL,
+        &[
+            ("Authorization", auth.as_str()),
+            ("Accept", "application/json"),
+            ("Editor-Version", "vscode/1.96.2"),
+            ("X-Github-Api-Version", "2025-04-01"),
+            ("User-Agent", "agentmux"),
+        ],
+    )?;
+    parse(&v, now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_premium_and_skips_unlimited_chat() {
+        let v = json!({
+            "quota_reset_date": "2027-01-01",
+            "quota_snapshots": {
+                "premium_interactions": {"entitlement": 300, "remaining": 90, "percent_remaining": 30.0, "unlimited": false},
+                "chat": {"unlimited": true},
+                "completions": {"unlimited": true}
+            }
+        });
+        let d = parse(&v, 0).unwrap();
+        assert_eq!(d.windows.len(), 1);
+        assert_eq!(d.windows[0].label, "premium");
+        assert_eq!(d.windows[0].used_percent, Some(70.0));
+        assert_eq!(d.windows[0].resets_at_unix, Some(1_798_761_600));
+    }
+
+    #[test]
+    fn all_unlimited_and_missing() {
+        let v = json!({"quota_snapshots": {"premium_interactions": {"unlimited": true}}});
+        assert_eq!(parse(&v, 0).unwrap().windows[0].label, "unlimited");
+        assert_eq!(parse(&json!({}), 0).unwrap_err(), FetchError::Unsupported);
+    }
+}
