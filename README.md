@@ -9,7 +9,7 @@ Download one ~2 MB Rust binary, run `agentmux tui`, and orchestrate **7 coding C
 
 ### Philosophy: Why `agentmux` Is Not Another Coding Agent
 
-- **Don't replace your agents — multiplex them:** Claude Code, Codex, OpenCode, Kilo, Gemini CLI, Cline, and DeepSeek Harness already excel on their own. `agentmux` is the ~2 MB Rust control plane *above* them — zero vendor lock-in, using the CLIs and subscriptions you already have.
+- **Don't replace your agents — multiplex them:** Claude Code, Codex, OpenCode, Kilo, Gemini CLI, Cline, and DeepSeek Harness already excel on their own.  `agentmux` is the ~2 MB Rust control plane *above* them — zero vendor lock-in, using the CLIs and subscriptions you already have.
 - **Shared memory across IDEs and CLIs:** Pull live **Antigravity**, **Claude Code**, or **Codex** sessions straight from local disk with `Ctrl+G` (**0 IDE credits**, automatic `[REDACTED]` secret scrubbing), and use persistent `[MUX]` cross-CLI threads so you can start on one CLI/model and continue on another without losing context.
 - **Spend premium credits on thinking, not boilerplate:** Keep your Manager IDE focused on architecture and hard debugging while free/low-cost CLIs handle Q&A, reviews, docs, tests, and scoped edits — with automatic fallback chains when free tiers hit rate limits.
 - **Safe by default, zero config to start:** Run edits inside isolated `git worktree` sandboxes and review diffs with `F6` (`a` Apply / `x` Discard) before touching your working tree. **MCP (`agentmux serve`) is 100% optional** — start immediately with `agentmux tui` or `agentmux run`.
