@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -81,13 +82,37 @@ pub fn copilot_token(
 }
 
 pub fn gh_auth_token() -> Option<String> {
-    let out = Command::new("gh")
-        .args(["auth", "token"])
+    let child = Command::new("gh")
+        .args(["auth", "token", "--hostname", "github.com"])
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    run_with_timeout(child, Duration::from_secs(5))
+}
+
+/// Collect stdout of a successful child; kill it and return `None` when it overruns `limit`.
+fn run_with_timeout(mut child: std::process::Child, limit: Duration) -> Option<String> {
+    use std::io::Read;
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let mut out = String::new();
+    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    Some(out)
 }
 
 pub fn deepseek_key(env: impl Fn(&str) -> Option<String>) -> Result<String, FetchError> {

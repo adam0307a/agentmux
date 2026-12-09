@@ -76,6 +76,7 @@ pub async fn run(cfg: AppConfig, startup_attach: Option<StartupAttach>) -> Resul
     });
 
     let (run_tx, mut run_rx) = mpsc::unbounded_channel::<RunEvent>();
+    crate::quota::enable_background_refresh();
     spawn_quota_forwarder(run_tx.clone());
     let mut app = App::new(cfg, run_tx);
     app.start_quota_refresh();

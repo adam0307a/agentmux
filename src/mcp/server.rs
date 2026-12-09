@@ -162,6 +162,7 @@ pub fn resolve_run_request(
 /// Run the newline-delimited JSON-RPC 2.0 MCP server over stdio.
 pub async fn serve_stdio(cfg: AppConfig) -> Result<()> {
     let cfg = Arc::new(cfg);
+    crate::quota::enable_background_refresh();
     tokio::spawn(async {
         let ready: Vec<BackendKind> = detect_all_backends()
             .into_iter()
