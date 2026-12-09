@@ -2,14 +2,14 @@
 
 **The orchestration & shared-memory layer above your coding CLIs — not another coding agent.**
 
-Download one ~2 MB Rust binary, run `agentmux tui`, and orchestrate **10 coding CLI agents** (**OpenCode**, **Kilo**, **Gemini CLI**, **Claude Code**, **Codex**, **Cline**, **DeepSeek Harness**, **GitHub Copilot CLI**, **Devin CLI**, and **Kiro CLI**) from a single terminal UI — with **no MCP or config files required**. Pull your current IDE chat locally with **`Ctrl+G`** (**0 IDE credits**, automatic secret redaction) and keep working without burning premium quota.
+Download one ~2 MB Rust binary, run `agentmux tui`, and orchestrate **11 coding CLI agents** (**OpenCode**, **Kilo**, **Gemini CLI**, **Claude Code**, **Codex**, **Cline**, **DeepSeek Harness**, **GitHub Copilot CLI**, **Devin CLI**, **Kiro CLI**, and **Antigravity CLI**) from a single terminal UI — with **no MCP or config files required**. Pull your current IDE chat locally with **`Ctrl+G`** (**0 IDE credits**, automatic secret redaction) and keep working without burning premium quota.
 
 ![agentmux TUI — Cyberpunk Obsidian theme with 7 auto-detected CLIs](docs/media/tui-cyberpunk.jpg)
 *`agentmux tui` (`Cyberpunk Obsidian` theme — press `F7` or `Ctrl+T` to cycle 6 built-in themes).*
 
 ### Philosophy: Why `agentmux` Is Not Another Coding Agent
 
-- **Don't replace your agents — multiplex them:** Claude Code, Codex, OpenCode, Kilo, Gemini CLI, Cline, DeepSeek Harness, GitHub Copilot CLI, Devin CLI, and Kiro CLI already excel on their own. `agentmux` is the ~2 MB Rust control plane *above* them — zero vendor lock-in, using the CLIs and subscriptions you already have.
+- **Don't replace your agents — multiplex them:** Claude Code, Codex, OpenCode, Kilo, Gemini CLI, Cline, DeepSeek Harness, GitHub Copilot CLI, Devin CLI, Kiro CLI, and Antigravity CLI already excel on their own. `agentmux` is the ~2 MB Rust control plane *above* them — zero vendor lock-in, using the CLIs and subscriptions you already have.
 - **Shared memory across IDEs and CLIs:** Pull live **Antigravity**, **Claude Code**, or **Codex** sessions straight from local disk with `Ctrl+G` (**0 IDE credits**, automatic `[REDACTED]` secret scrubbing), and use persistent `[MUX]` cross-CLI threads so you can start on one CLI/model and continue on another without losing context.
 - **Spend premium credits on thinking, not boilerplate:** Keep your Manager IDE focused on architecture and hard debugging while free/low-cost CLIs handle Q&A, reviews, docs, tests, and scoped edits — with automatic fallback chains when free tiers hit rate limits.
 - **Safe by default, zero config to start:** Run edits inside isolated `git worktree` sandboxes and review diffs with `F6` (`a` Apply / `x` Discard) before touching your working tree. **MCP (`agentmux serve`) is 100% optional** — start immediately with `agentmux tui` or `agentmux run`.
@@ -54,7 +54,7 @@ cargo build --release
 
 That's it — **no JSON config, no TOML file, no MCP setup needed.** `agentmux` auto-detects every coding CLI installed on your machine and lets you start immediately:
 
-- **Free / low-cost Q&A & coding tasks:** Pick any installed CLI (including free-tier models via **OpenCode**, **Kilo**, **Cline**, **DeepSeek Harness**, **Gemini CLI**, **GitHub Copilot CLI**, **Devin CLI**, or **Kiro CLI**), leave `Model` blank to use its automatic default, type a prompt, and press `Enter`.
+- **Free / low-cost Q&A & coding tasks:** Pick any installed CLI (including free-tier models via **OpenCode**, **Kilo**, **Cline**, **DeepSeek Harness**, **Gemini CLI**, **GitHub Copilot CLI**, **Devin CLI**, **Kiro CLI**, or **Antigravity CLI**), leave `Model` blank to use its automatic default, type a prompt, and press `Enter`.
 - **Continue your IDE chat with 0 credits (`Ctrl+G`):** Attach your recent **Antigravity**, **Claude Code**, or **Codex** session directly from local disk — no LLM calls, automatic API-key redaction (`[REDACTED]`), toggleable `Chat only` vs `Full trace` preview — then ask follow-up questions or delegate edits to cheaper/free workers.
 - **Attach files & screenshots effortlessly:** Type `@` inside `Prompt` or `Files` for fuzzy file/image autocomplete, drag-and-drop paths, or press `Alt+V` / `Ctrl+V` to paste a clipboard screenshot (`Win+Shift+S`).
 - **One-shot CLI without even opening the TUI:**
@@ -87,7 +87,7 @@ Top-tier AI IDEs like **Antigravity**, **Claude Desktop**, **Claude Code**, **Co
 - **Automatic fallback chains:** Configure `fallback = ["kilo", "cline", "deepseek"]` in `agentmux.toml` (or `--fallback kilo,cline`) so if a free-tier model hits a rate limit or fails, `agentmux` automatically retries on the next installed CLI with zero interruption.
 - **Agent Pipelines (`agentmux chain` / `Chain` field / `run_chain`):** Feed the output (and `git worktree` diff) of Agent A directly into Agent B using shorthand (`deepseek->opencode:safe-edit->claude`), reusable `[[pipelines.<name>.steps]]` in `agentmux.toml` with `{{input}}`, `{{prev}}`, `{{prev_diff}}`, `{{step.N}}`, `{{steps.<name>}}`, the TUI `Chain` row, or MCP `run_chain`.
 - **Built-in `agentmux` Skill Installer (`agentmux skill` / `F1` → `s`):** Ships an embedded [skills/agentmux/SKILL.md](skills/agentmux/SKILL.md) teaching any host agent (Antigravity, Claude Code, Codex, OpenCode, Kilo, Gemini CLI, Cline, DeepSeek) when and how to orchestrate workers and pipelines — installable in one keypress inside the TUI or via `agentmux skill install --all`.
-- **10 CLI backends in one ~2 MB Rust binary:** Route tasks to `opencode`, `kilo`, `gemini`, `claude`, `codex`, `cline`, `deepseek` (`dsh`), `copilot` (GitHub Copilot CLI), `devin` (Devin CLI), or `kiro` (Kiro CLI, `kiro-cli`); Devin and Kiro are also found in their default install folders under `%LOCALAPPDATA%` when not on `PATH` with zero Node/Python wrapper overhead.
+- **11 CLI backends in one ~2 MB Rust binary:** Route tasks to `opencode`, `kilo`, `gemini`, `claude`, `codex`, `cline`, `deepseek` (`dsh`), `copilot` (GitHub Copilot CLI), `devin` (Devin CLI), `kiro` (Kiro CLI, `kiro-cli`), or `agy` (Antigravity CLI, which replaces Gemini CLI sign-in for individual Google accounts; `gemini` still works with an API key or Vertex AI); Devin, Kiro and Antigravity are also found in their default install folders under `%LOCALAPPDATA%` when not on `PATH` with zero Node/Python wrapper overhead.
 - **Pure-Rust `ratatui` TUI (~5–15 MB RAM):** Backends status, built-in role templates (`qa`, `reviewer`, `investigator`, `implementer`, `security-auditor`, `test-writer`, `architect`, `refactorer`, `doc-writer`), `.md` role import, live JSON activity stream, and session history — works over SSH on Windows, macOS, and Linux.
 - **Windows-first reliability:** Unwraps npm/Desktop `.cmd` shims directly to native executables or `node.exe <script>` without spawning `cmd.exe`, closes `stdin = null` to prevent pipe deadlocks, kills full process trees on timeout/cancel, and isolates OpenCode state per run to avoid desktop DB locks.
 
@@ -132,7 +132,7 @@ Top-tier AI IDEs like **Antigravity**, **Claude Desktop**, **Claude Code**, **Co
 | `agentmux chain --steps "deepseek->opencode:safe-edit" "<prompt>"` | Sequential output → input multi-agent pipeline (`--pipeline <name>`, `-s <step>`, `--worktree`, `--verify "<cmd>"`, `--list`) |
 | `agentmux parallel -b gemini,codex,opencode "<prompt>"` | Same prompt on several backends/roles at once (`-a <role>`, `--worktree`, `--verify "<cmd>"`, `--max-concurrency N`) |
 | `agentmux skill [status\|install --all\|remove\|print]` | Install or manage the built-in `agentmux` skill across detected CLI & IDE skill folders |
-| `agentmux doctor [--json]` | Detect installed CLI backends (`opencode`, `kilo`, `gemini`, `claude`, `codex`, `cline`, `deepseek`, `copilot`, `devin`, `kiro`) |
+| `agentmux doctor [--json]` | Detect installed CLI backends (`opencode`, `kilo`, `gemini`, `claude`, `codex`, `cline`, `deepseek`, `copilot`, `devin`, `kiro`, `agy`) |
 | `agentmux sessions [ide] [--json]` | List recent local IDE sessions with short IDs and titles |
 | `agentmux list [--json]` | List configured roles (if using `agentmux.toml`) |
 | `agentmux serve` *(optional)* | Run as an MCP stdio server for Manager IDE integration |

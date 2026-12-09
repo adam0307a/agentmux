@@ -1,6 +1,6 @@
 ---
 name: agentmux
-description: Delegate work to external coding CLI subagents (OpenCode, Kilo, Gemini CLI, Claude Code, Codex, Cline, DeepSeek Harness, GitHub Copilot CLI, Devin CLI, Kiro CLI), run them in parallel or in the background, and chain output->input pipelines via agentmux. Use for a second opinion or review from one or several other model families, parallel or isolated git worktree edits checked by a test command, codebase exploration, tests, docs, multi-agent chains (investigate -> implement -> review), offloading well-scoped work to free or cheaper models, or checking which backends, roles and pipelines are installed.
+description: Delegate work to external coding CLI subagents (OpenCode, Kilo, Gemini CLI, Claude Code, Codex, Cline, DeepSeek Harness, GitHub Copilot CLI, Devin CLI, Kiro CLI, Antigravity CLI), run them in parallel or in the background, and chain output->input pipelines via agentmux. Use for a second opinion or review from one or several other model families, parallel or isolated git worktree edits checked by a test command, codebase exploration, tests, docs, multi-agent chains (investigate -> implement -> review), offloading well-scoped work to free or cheaper models, or checking which backends, roles and pipelines are installed.
 ---
 
 # agentmux — Multi-Agent Orchestration & Shared Memory
@@ -35,7 +35,7 @@ Rough guidance only — the user's own accounts, plans and `agentmux.toml` roles
 
 | Need | Good first pick | Why |
 |------|-----------------|-----|
-| Bulk exploration, cheap first pass | `opencode`, `kilo`, `cline`, `deepseek`, `copilot`, `devin`, `kiro` | Often run on free or low-cost models (`copilot`, `devin` and `kiro` use the signed-in account's plan; `devin` is fast for small tasks); pair with `fallback` |
+| Bulk exploration, cheap first pass | `opencode`, `kilo`, `cline`, `deepseek`, `copilot`, `devin`, `kiro`, `agy` | Often run on free or low-cost models (`copilot`, `devin`, `kiro` and `agy` use the signed-in account's plan; `devin` is fast for small tasks); pair with `fallback` |
 | Large-context reading across many files | `gemini` | Long context window |
 | Careful implementation or final review | `claude`, `codex` | Stronger reasoning, usually paid |
 | Second opinion on your own work | Any backend from a *different* model family than yours | Catches blind spots you share with yourself |
