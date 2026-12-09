@@ -284,8 +284,10 @@ mod tests {
 
     #[test]
     fn balance_is_informational() {
-        let mut d = ProviderData::default();
-        d.balance = Some(Balance { amount: 0.0, currency: "USD".into() });
+        let mut d = ProviderData {
+            balance: Some(Balance { amount: 0.0, currency: "USD".into() }),
+            ..Default::default()
+        };
         assert_eq!(compute_level(&d), QuotaLevel::Low);
         d.balance = Some(Balance { amount: 4.2, currency: "USD".into() });
         assert_eq!(compute_level(&d), QuotaLevel::Ok);
