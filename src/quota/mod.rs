@@ -1,11 +1,21 @@
 //! Per-backend quota visibility.
 //! Design: docs/superpowers/specs/2026-12-09-agent-quota-design.md
 
+pub mod store;
 pub mod time;
 
 use serde::Serialize;
 
 pub use time::now_unix;
+
+pub use store::STORE;
+
+use crate::backends::BackendKind;
+
+/// The executable name a user would run to re-login (`claude`, `kiro-cli`, ...).
+pub fn cli_name(backend: BackendKind) -> &'static str {
+    backend.binary_candidates().first().copied().unwrap_or("cli")
+}
 
 /// Traffic-light level for one backend's quota.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
