@@ -1,7 +1,8 @@
 # Per-backend quota visibility — design
 
 Date: 2026-12-09
-Status: approved (brainstorming), pending implementation plan
+Status: approved (brainstorming). Revision 2 adds findings from planning research
+(see "Revision 2 changes" at the end).
 
 ## Goal
 
@@ -25,18 +26,14 @@ own row into `Unknown`.
 
 | Backend | Source | Credential | Shows |
 |---|---|---|---|
-| claude | `GET https://api.anthropic.com/api/oauth/usage`, header `anthropic-beta: oauth-2025-04-20` | `~/.claude/.credentials.json` → `claudeAiOauth.accessToken` | `five_hour`, `seven_day` (+ optional `seven_day_opus`/`seven_day_sonnet`) utilization 0–100 and `resets_at` |
-| codex | `GET https://chatgpt.com/backend-api/wham/usage`, `ChatGPT-Account-ID` header | `~/.codex/auth.json` → `tokens` | `primary_window` (5h) and `secondary_window` (weekly) `used_percent`, `reset_at` |
-| gemini | `POST https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota` (body carries the Code Assist project id) | `~/.gemini/oauth_creds.json` | daily request quota per model |
-| copilot | `GET https://api.github.com/copilot_internal/user` | Copilot CLI GitHub token (`~/.copilot/config.json`) | `quota_snapshots.premium_interactions` percent remaining. The API gives no reset date |
-| kilo | `GET /api/profile/balance` on the Kilo API host (host taken from the Kilo CLI source during implementation) | `~/.local/share/kilo/auth.json` | USD balance |
-| deepseek | `GET https://api.deepseek.com/user/balance` (official) | DeepSeek API key used by `dsh` | balance per currency, `is_available` |
-| kiro | CLI probe: `kiro-cli chat --no-interactive "/usage"` | none (CLI uses its own login) | monthly credits used / remaining |
-| devin | CLI probe: `devin` `/usage` | none | ACU summary |
-| opencode, cline | no own quota. Local counter only | none | runs today, last rate-limit hit |
-
-The exact credential field paths are confirmed during implementation against the
-real files on disk. The table records the intent.
+| claude | `GET https://api.anthropic.com/api/oauth/usage`, header `anthropic-beta: oauth-2025-04-20` | `~/.claude/.credentials.json` → `claudeAiOauth.accessToken` (`expiresAt` ms) | `five_hour`, `seven_day` (+ optional `seven_day_opus`/`seven_day_sonnet`) `utilization` 0–100 and `resets_at` |
+| codex | `GET https://chatgpt.com/backend-api/wham/usage`, header `chatgpt-account-id` | `~/.codex/auth.json` → `tokens.access_token`, `tokens.account_id` | `rate_limit.primary_window` / `secondary_window`: `used_percent`, `reset_at` (unix) or `reset_after_seconds`, `limit_window_seconds` |
+| gemini | `POST https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist` → `cloudaicompanionProject`, then `POST …/v1internal:retrieveUserQuota` with `{"project": id}` | `~/.gemini/oauth_creds.json` → `access_token` (`expiry_date` ms) | `buckets[]`: `modelId`, `remainingFraction`, `resetTime`, one window per model |
+| copilot | `GET https://api.github.com/copilot_internal/user` | env `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`, else `gh auth token` | `quota_snapshots.premium_interactions` / `chat` `percent_remaining`, `unlimited`. Top-level `quota_reset_date` when present |
+| kilo | `GET https://api.kilo.ai/api/profile/balance` (`KILO_API_URL` overrides the host) | `~/.local/share/kilo/auth.json` → `kilo.access` (`kilo.expires`) | `balance` (USD), informational |
+| deepseek | `GET https://api.deepseek.com/user/balance` (official) | env `DEEPSEEK_API_KEY` | `balance_infos[0].total_balance` + `currency`, informational |
+| kiro | CLI probe: `kiro-cli chat --no-interactive /usage` | none (CLI uses its own login) | `Credits (0.59 of 50 covered in plan), 1.2%` and `resets on 2027-01-01` |
+| devin, opencode, cline | no quota API. Local counter only | none | runs today, rate-limit mark |
 
 ## Architecture
 
@@ -44,25 +41,26 @@ New module `src/quota/`:
 
 ```
 quota/
-  mod.rs        QuotaStatus, QuotaWindow, QuotaLevel, QuotaSource
-                fetch(backend) -> QuotaStatus
-                cache (process lifetime, in memory only)
-                mark_exhausted(backend, reset_at: Option<SystemTime>)  // no chrono dep
-                record_run(backend)              // local counter
-  claude.rs codex.rs gemini.rs copilot.rs kilo.rs deepseek.rs   // HTTP providers
-  cli_probe.rs  // kiro, devin: run CLI, parse text
-  local.rs      // opencode, cline, and fallback counter for everyone
+  mod.rs        types, level rules, FetchError, refresh(), refresh_many(), after_run(),
+                looks_rate_limited(), exhausted_hint()
+  time.rs       unix time helpers, RFC 3339 parse/format, "2h14m" formatting (no chrono)
+  store.rs      in-memory cache, local run counter, rate-limit marks, broadcast channel
+  http.rs       ureq GET/POST JSON helpers, 5 s timeout, status → FetchError
+  creds.rs      read each CLI's credential, never logged
+  display.rs    table cell text and detail-panel rows, shared by TUI and doctor
+  claude.rs codex.rs gemini.rs copilot.rs kilo.rs deepseek.rs   HTTP providers
+  kiro.rs       CLI probe provider
 ```
 
 ### Types
 
 ```rust
-pub enum QuotaLevel { Ok, Low, Exhausted, Unknown }
+pub enum QuotaLevel { Ok, Low, Exhausted, Unknown }      // serialized lowercase
 
 pub struct QuotaWindow {
-    pub label: String,              // "5h", "7d", "monthly", "premium"
+    pub label: String,              // "5h", "7d", "monthly", "premium", model id
     pub used_percent: Option<f64>,  // 0..=100
-    pub resets_at: Option<String>,  // RFC 3339
+    pub resets_at_unix: Option<i64>,// serialized as "resets_at": RFC 3339 string
 }
 
 pub struct QuotaStatus {
@@ -70,8 +68,8 @@ pub struct QuotaStatus {
     pub windows: Vec<QuotaWindow>,
     pub balance: Option<Balance>,   // { amount: f64, currency: String }
     pub runs_today: u32,            // local counter, always present
-    pub source: String,             // "oauth/usage", "wham/usage", "/usage", "local", ...
-    pub fetched_at: Option<String>,
+    pub source: String,             // "oauth/usage", "wham/usage", "kiro-cli /usage", "local", ...
+    pub fetched_at: Option<i64>,    // serialized as RFC 3339 string
     pub stale: bool,                // value is from cache after a failed refresh
     pub error: Option<String>,      // short human reason, never raw response
 }
@@ -81,42 +79,54 @@ pub struct QuotaStatus {
 
 ### Level rules
 
-- `Exhausted`: any window at `used_percent >= 100`, balance `<= 0`, DeepSeek
-  `is_available == false`, or a rate-limit mark that is still active.
-- `Low`: highest window `>= 80`.
-- `Ok`: data present, below 80.
+- `Exhausted`: any window at `used_percent >= 100` (for per-model buckets such as
+  Gemini: **every** window at 100), the provider's `limit_reached` flag, or an active
+  rate-limit mark.
+- `Low`: highest window `>= 80`, or a balance `<= 0`.
+- `Ok`: data present, below 80, or a positive balance.
 - `Unknown`: no data (no login, error, unsupported). **Never blocks a run.**
+- A balance never makes a backend `Exhausted` on its own, because Kilo and DeepSeek
+  can still run free models or other providers' keys with a zero balance. A real
+  "insufficient balance" failure is caught by the rate-limit mark instead.
 
 ### HTTP client
 
-`ureq` with rustls and only the default TLS features, called inside
+`ureq` 3 with rustls and the `json` feature only, called inside
 `tokio::task::spawn_blocking`. Timeout: 5 s per request. The binary size increase is
 measured and reported after implementation.
 
 ## Refresh model (event-driven, no polling)
 
-1. **Startup** (TUI): one `tokio::spawn` per backend fetches quota in the background.
-   Startup does not wait for it.
+1. **Startup** (TUI and `agentmux serve`): one background fetch per installed
+   backend. Startup does not wait for it.
 2. **After a run**: when a backend run finishes, refresh that backend only.
-   Hooked after `execute_single_backend` returns, so single runs, parallel runs and
-   pipelines are all covered.
-3. **Rate-limit detection**: if the run's stderr matches `429`, `rate limit`,
-   `rate_limit`, or `quota exceeded` (case-insensitive), call `mark_exhausted` first.
-   If the reset time is unknown it defaults to now + 15 min. The next successful fetch
-   clears the mark.
-4. **Manual**: the existing Backends-tab `r` key (re-detect) also refreshes all quotas.
-   No new key.
+   Hooked right after `execute_single_backend` returns, so single runs, parallel runs
+   and pipelines are all covered.
+3. **Rate-limit detection**: if a failed run's stderr or error text matches `429`,
+   `rate limit`, `rate_limit`, `ratelimit`, `too many requests`, `quota exceeded`,
+   `usage limit`, `insufficient balance`, `insufficient_quota`, `payment required` or
+   `credit balance is too low` (case-insensitive), mark the backend exhausted first.
+   The mark lasts 15 min. A fetch does not clear it. It expires on its own, or the
+   user clears it with the Backends-tab `r` key.
+4. **Manual**: the existing Backends-tab `r` key (re-detect) clears marks and
+   refreshes all quotas. No new key.
+5. **MCP**: `list_backends` refreshes installed backends whose cached value is older
+   than 60 s before answering.
 
 ## Fallback integration
 
 In `execute_backend` ([src/backends/mod.rs](../../../src/backends/mod.rs)), before each
 candidate, the primary included:
 
-- If cached level is `Exhausted`, skip it and emit
-  `[quota] <backend> exhausted (resets HH:MM) → <next>` on the event stream.
-- If every candidate is skipped, return an error listing each backend with its reset
+- If the cached level is `Exhausted`, skip it and emit
+  `[quota] <backend> exhausted (resets in 2h14m) — skipping` on the event stream.
+- If no candidate ran, return an error listing each skipped backend with its reset
   time. No backend process is spawned.
 - `Unknown`, `Low` and `Ok` run normally.
+
+The cache is per process, so a one-shot `agentmux run` only skips backends it has
+seen fail in the same process. The long-lived TUI and MCP server get the full
+benefit.
 
 ## Surfaces
 
@@ -128,27 +138,29 @@ doctor, MCP and TUI share one shape.
 The Backends table gets a `QUOTA` column between STATUS and RESOLUTION:
 
 ```
-  BACKEND    STATUS   QUOTA               RESOLUTION   COMMAND
- ● claude     ready    ▰▰▰▱▱ 62%  2h14m    Path         claude
- ● codex      ready    ▰▰▰▰▰ 100% 41m      Path         codex
- ● deepseek   ready    $4.20               Path         dsh
- ● opencode   ready    12 runs today       Path         opencode
- ● kiro       ready    ?                   Path         kiro-cli
+  BACKEND    STATUS   QUOTA                 RESOLUTION   COMMAND
+ ● claude     ready    ▰▰▰▱▱ 62% 2h14m       Path         claude
+ ● codex      ready    ▰▰▰▰▰ 100% 41m        Path         codex
+ ● deepseek   ready    $4.20                 Path         dsh
+ ● opencode   ready    12 runs today         Path         opencode
+ ● kiro       ready    ?                     Path         kiro-cli
 ```
 
 - The cell shows the most-used window. Balance-based backends show the amount, and
-  local-only backends show the counter.
+  local-only backends show the counter. While the first fetch is pending the cell
+  shows `…`.
 - Colors come from the theme (`ok`, `warn`, `err`, `dim`), so all 12 themes work.
-- The Detail panel lists every window with its reset time, plus the source, "updated
-  N s ago", `(stale)` and the error reason.
+- The Detail panel lists every window with its reset time, plus the balance, runs
+  today, source, "updated N s ago", `(stale)` and the error reason.
 - The logo hero line gets `· N limited` next to "CLIs ready", shown only when N > 0.
 - Data reaches the TUI through a new `RunEvent::QuotaUpdated(BackendKind, QuotaStatus)`
-  on the existing `run_tx` channel.
+  on the existing `run_tx` channel. A forwarder task relays the store's broadcast
+  channel into it.
 
 ### CLI
 
-- The `agentmux doctor` table gets a `QUOTA` column. Fetches run in parallel, and the
-  total wait is capped at 5 s.
+- The `agentmux doctor` table gets a `QUOTA` column. Fetches run in parallel. Each
+  has its own timeout (5 s HTTP, 10 s CLI probe), so doctor waits at most about 10 s.
 - `doctor --json` includes the `quota` object per backend.
 - `doctor --no-quota` skips all network calls and keeps the old fast behavior.
 
@@ -160,40 +172,63 @@ The Backends table gets a `QUOTA` column between STATUS and RESOLUTION:
              "runs_today": 3, "source": "wham/usage",
              "fetched_at": "...", "stale": false, "error": null }
   ```
-- The tool description gains: "Avoid backends whose quota.level is `exhausted`."
+- The tool description gains: "Each entry has a `quota` object; avoid backends
+  whose quota.level is \"exhausted\"."
 
 ## Error handling
 
 | Case | Result |
 |---|---|
 | Credential file missing or field absent | `Unknown`, "not logged in", no network call |
-| HTTP 401/403 | `Unknown`, "token expired, run `<cli>` once". No refresh attempted |
+| Token past its expiry, or HTTP 401/403 | `Unknown`, "token expired, run `<cli>` once". No refresh attempted |
 | Timeout / network down | `Unknown`. If a cached value exists it is shown with `stale = true` |
 | Unexpected JSON | `Unknown`, "format changed". Raw body is never logged |
+| Provider returns no quota data (e.g. enterprise plan, API-key login) | `Unknown`, "no quota data available" |
 | CLI probe unparsable | `Unknown`. Probe timeout 10 s, then the process is killed |
-| Rate-limit text in stderr | `Exhausted` until reset (default +15 min) |
-| All chain candidates exhausted | error with per-backend reset times, nothing spawned |
+| Rate-limit text in a failed run | `Exhausted` for 15 min |
+| No chain candidate could run | error with per-backend reset times, nothing spawned |
 
 ### Security rules
 
 - Credentials are read into memory only for the request and never stored in
-  `QuotaStatus`, logs, errors, JSON or TUI.
+  `QuotaStatus`, logs, errors, JSON or TUI. Credential structs do not derive `Debug`.
 - Each credential is only sent to its own provider's host.
 - The quota cache is in memory and never written to disk.
 
 ## Testing
 
-No test performs network calls.
+No test performs network calls. `quota::refresh` returns local data under
+`cfg!(test)`.
 
-- **Parser tests**: recorded sample payloads per provider (claude, codex, gemini,
-  copilot, kilo, deepseek JSON, plus kiro and devin `/usage` text). Includes malformed
-  and missing-field variants.
+- **Parser tests**: sample payloads per provider (claude, codex, gemini, copilot,
+  kilo, deepseek JSON, plus kiro `/usage` text). Includes malformed and missing-field
+  variants.
 - **Level tests**: 0, 79, 80 and 100 percent give Ok, Ok, Low and Exhausted. Balance
-  `<= 0` gives Exhausted. An expired rate-limit mark gives the fetched level.
-- **Fallback tests**: primary exhausted means the secondary is called and a `[quota]`
-  event is emitted. All exhausted means an error and no spawn. Unknown is not skipped.
-- **Rate-limit detection test**: stderr samples trigger `mark_exhausted`.
-- **Leak test**: serializing a `QuotaStatus` built from a fixture with a known token
-  string must not contain that string.
+  `<= 0` gives Low. Gemini-style buckets are exhausted only when all are at 100.
+- **Store tests**: run counter and day rollover, mark expiry, stale-on-error, mark
+  survives a successful fetch, broadcast delivery.
+- **Fallback tests**: `exhausted_hint`, failure-text extraction and the
+  no-candidate error message.
+- **Rate-limit detection test**: stderr samples are recognised.
+- **Leak test**: serializing a `QuotaStatus` built after reading a fixture credential
+  must not contain the credential string.
 - **Manual end-to-end**: run `agentmux doctor` on the developer machine and check
   every installed backend's real output.
+
+## Revision 2 changes
+
+Research during planning changed these points from revision 1:
+
+- **devin**: the CLI has no non-interactive usage command. `devin -p "/usage"` could
+  be sent to the model and cost ACUs, so devin is local-counter only.
+- **Balances are informational**: a zero balance shows yellow (`Low`) and never
+  causes a skip. Kilo and DeepSeek can run free models with a zero balance.
+  Insufficient-balance errors are caught by the rate-limit mark.
+- **Rate-limit mark**: lasts 15 min and is not cleared by a fetch, because a
+  provider can report spare quota while the CLI is still blocked. `r` clears it.
+- **Doctor wait**: per-fetch timeouts instead of a 5 s total, so the 10 s kiro probe
+  can finish.
+- **Credentials**: copilot uses env tokens or `gh auth token`, deepseek uses
+  `DEEPSEEK_API_KEY`, kilo host is `api.kilo.ai`.
+- **MCP**: `serve` prefetches at startup, and `list_backends` refreshes values
+  older than 60 s.
