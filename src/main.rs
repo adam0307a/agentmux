@@ -65,6 +65,9 @@ enum Commands {
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
+        /// Skip quota lookups (no network calls)
+        #[arg(long)]
+        no_quota: bool,
     },
     /// List configured agent roles
     List {
@@ -293,17 +296,28 @@ async fn main() -> Result<()> {
             let cfg = AppConfig::load(config.as_deref())?;
             serve_stdio(cfg).await?;
         }
-        Some(Commands::Doctor { json: as_json }) => {
-            let backends = detect_all_backends();
+        Some(Commands::Doctor { json: as_json, no_quota }) => {
+            let mut backends = detect_all_backends();
+            if !no_quota {
+                let ready: Vec<BackendKind> =
+                    backends.iter().filter(|b| b.available).map(|b| b.backend).collect();
+                crate::quota::refresh_many(&ready).await;
+                let now = crate::quota::now_unix();
+                for b in &mut backends {
+                    b.quota = crate::quota::STORE.current(b.backend, now);
+                }
+            }
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&json!({ "backends": backends }))?);
             } else {
+                let now = crate::quota::now_unix();
                 println!(
-                    "{:<10} {:<10} {:<24} COMMAND",
-                    "BACKEND", "STATUS", "RESOLUTION"
+                    "{:<10} {:<10} {:<22} {:<24} COMMAND",
+                    "BACKEND", "STATUS", "QUOTA", "RESOLUTION"
                 );
                 for b in backends {
                     let status = if b.available { "ready" } else { "missing" };
+                    let quota = crate::quota::display::doctor_cell(b.quota.as_ref(), now);
                     let res = b
                         .resolution_kind
                         .map(|r| format!("{r:?}"))
@@ -313,7 +327,7 @@ async fn main() -> Result<()> {
                         (Some(p), false) => format!("{p} {}", b.prefix_args.join(" ")),
                         (None, _) => "-".to_string(),
                     };
-                    println!("{:<10} {:<10} {:<24} {}", b.backend, status, res, cmd);
+                    println!("{:<10} {:<10} {:<22} {:<24} {}", b.backend, status, quota, res, cmd);
                 }
             }
         }
