@@ -33,15 +33,34 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// Parse a non-empty string of ASCII digits only (rejects signs and whitespace).
+fn digits(s: &str) -> Option<i64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn days_in_month(y: i64, m: u32) -> u32 {
+    match m {
+        2 if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
 /// Parse `YYYY-MM-DD`, or `YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`, into unix seconds.
 pub fn parse_rfc3339(s: &str) -> Option<i64> {
     let s = s.trim();
     let date = s.get(0..10)?;
-    let mut parts = date.split('-');
-    let y: i64 = parts.next()?.parse().ok()?;
-    let m: u32 = parts.next()?.parse().ok()?;
-    let d: u32 = parts.next()?.parse().ok()?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    if date.get(4..5)? != "-" || date.get(7..8)? != "-" {
+        return None;
+    }
+    let y = digits(date.get(0..4)?)?;
+    let m = digits(date.get(5..7)?)? as u32;
+    let d = digits(date.get(8..10)?)? as u32;
+    if !(1..=12).contains(&m) || !(1..=days_in_month(y, m)).contains(&d) {
         return None;
     }
     let days = days_from_civil(y, m, d);
@@ -50,13 +69,22 @@ pub fn parse_rfc3339(s: &str) -> Option<i64> {
         return Some(days * 86_400);
     }
     let rest = rest.strip_prefix('T').or_else(|| rest.strip_prefix(' '))?;
-    let hh: i64 = rest.get(0..2)?.parse().ok()?;
-    let mm: i64 = rest.get(3..5)?.parse().ok()?;
-    let ss: i64 = rest.get(6..8)?.parse().ok()?;
+    if rest.get(2..3)? != ":" || rest.get(5..6)? != ":" {
+        return None;
+    }
+    let hh = digits(rest.get(0..2)?)?;
+    let mm = digits(rest.get(3..5)?)?;
+    let ss = digits(rest.get(6..8)?)?;
+    if hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
     let mut tail = rest.get(8..)?;
     if let Some(frac) = tail.strip_prefix('.') {
-        let digits = frac.find(|c: char| !c.is_ascii_digit()).unwrap_or(frac.len());
-        tail = &frac[digits..];
+        let n = frac.find(|c: char| !c.is_ascii_digit()).unwrap_or(frac.len());
+        if n == 0 {
+            return None;
+        }
+        tail = &frac[n..];
     }
     let offset = if tail.is_empty() || tail.eq_ignore_ascii_case("z") {
         0
@@ -66,8 +94,14 @@ pub fn parse_rfc3339(s: &str) -> Option<i64> {
             b'-' => -1,
             _ => return None,
         };
-        let oh: i64 = tail.get(1..3)?.parse().ok()?;
-        let om: i64 = tail.get(4..6)?.parse().ok()?;
+        if tail.len() != 6 || tail.get(3..4)? != ":" {
+            return None;
+        }
+        let oh = digits(tail.get(1..3)?)?;
+        let om = digits(tail.get(4..6)?)?;
+        if oh > 23 || om > 59 {
+            return None;
+        }
         sign * (oh * 3600 + om * 60)
     };
     Some(days * 86_400 + hh * 3600 + mm * 60 + ss - offset)
@@ -129,6 +163,40 @@ mod tests {
     fn formats_round_trip() {
         assert_eq!(format_rfc3339(JAN_22_0900), "2026-01-22T09:00:00Z");
         assert_eq!(parse_rfc3339(&format_rfc3339(JAN_22_0900)), Some(JAN_22_0900));
+    }
+
+    #[test]
+    fn rejects_impossible_dates_and_times() {
+        for s in [
+            "2026-02-31",
+            "2026-02-29",
+            "2026-01-22T24:00:00Z",
+            "2026-01-22T09:60:00Z",
+            "2026-01-22T09:00:61Z",
+            "2026-01-22T-1:00:00Z",
+            "+026-01-22",
+            "2026-01-22T09:00:00+24:00",
+            "2026-01-22T09:00:00+03:60",
+            "2026-01-22T09:00:00+0300",
+            "2026-01-22T09:00:00+03:00junk",
+            "2026-01-22T09:00:00.Z",
+        ] {
+            assert_eq!(parse_rfc3339(s), None, "expected None for {s:?}");
+        }
+        assert!(parse_rfc3339("2024-02-29").is_some());
+    }
+
+    #[test]
+    fn parses_negative_offset_and_space_separator() {
+        assert_eq!(parse_rfc3339("2026-01-22T04:00:00-05:00"), Some(JAN_22_0900));
+        assert_eq!(parse_rfc3339("2026-01-22 09:00:00Z"), Some(JAN_22_0900));
+    }
+
+    #[test]
+    fn round_trips_pre_1970() {
+        assert_eq!(format_rfc3339(-86_400), "1969-12-31T00:00:00Z");
+        assert_eq!(parse_rfc3339("1969-12-31T00:00:00Z"), Some(-86_400));
+        assert_eq!(format_rfc3339(0), "1970-01-01T00:00:00Z");
     }
 
     #[test]
