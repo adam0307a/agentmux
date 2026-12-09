@@ -15,6 +15,7 @@ pub fn parse(v: &Value, _now: i64) -> Result<ProviderData, FetchError> {
     let reset = v.get("quota_reset_date").and_then(Value::as_str).and_then(parse_rfc3339);
     let mut windows = Vec::new();
     let mut any_unlimited = false;
+    let mut soft_labels = Vec::new();
     for (key, label) in [("premium_interactions", "premium"), ("chat", "chat")] {
         let Some(s) = snaps.get(key).filter(|s| s.is_object()) else { continue };
         if s.get("unlimited").and_then(Value::as_bool).unwrap_or(false) {
@@ -26,6 +27,10 @@ pub fn parse(v: &Value, _now: i64) -> Result<ProviderData, FetchError> {
             continue;
         }
         let Some(remaining) = s.get("percent_remaining").and_then(Value::as_f64) else { continue };
+        // With overage permitted, hitting 100% bills extra instead of blocking.
+        if s.get("overage_permitted").and_then(Value::as_bool).unwrap_or(false) {
+            soft_labels.push(label.to_string());
+        }
         windows.push(QuotaWindow {
             label: label.to_string(),
             used_percent: Some((100.0 - remaining).clamp(0.0, 100.0)),
@@ -38,7 +43,7 @@ pub fn parse(v: &Value, _now: i64) -> Result<ProviderData, FetchError> {
     if windows.is_empty() {
         return Err(FetchError::Unsupported);
     }
-    Ok(ProviderData { windows, ..Default::default() })
+    Ok(ProviderData { windows, soft_labels, ..Default::default() })
 }
 
 pub fn fetch(_home: &Path, now: i64) -> Result<ProviderData, FetchError> {
@@ -94,6 +99,18 @@ mod tests {
         assert_eq!(d.windows.len(), 1);
         assert_eq!(d.windows[0].label, "chat");
         assert_eq!(d.windows[0].used_percent, Some(1.0));
+    }
+
+    #[test]
+    fn overage_permitted_cannot_exhaust() {
+        use crate::quota::{QuotaLevel, compute_level};
+        let mk = |overage: bool| {
+            json!({"quota_snapshots": {"premium_interactions": {
+                "entitlement": 300, "percent_remaining": 0.0, "unlimited": false, "overage_permitted": overage
+            }}})
+        };
+        assert_eq!(compute_level(&parse(&mk(true), 0).unwrap()), QuotaLevel::Low);
+        assert_eq!(compute_level(&parse(&mk(false), 0).unwrap()), QuotaLevel::Exhausted);
     }
 
     #[test]

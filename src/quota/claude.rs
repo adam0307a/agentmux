@@ -30,7 +30,15 @@ pub fn parse(v: &Value, _now: i64) -> Result<ProviderData, FetchError> {
         // Enterprise plans answer with no windows.
         return Err(FetchError::Unsupported);
     }
-    Ok(ProviderData { windows, ..Default::default() })
+    // Only the 5h and 7d windows can block the backend; per-model windows are capped at Low,
+    // and so is everything when extra usage (paid overage) is enabled.
+    let extra = v.pointer("/extra_usage/is_enabled").and_then(Value::as_bool).unwrap_or(false);
+    let soft_labels = windows
+        .iter()
+        .filter(|w| extra || !matches!(w.label.as_str(), "5h" | "7d"))
+        .map(|w| w.label.clone())
+        .collect();
+    Ok(ProviderData { windows, soft_labels, ..Default::default() })
 }
 
 pub fn fetch(home: &Path, now: i64) -> Result<ProviderData, FetchError> {
@@ -67,6 +75,24 @@ mod tests {
         assert_eq!(d.windows[0].used_percent, Some(8.0));
         assert_eq!(d.windows[0].resets_at_unix, Some(1_769_072_400));
         assert_eq!(d.windows[1].used_percent, Some(77.0));
+    }
+
+    #[test]
+    fn per_model_and_extra_usage_never_exhaust() {
+        use crate::quota::{QuotaLevel, compute_level};
+        let per_model = json!({
+            "five_hour": {"utilization": 10.0},
+            "seven_day_opus": {"utilization": 100.0}
+        });
+        let d = parse(&per_model, 0).unwrap();
+        assert_eq!(d.windows[1].used_percent, Some(100.0));
+        assert_eq!(compute_level(&d), QuotaLevel::Low);
+
+        let blocking = json!({"five_hour": {"utilization": 100.0}});
+        assert_eq!(compute_level(&parse(&blocking, 0).unwrap()), QuotaLevel::Exhausted);
+
+        let extra = json!({"five_hour": {"utilization": 100.0}, "extra_usage": {"is_enabled": true}});
+        assert_eq!(compute_level(&parse(&extra, 0).unwrap()), QuotaLevel::Low);
     }
 
     #[test]

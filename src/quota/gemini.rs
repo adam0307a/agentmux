@@ -26,6 +26,11 @@ pub fn parse(v: &Value, _now: i64) -> Result<ProviderData, FetchError> {
             b.get("modelId").and_then(Value::as_str),
             b.get("remainingFraction").and_then(Value::as_f64),
         ) else {
+            // A bucket without a reading may be the one that still has room, so it must
+            // keep the "every bucket is empty" rule from firing.
+            if let Some(model) = b.get("modelId").and_then(Value::as_str) {
+                windows.push(QuotaWindow { label: model.to_string(), used_percent: None, resets_at_unix: None });
+            }
             continue;
         };
         windows.push(QuotaWindow {
@@ -84,6 +89,16 @@ mod tests {
         assert_eq!(d.windows[0].resets_at_unix, Some(1_769_072_400));
         assert_eq!(d.windows[1].used_percent, Some(0.0));
         assert!(d.exhaust_when_all);
+    }
+
+    #[test]
+    fn bucket_without_reading_blocks_all_rule() {
+        use crate::quota::{QuotaLevel, compute_level};
+        let v = json!({"buckets": [
+            {"modelId": "gemini-2.5-pro", "remainingFraction": 0.0},
+            {"modelId": "gemini-2.5-flash"}
+        ]});
+        assert_ne!(compute_level(&parse(&v, 0).unwrap()), QuotaLevel::Exhausted);
     }
 
     #[test]

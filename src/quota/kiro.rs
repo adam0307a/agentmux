@@ -55,7 +55,8 @@ pub fn parse(text: &str) -> Result<ProviderData, FetchError> {
         (Some(u), Some(l)) if l > 0.0 => Some(u / l * 100.0),
         _ => pct,
     }
-    .ok_or(FetchError::Format)?;
+    .ok_or(FetchError::Format)?
+    .clamp(0.0, 100.0);
     Ok(ProviderData {
         windows: vec![QuotaWindow { label: "monthly".to_string(), used_percent: Some(used_percent), resets_at_unix: reset }],
         ..Default::default()
@@ -92,6 +93,12 @@ mod tests {
         assert_eq!(w.label, "monthly");
         assert!((w.used_percent.unwrap() - 1.18).abs() < 0.01);
         assert_eq!(w.resets_at_unix, Some(1_798_761_600));
+    }
+
+    #[test]
+    fn used_over_limit_is_clamped_to_100() {
+        let d = parse("Credits (55 of 50 covered in plan), 110%").unwrap();
+        assert_eq!(d.windows[0].used_percent, Some(100.0));
     }
 
     #[test]
