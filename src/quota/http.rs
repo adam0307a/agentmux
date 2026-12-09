@@ -9,6 +9,8 @@ use super::FetchError;
 fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(5)))
+        // Never follow redirects: credential headers must reach only the provider host.
+        .max_redirects(0)
         .build()
         .into()
 }
