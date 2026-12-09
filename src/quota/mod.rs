@@ -5,6 +5,8 @@ pub mod creds;
 pub mod http;
 pub mod store;
 pub mod time;
+pub mod claude;
+pub mod codex;
 
 use serde::Serialize;
 
