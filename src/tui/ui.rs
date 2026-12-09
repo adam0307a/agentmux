@@ -832,7 +832,7 @@ fn draw_backends(frame: &mut Frame, area: Rect, app: &mut App) {
             (None, _) => "-".to_string(),
         };
         let (quota_text, quota_fg) = match &b.quota {
-            Some(q) => (crate::quota::display::cell(q, now), quota_color(q.level)),
+            Some(q) => (crate::quota::display::cell(q, now), quota_color(crate::quota::effective_level(q, now))),
             None if b.available => ("…".to_string(), th().dim),
             None => ("-".to_string(), th().dim),
         };
@@ -884,7 +884,11 @@ fn draw_logo_hero(frame: &mut Frame, area: Rect, app: &App) {
     let limited = app
         .backends
         .iter()
-        .filter(|b| b.quota.as_ref().is_some_and(|q| q.level == crate::quota::QuotaLevel::Exhausted))
+        .filter(|b| {
+            b.quota.as_ref().is_some_and(|q| {
+                crate::quota::effective_level(q, crate::quota::now_unix()) == crate::quota::QuotaLevel::Exhausted
+            })
+        })
         .count();
     let mut spans = vec![
         Span::styled(

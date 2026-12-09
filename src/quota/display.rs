@@ -50,7 +50,7 @@ pub fn doctor_cell(status: Option<&QuotaStatus>, now: i64) -> String {
 
 /// Key/value rows for the TUI Detail panel.
 pub fn detail(status: &QuotaStatus, now: i64) -> Vec<(String, String)> {
-    let mut out = vec![("quota".to_string(), format!("{:?}", status.level).to_lowercase())];
+    let mut out = vec![("quota".to_string(), format!("{:?}", super::effective_level(status, now)).to_lowercase())];
     for w in &status.windows {
         let pct = w.used_percent.map(|p| format!("{p:.0}% used")).unwrap_or_else(|| "-".to_string());
         let reset = w
