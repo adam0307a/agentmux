@@ -12,6 +12,9 @@ pub mod deepseek;
 pub mod gemini;
 pub mod kilo;
 pub mod kiro;
+pub mod display;
+
+use std::path::Path;
 
 use serde::Serialize;
 
@@ -142,6 +145,98 @@ pub fn compute_level(data: &ProviderData) -> QuotaLevel {
     }
 }
 
+type FetchFn = fn(&Path, i64) -> Result<ProviderData, FetchError>;
+
+/// Fetch raw data for `backend`. `None` for backends without a quota API.
+async fn fetch_provider(backend: BackendKind) -> Option<(&'static str, Result<ProviderData, FetchError>)> {
+    let now = now_unix();
+    let (source, f): (&'static str, FetchFn) = match backend {
+        BackendKind::Claude => (claude::SOURCE, claude::fetch),
+        BackendKind::Codex => (codex::SOURCE, codex::fetch),
+        BackendKind::Gemini => (gemini::SOURCE, gemini::fetch),
+        BackendKind::Copilot => (copilot::SOURCE, copilot::fetch),
+        BackendKind::Kilo => (kilo::SOURCE, kilo::fetch),
+        BackendKind::Deepseek => (deepseek::SOURCE, deepseek::fetch),
+        BackendKind::Kiro => return Some((kiro::SOURCE, kiro::fetch().await)),
+        BackendKind::Opencode | BackendKind::Cline | BackendKind::Devin => return None,
+    };
+    let result = match crate::config::home_dir() {
+        Some(home) => tokio::task::spawn_blocking(move || f(&home, now))
+            .await
+            .unwrap_or(Err(FetchError::Network)),
+        None => Err(FetchError::NotLoggedIn),
+    };
+    Some((source, result))
+}
+
+/// Fetch one backend's quota and store it. Tests never touch the network.
+pub async fn refresh(backend: BackendKind) -> QuotaStatus {
+    if cfg!(test) {
+        return STORE.apply_local(backend, now_unix());
+    }
+    match fetch_provider(backend).await {
+        Some((source, result)) => STORE.apply_fetch(backend, source, result, now_unix()),
+        None => STORE.apply_local(backend, now_unix()),
+    }
+}
+
+/// Refresh several backends in parallel; each fetch has its own timeout.
+pub async fn refresh_many(backends: &[BackendKind]) {
+    let mut set = tokio::task::JoinSet::new();
+    for &backend in backends {
+        set.spawn(refresh(backend));
+    }
+    while set.join_next().await.is_some() {}
+}
+
+const RATE_LIMIT_MARKERS: &[&str] = &[
+    "429",
+    "rate limit",
+    "rate_limit",
+    "ratelimit",
+    "too many requests",
+    "quota exceeded",
+    "usage limit",
+    "insufficient balance",
+    "insufficient_quota",
+    "payment required",
+    "credit balance is too low",
+];
+
+pub fn looks_rate_limited(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    RATE_LIMIT_MARKERS.iter().any(|m| t.contains(m))
+}
+
+/// Called after every backend attempt: count it, mark rate limits, refresh in background.
+pub fn after_run(backend: BackendKind, failure: Option<&str>) {
+    let now = now_unix();
+    STORE.record_run(backend, now);
+    if failure.is_some_and(looks_rate_limited) {
+        STORE.mark_exhausted(backend, None, now);
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(refresh(backend));
+    }
+}
+
+/// `Some("resets in 2h14m")` when the status blocks the backend.
+pub fn exhausted_hint(status: &QuotaStatus, now: i64) -> Option<String> {
+    if status.level != QuotaLevel::Exhausted {
+        return None;
+    }
+    let reset = status
+        .windows
+        .iter()
+        .filter(|w| w.used_percent.is_some_and(|p| p >= 100.0))
+        .filter_map(|w| w.resets_at_unix)
+        .min();
+    Some(match reset {
+        Some(t) => format!("resets in {}", time::format_until(t, now)),
+        None => "reset time unknown".to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,5 +294,52 @@ mod tests {
         assert_eq!(json["level"], "exhausted");
         assert_eq!(json["fetched_at"], "2026-01-22T09:00:00Z");
         assert_eq!(json["windows"][0]["resets_at"], "2026-01-22T09:00:00Z");
+    }
+
+    #[test]
+    fn detects_rate_limit_text() {
+        assert!(looks_rate_limited("Error: 429 Too Many Requests"));
+        assert!(looks_rate_limited("Claude usage limit reached. Resets 5pm"));
+        assert!(looks_rate_limited("API error: Insufficient Balance"));
+        assert!(!looks_rate_limited("compile error in main.rs"));
+    }
+
+    #[test]
+    fn exhausted_hint_uses_earliest_full_window() {
+        let mut s = QuotaStatus::unknown("x", None, None);
+        assert_eq!(exhausted_hint(&s, 0), None);
+        s.level = QuotaLevel::Exhausted;
+        assert_eq!(exhausted_hint(&s, 0).as_deref(), Some("reset time unknown"));
+        s.windows = vec![
+            QuotaWindow { label: "7d".into(), used_percent: Some(100.0), resets_at_unix: Some(7200) },
+            QuotaWindow { label: "5h".into(), used_percent: Some(100.0), resets_at_unix: Some(2460) },
+            QuotaWindow { label: "x".into(), used_percent: Some(10.0), resets_at_unix: Some(60) },
+        ];
+        assert_eq!(exhausted_hint(&s, 0).as_deref(), Some("resets in 41m"));
+    }
+
+    #[tokio::test]
+    async fn refresh_in_tests_stays_local() {
+        let s = refresh(BackendKind::Claude).await;
+        assert_eq!(s.source, "local");
+    }
+
+    #[test]
+    fn status_never_contains_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = "sk-ant-oat01-SECRET-TOKEN-VALUE";
+        let path = dir.path().join(".claude");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(
+            path.join(".credentials.json"),
+            format!(r#"{{"claudeAiOauth":{{"accessToken":"{secret}","expiresAt":1}}}}"#),
+        )
+        .unwrap();
+        let err = creds::claude_token(dir.path(), now_unix()).unwrap_err();
+        let store = store::QuotaStore::new();
+        let status = store.apply_fetch(BackendKind::Claude, claude::SOURCE, Err(err), now_unix());
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(!json.contains(secret));
+        assert!(!format!("{status:?}").contains(secret));
     }
 }
