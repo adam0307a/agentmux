@@ -68,6 +68,10 @@ pub struct QuotaStatus {
     pub fetched_at: Option<i64>,
     pub stale: bool,
     pub error: Option<String>,
+    /// When a fetched Exhausted level stops blocking (unix seconds); only set for fetched
+    /// Exhausted data, computed from the windows that can actually block.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exhausted_until: Option<i64>,
 }
 
 impl QuotaStatus {
@@ -81,6 +85,7 @@ impl QuotaStatus {
             fetched_at,
             stale: false,
             error,
+            exhausted_until: None,
         }
     }
 }
@@ -158,7 +163,26 @@ pub fn compute_level(data: &ProviderData) -> QuotaLevel {
     }
 }
 
-type FetchFn = fn(&Path, i64) -> Result<ProviderData, FetchError>;
+/// When a fetched Exhausted result stops blocking: the latest reset among the hard windows
+/// that are full (or, for all-windows providers, the earliest full window). Unknown reset
+/// times fall back to `fetched_at + EXHAUSTED_TTL_SECS`.
+pub fn compute_exhausted_until(data: &ProviderData, fetched_at: i64) -> i64 {
+    let fallback = fetched_at + EXHAUSTED_TTL_SECS;
+    let full: Vec<&QuotaWindow> = data
+        .windows
+        .iter()
+        .filter(|w| w.used_percent.is_some_and(|p| p >= 100.0))
+        .filter(|w| data.exhaust_when_all || !data.soft_labels.contains(&w.label))
+        .collect();
+    if full.is_empty() || full.iter().any(|w| w.resets_at_unix.is_none()) {
+        return fallback;
+    }
+    let resets = full.iter().filter_map(|w| w.resets_at_unix);
+    let end = if data.exhaust_when_all { resets.min() } else { resets.max() };
+    end.unwrap_or(fallback)
+}
+
+type FetchFn =fn(&Path, i64) -> Result<ProviderData, FetchError>;
 
 /// Fetch raw data for `backend`. `None` for backends without a quota API.
 async fn fetch_provider(backend: BackendKind) -> Option<(&'static str, Result<ProviderData, FetchError>)> {
@@ -262,18 +286,8 @@ pub fn effective_level(status: &QuotaStatus, now: i64) -> QuotaLevel {
     if status.level != QuotaLevel::Exhausted {
         return status.level;
     }
-    let full: Vec<&QuotaWindow> =
-        status.windows.iter().filter(|w| w.used_percent.is_some_and(|p| p >= 100.0)).collect();
-    if full.iter().any(|w| w.resets_at_unix.is_some_and(|t| t > now)) {
-        return QuotaLevel::Exhausted;
-    }
-    let all_reset_known = !full.is_empty() && full.iter().all(|w| w.resets_at_unix.is_some());
-    let expired = if all_reset_known {
-        true
-    } else {
-        status.fetched_at.is_some_and(|f| f + EXHAUSTED_TTL_SECS <= now)
-    };
-    if expired { QuotaLevel::Unknown } else { QuotaLevel::Exhausted }
+    let until = status.exhausted_until.or(status.fetched_at.map(|f| f + EXHAUSTED_TTL_SECS));
+    if until.is_some_and(|u| u <= now) { QuotaLevel::Unknown } else { QuotaLevel::Exhausted }
 }
 
 /// `Some("resets in 2h14m")` when the status blocks the backend.
@@ -281,12 +295,17 @@ pub fn exhausted_hint(status: &QuotaStatus, now: i64) -> Option<String> {
     if effective_level(status, now) != QuotaLevel::Exhausted {
         return None;
     }
-    let reset = status
-        .windows
-        .iter()
-        .filter(|w| w.used_percent.is_some_and(|p| p >= 100.0))
-        .filter_map(|w| w.resets_at_unix)
-        .min();
+    // `exhausted_until` is the effective block end (the store folds an active rate-limit
+    // mark into it); statuses built without it fall back to the earliest full window.
+    let reset = status.exhausted_until.filter(|t| *t > now).or_else(|| {
+        status
+            .windows
+            .iter()
+            .filter(|w| w.used_percent.is_some_and(|p| p >= 100.0))
+            .filter_map(|w| w.resets_at_unix)
+            .filter(|t| *t > now)
+            .min()
+    });
     Some(match reset {
         Some(t) => format!("resets in {}", time::format_until(t, now)),
         None => "reset time unknown".to_string(),
@@ -410,10 +429,12 @@ mod tests {
         let mut s = QuotaStatus::unknown("x", None, Some(1000));
         s.level = QuotaLevel::Exhausted;
         s.windows = vec![QuotaWindow { label: "5h".into(), used_percent: Some(100.0), resets_at_unix: Some(2000) }];
+        s.exhausted_until = Some(2000);
         assert_eq!(effective_level(&s, 1999), QuotaLevel::Exhausted);
         assert_eq!(effective_level(&s, 2000), QuotaLevel::Unknown);
         assert_eq!(exhausted_hint(&s, 2000), None);
         s.windows[0].resets_at_unix = None;
+        s.exhausted_until = None;
         assert_eq!(effective_level(&s, 1000 + 899), QuotaLevel::Exhausted);
         assert_eq!(effective_level(&s, 1000 + 900), QuotaLevel::Unknown);
     }
