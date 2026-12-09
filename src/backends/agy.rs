@@ -120,7 +120,8 @@ pub fn build_agy_args(req: &RunRequest) -> Vec<String> {
         formatted_prompt,
         "--output-format".to_string(),
         "json".to_string(),
-        "--disable-slash-commands".to_string(),
+        // No `--disable-slash-commands`: agy then ignores `--mode plan` (verified on agy 1.5.27),
+        // which would turn read-only runs into editing runs.
     ];
     match req.permission {
         PermissionMode::ReadOnly => {
@@ -220,7 +221,7 @@ mod tests {
         assert_eq!(ro[0], "-p");
         assert_eq!(ro[1], "Check Cargo.toml");
         assert!(ro.windows(2).any(|w| w == ["--output-format", "json"]));
-        assert!(ro.contains(&"--disable-slash-commands".to_string()));
+        assert!(!ro.contains(&"--disable-slash-commands".to_string()));
         assert!(ro.windows(2).any(|w| w == ["--mode", "plan"]));
         assert!(!ro.contains(&"--dangerously-skip-permissions".to_string()));
         assert!(!ro.contains(&"--model".to_string()));

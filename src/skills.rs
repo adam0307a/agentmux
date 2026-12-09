@@ -126,7 +126,8 @@ impl SkillTargetKind {
         match self {
             SkillTargetKind::SharedAgents => true,
             SkillTargetKind::Antigravity => {
-                home.join(".gemini").join("config").is_dir()
+                ready(BackendKind::Agy)
+                    || home.join(".gemini").join("config").is_dir()
                     || home.join(".gemini").join("antigravity").is_dir()
             }
             SkillTargetKind::Claude => ready(BackendKind::Claude) || home.join(".claude").is_dir(),
