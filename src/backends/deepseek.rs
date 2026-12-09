@@ -665,6 +665,7 @@ mod tests {
             isolate_state: false,
             fallback: Vec::new(),
             worktree: false,
+            verify: None,
             events: None,
             cancel: None,
         }

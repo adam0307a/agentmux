@@ -333,6 +333,22 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                         ("type", "filter"),
                         ("Esc", "close"),
                     ]
+                } else if app.active.is_some() {
+                    if app.is_esc_interrupt_armed() {
+                        &[
+                            ("Esc", "press again to interrupt"),
+                            ("Ctrl+X", "cancel"),
+                            ("↑↓/wheel", "scroll"),
+                            ("F8", "thinking"),
+                        ]
+                    } else {
+                        &[
+                            ("Esc×2 / Ctrl+X", "interrupt"),
+                            ("↑↓/wheel", "scroll"),
+                            ("F8", "thinking"),
+                            ("F7", "theme"),
+                        ]
+                    }
                 } else if app
                     .result
                     .as_ref()
@@ -527,10 +543,49 @@ fn draw_diff_modal(frame: &mut Frame, area: Rect, app: &mut App) {
     register_selectable(app, diff_inner);
 }
 
+/// Loading view for the `Ctrl+G` list while sessions are read from disk: spinner, elapsed
+/// time, a sweeping bar, and which IDE folders are being scanned.
+fn session_scan_placeholder(spinner: &str, secs: f32, tick: usize, width: usize) -> Vec<Line<'static>> {
+    const BAR: usize = 24;
+    const GLOW: usize = 6;
+    let bar_w = BAR.min(width.saturating_sub(4)).max(GLOW + 1);
+    let span = bar_w - GLOW;
+    // Bounce the glow back and forth across the track.
+    let phase = tick % (span * 2);
+    let pos = if phase < span { phase } else { span * 2 - phase };
+    let bar: String = (0..bar_w)
+        .map(|i| if (pos..pos + GLOW).contains(&i) { '█' } else { '░' })
+        .collect();
+
+    vec![
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(format!(" {spinner} "), Style::default().fg(th().accent).add_modifier(Modifier::BOLD)),
+            Span::styled("Scanning local IDE sessions… ", Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+            Span::styled(format!("{secs:.1}s"), Style::default().fg(th().dim)),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(format!("   {bar}"), Style::default().fg(th().accent_cyan))),
+        Line::from(""),
+        Line::from(Span::styled(
+            "   Antigravity · Claude Code · Codex · agentmux",
+            Style::default().fg(th().dim),
+        )),
+        Line::from(Span::styled(
+            "   Esc closes · typing filters as soon as results arrive",
+            Style::default().fg(th().dim),
+        )),
+    ]
+}
+
 fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
+    let spinner = SPINNER[app.tick % SPINNER.len()];
     let Some(picker) = app.session_picker.as_mut() else {
         return;
     };
+    let loading_secs = picker
+        .loading_since
+        .map(|since| since.elapsed().as_secs_f32());
 
     let rows = Layout::vertical([Constraint::Length(4), Constraint::Min(6)]).split(area);
 
@@ -580,10 +635,17 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
         filter_spans.push(Span::styled(format!(" {} ", mode.label()), style));
         filter_spans.push(Span::raw(" "));
     }
-    filter_spans.push(Span::styled(
-        format!(" ({}/{})", picker.filtered.len(), picker.all_sessions.len()),
-        Style::default().fg(th().dim),
-    ));
+    if loading_secs.is_some() {
+        filter_spans.push(Span::styled(
+            format!(" {spinner} scanning…"),
+            Style::default().fg(th().warn).add_modifier(Modifier::BOLD),
+        ));
+    } else {
+        filter_spans.push(Span::styled(
+            format!(" ({}/{})", picker.filtered.len(), picker.all_sessions.len()),
+            Style::default().fg(th().dim),
+        ));
+    }
     frame.render_widget(Paragraph::new(Line::from(filter_spans)), top_rows[0]);
 
     // Live search bar
@@ -600,7 +662,11 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
     let cols = Layout::horizontal([Constraint::Percentage(48), Constraint::Percentage(52)])
         .split(rows[1]);
 
-    let list_block = panel_block(" Recent Sessions ", !picker.preview_focus);
+    let list_title = match loading_secs {
+        Some(_) => format!(" Recent Sessions {spinner} "),
+        None => " Recent Sessions ".to_string(),
+    };
+    let list_block = panel_block(&list_title, !picker.preview_focus);
     let list_inner = list_block.inner(cols[0]);
     frame.render_widget(list_block, cols[0]);
     let preview_rect = cols[1];
@@ -610,9 +676,13 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
         picker.ensure_list_visible(visible);
         let width = list_inner.width as usize;
 
-        let list_lines: Vec<Line> = if picker.filtered.is_empty() {
+        let list_lines: Vec<Line> = if let Some(secs) = loading_secs
+            && picker.all_sessions.is_empty()
+        {
+            session_scan_placeholder(spinner, secs, app.tick, width)
+        } else if picker.filtered.is_empty() {
             vec![Line::from(Span::styled(
-                " No local IDE sessions found. Press r to refresh or ←/→ to change filter.",
+                " No local IDE sessions found. Press Ctrl+R to refresh or ←/→ to change filter.",
                 Style::default().fg(th().dim),
             ))]
         } else {
@@ -2928,6 +2998,25 @@ mod tests {
         assert!(text.contains("agentmux Skill Manager"));
         assert!(text.contains("OpenCode"));
         assert!(text.contains("SKILL.md Preview"));
+    }
+
+    #[test]
+    fn session_picker_shows_scanning_animation_while_loading() {
+        let mut app = test_app();
+        app.session_picker = Some(super::super::app::SessionPicker::loading(None, 1));
+        let first = render(&mut app, 130, 40);
+        assert!(first.contains("Scanning local IDE sessions"), "missing loader: {first}");
+        assert!(first.contains("scanning…"), "missing header spinner: {first}");
+
+        // The spinner frame and sweeping bar advance with the UI tick.
+        app.on_tick();
+        let second = render(&mut app, 130, 40);
+        assert_ne!(first, second, "loading view should animate between ticks");
+
+        app.session_picker.as_mut().unwrap().apply_sessions(Vec::new());
+        let done = render(&mut app, 130, 40);
+        assert!(!done.contains("Scanning local IDE sessions"));
+        assert!(done.contains("No local IDE sessions found"));
     }
 
     #[test]

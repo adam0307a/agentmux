@@ -77,7 +77,7 @@ pub async fn run_process(spec: SpawnSpec) -> Result<ProcessOutput> {
     let stderr_task = tokio::spawn(read_capped(stderr_pipe, cap, spec.events.clone(), true));
 
     let pid = child.id();
-    let deadline = tokio::time::Instant::now() + spec.timeout;
+    let deadline = (!spec.timeout.is_zero()).then(|| tokio::time::Instant::now() + spec.timeout);
     let cancel = spec.cancel.clone();
     let mut timed_out = false;
     let mut cancelled = false;
@@ -91,7 +91,9 @@ pub async fn run_process(spec: SpawnSpec) -> Result<ProcessOutput> {
                 cancelled = true;
                 break None;
             }
-        if tokio::time::Instant::now() >= deadline {
+        if let Some(deadline) = deadline
+            && tokio::time::Instant::now() >= deadline
+        {
             timed_out = true;
             break None;
         }
@@ -226,5 +228,34 @@ mod tests {
         let text = decode_utf8_prefix(&combined, &mut next_pending);
         assert_eq!(text, "ş");
         assert!(next_pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn zero_timeout_disables_deadline() {
+        #[cfg(windows)]
+        let (program, args) = ("cmd", vec!["/C".into(), "echo ok".into()]);
+        #[cfg(not(windows))]
+        let (program, args) = ("sh", vec!["-c".into(), "echo ok".into()]);
+
+        let out = run_process(SpawnSpec {
+            command: ResolvedCommand {
+                program: PathBuf::from(program),
+                prefix_args: Vec::new(),
+                resolution_kind: crate::resolver::ResolutionKind::DirectBinary,
+            },
+            args,
+            cwd: std::env::current_dir().unwrap(),
+            env: Vec::new(),
+            timeout: Duration::ZERO,
+            max_output_bytes: 1024,
+            events: None,
+            cancel: None,
+        })
+        .await
+        .unwrap();
+
+        assert!(!out.timed_out);
+        assert_eq!(out.exit_code, Some(0));
+        assert!(out.stdout.contains("ok"));
     }
 }

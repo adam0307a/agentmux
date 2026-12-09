@@ -6,12 +6,22 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
+use tokio::sync::watch;
 use uuid::Uuid;
 
+use crate::process::{SpawnSpec, run_process};
+use crate::resolver::{ResolutionKind, ResolvedCommand};
+
 const MAX_DIFF_BYTES: usize = 256 * 1024;
+const MAX_VERIFY_OUTPUT_BYTES: usize = 1024 * 1024;
+const VERIFY_TAIL_CHARS: usize = 4000;
+const VERIFY_ENV_VAR: &str = "AGENTMUX_VERIFY_CMD";
+
+static WORKTREE_CREATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Active temporary git worktree created for an isolated subagent run.
 #[derive(Debug, Clone)]
@@ -33,6 +43,22 @@ pub struct WorktreeDiff {
     pub deletions: usize,
     pub diff: String,
     pub truncated: bool,
+    /// Outcome of the optional `verify` command run inside the worktree after the worker finished.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify: Option<VerifyResult>,
+}
+
+/// Outcome of a `verify` shell command (e.g. `cargo test`) run inside the isolated worktree.
+#[derive(Debug, Clone, Serialize)]
+pub struct VerifyResult {
+    pub command: String,
+    pub passed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub elapsed_ms: u64,
+    /// Tail of combined stdout/stderr, enough to see the failing test or compiler error.
+    pub output_tail: String,
 }
 
 impl WorktreeHandle {
@@ -71,6 +97,11 @@ pub fn create_worktree(cwd: &Path) -> Result<WorktreeHandle> {
     let worktree_dir = std::env::temp_dir().join(format!("agentmux-wt-{id}"));
     let wt_str = worktree_dir.to_string_lossy().into_owned();
 
+    // Parallel runs may create several worktrees of the same repo at once; serialize
+    // `git worktree add` so concurrent calls never race on `.git/worktrees` metadata.
+    let _guard = WORKTREE_CREATE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     run_git(
         &repo_root,
         &["worktree", "add", "--detach", &wt_str, "HEAD"],
@@ -128,7 +159,79 @@ pub fn collect_worktree_diff(handle: &WorktreeHandle) -> Result<Option<WorktreeD
         deletions,
         diff,
         truncated,
+        verify: None,
     }))
+}
+
+/// Run `command` through the platform shell inside `cwd` (the worker's worktree directory).
+/// `timeout_sec = 0` disables the timeout. Never fails: spawn errors are reported as a failed check.
+pub async fn run_verify(
+    cwd: &Path,
+    command: &str,
+    timeout_sec: u64,
+    cancel: Option<watch::Receiver<bool>>,
+) -> VerifyResult {
+    // On Windows the command travels through an environment variable that `cmd` expands
+    // before parsing, so quotes inside it (`--features "a b"`) reach cmd untouched instead
+    // of being re-escaped by Rust's C-runtime argument quoting.
+    let (program, args, env) = if cfg!(windows) {
+        (
+            "cmd",
+            vec![
+                "/D".to_string(),
+                "/C".to_string(),
+                format!("%{VERIFY_ENV_VAR}%"),
+            ],
+            vec![(VERIFY_ENV_VAR.to_string(), command.to_string())],
+        )
+    } else {
+        ("sh", vec!["-c".to_string(), command.to_string()], Vec::new())
+    };
+    let spec = SpawnSpec {
+        command: ResolvedCommand {
+            program: PathBuf::from(program),
+            prefix_args: Vec::new(),
+            resolution_kind: ResolutionKind::DirectBinary,
+        },
+        args,
+        cwd: cwd.to_path_buf(),
+        env,
+        timeout: Duration::from_secs(timeout_sec),
+        max_output_bytes: MAX_VERIFY_OUTPUT_BYTES,
+        events: None,
+        cancel,
+    };
+
+    match run_process(spec).await {
+        Ok(out) => {
+            let combined = format!("{}\n{}", out.stdout.trim_end(), out.stderr.trim_end());
+            VerifyResult {
+                command: command.to_string(),
+                passed: !out.timed_out && out.exit_code == Some(0),
+                exit_code: out.exit_code,
+                timed_out: out.timed_out,
+                elapsed_ms: out.elapsed_ms,
+                output_tail: tail_chars(combined.trim(), VERIFY_TAIL_CHARS),
+            }
+        }
+        Err(e) => VerifyResult {
+            command: command.to_string(),
+            passed: false,
+            exit_code: None,
+            timed_out: false,
+            elapsed_ms: 0,
+            output_tail: format!("Failed to start verify command: {e}"),
+        },
+    }
+}
+
+fn tail_chars(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let tail: String = text.chars().skip(count - max_chars).collect();
+    format!("...{tail}")
 }
 
 /// Apply all changes from `worktree_path` into `repo_root` via `git apply --3way`,
@@ -250,6 +353,32 @@ mod tests {
     fn parses_git_numstat_totals() {
         let raw = "12\t3\tsrc/main.rs\n5\t0\tsrc/new.rs\n-\t-\tlogo.png\n";
         assert_eq!(parse_numstat(raw), (3, 17, 3));
+    }
+
+    #[tokio::test]
+    async fn verify_reports_pass_and_failure_with_output_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = run_verify(dir.path(), "echo verify-ok", 30, None).await;
+        assert!(ok.passed);
+        assert_eq!(ok.exit_code, Some(0));
+        assert!(ok.output_tail.contains("verify-ok"));
+
+        // Embedded quotes must survive the platform shell unchanged.
+        let quoted = run_verify(dir.path(), "echo \"a b\"", 30, None).await;
+        assert!(quoted.passed);
+        assert!(quoted.output_tail.contains("a b"));
+        assert!(!quoted.output_tail.contains("\\\""));
+
+        let bad = run_verify(dir.path(), "echo boom && exit 3", 30, None).await;
+        assert!(!bad.passed);
+        assert_eq!(bad.exit_code, Some(3));
+        assert!(bad.output_tail.contains("boom"));
+    }
+
+    #[test]
+    fn tail_chars_keeps_the_end() {
+        assert_eq!(tail_chars("abc", 5), "abc");
+        assert_eq!(tail_chars("abcdef", 3), "...def");
     }
 
     #[test]

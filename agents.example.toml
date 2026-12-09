@@ -1,7 +1,8 @@
 [defaults]
 permission = "read-only"
-timeout_sec = 180
+timeout_sec = 0 # 0 = no timeout
 isolate_state = true
+# verify = "cargo test" # run inside every worktree diff; a failing check marks the run verify_failed
 
 [agents.reviewer]
 description = "Read-only senior code reviewer focusing on bugs, security, and maintainability"

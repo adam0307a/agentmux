@@ -29,6 +29,8 @@ pub struct PipelineRequest {
     pub files: Vec<String>,
     pub stop_on_error: bool,
     pub default_worktree: bool,
+    /// Default `verify` command for steps that run in a worktree (a step's own `verify` wins).
+    pub default_verify: Option<String>,
     pub events: Option<mpsc::UnboundedSender<ProcessEvent>>,
     pub cancel: Option<watch::Receiver<bool>>,
 }
@@ -269,6 +271,7 @@ pub fn parse_step_spec(cfg: &AppConfig, raw: &str) -> std::result::Result<Pipeli
         isolate_state: None,
         fallback: Vec::new(),
         worktree: false,
+        verify: None,
     })
 }
 
@@ -319,6 +322,16 @@ pub fn render_step_prompt(
             "\n\nWorktree diff from previous step:\n```diff\n{}\n```",
             wt.diff.trim()
         ));
+    }
+    if let Some(v) = prev.worktree.as_ref().and_then(|wt| wt.verify.as_ref()) {
+        out.push_str(&format!(
+            "\n\nVerify check `{}` on that diff: {}",
+            v.command,
+            if v.passed { "passed" } else { "FAILED" }
+        ));
+        if !v.passed {
+            out.push_str(&format!("\n```\n{}\n```", v.output_tail));
+        }
     }
     out.push_str(
         "\n\nContinue from the previous step's output above and complete your part of the task.",
@@ -403,6 +416,7 @@ pub async fn execute_pipeline(cfg: &AppConfig, req: PipelineRequest) -> Result<P
         let name = step_display_name(step, idx);
         let prompt = render_step_prompt(&req.initial_prompt, step, idx, &completed_steps);
 
+        let worktree = req.default_worktree || step.worktree;
         let args = RunAgentArgs {
             agent: step.agent.clone(),
             backend: step.backend,
@@ -417,7 +431,13 @@ pub async fn execute_pipeline(cfg: &AppConfig, req: PipelineRequest) -> Result<P
             timeout_sec: step.timeout_sec,
             isolate_state: step.isolate_state,
             fallback: step.fallback.clone(),
-            worktree: req.default_worktree || step.worktree,
+            worktree,
+            // A step's own `verify` is passed through as-is (so a step without a worktree is
+            // rejected like `run_agent`); the chain-wide default only applies to worktree steps.
+            verify: step
+                .verify
+                .clone()
+                .or_else(|| req.default_verify.clone().filter(|_| worktree)),
         };
 
         let mut run_req = resolve_run_request(cfg, args).map_err(anyhow::Error::msg)?;
@@ -607,6 +627,7 @@ mod tests {
                 stat: " src/lib.rs | 3 ++-".to_string(),
                 diff: "+fixed".to_string(),
                 truncated: false,
+                verify: None,
             }),
         }];
 
@@ -646,6 +667,7 @@ mod tests {
             stat: " src/a.rs | 6 ++++--".to_string(),
             diff: "+line".to_string(),
             truncated: false,
+            verify: None,
         };
         let res = PipelineResult {
             pipeline: Some("review-fix".to_string()),

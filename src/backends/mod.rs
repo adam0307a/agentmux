@@ -1,8 +1,11 @@
 pub mod claude;
 pub mod cline;
 pub mod codex;
+pub mod copilot;
 pub mod deepseek;
+pub mod devin;
 pub mod gemini;
+pub mod kiro;
 pub mod opencode;
 
 use std::fmt;
@@ -15,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 
 use crate::process::ProcessEvent;
-use crate::resolver::{ResolutionKind, resolve_cli};
+use crate::resolver::{ResolutionKind, ResolvedCommand, resolve_cli};
 use crate::worktree::{self, WorktreeDiff};
 
 /// Supported external coding CLI backends.
@@ -29,6 +32,9 @@ pub enum BackendKind {
     Codex,
     Cline,
     Deepseek,
+    Copilot,
+    Devin,
+    Kiro,
 }
 
 impl BackendKind {
@@ -42,6 +48,9 @@ impl BackendKind {
             BackendKind::Codex,
             BackendKind::Cline,
             BackendKind::Deepseek,
+            BackendKind::Copilot,
+            BackendKind::Devin,
+            BackendKind::Kiro,
         ]
     }
 
@@ -55,6 +64,10 @@ impl BackendKind {
             BackendKind::Codex => &["codex"],
             BackendKind::Cline => &["cline"],
             BackendKind::Deepseek => &["dsh", "deepseek-harness"],
+            BackendKind::Copilot => &["copilot"],
+            BackendKind::Devin => &["devin"],
+            // Only the CLI: plain `kiro` is the IDE launcher, which cannot run headless.
+            BackendKind::Kiro => &["kiro-cli"],
         }
     }
 
@@ -68,6 +81,9 @@ impl BackendKind {
             BackendKind::Codex => "codex",
             BackendKind::Cline => "cline",
             BackendKind::Deepseek => "deepseek",
+            BackendKind::Copilot => "copilot",
+            BackendKind::Devin => "devin",
+            BackendKind::Kiro => "kiro",
         }
     }
 }
@@ -90,6 +106,9 @@ impl FromStr for BackendKind {
             "codex" => Ok(BackendKind::Codex),
             "cline" | "cline-cli" => Ok(BackendKind::Cline),
             "deepseek" | "dsh" | "deepseek-harness" => Ok(BackendKind::Deepseek),
+            "copilot" | "copilot-cli" | "github-copilot" => Ok(BackendKind::Copilot),
+            "devin" | "devin-cli" => Ok(BackendKind::Devin),
+            "kiro" | "kiro-cli" => Ok(BackendKind::Kiro),
             other => Err(format!("Unsupported backend '{other}'")),
         }
     }
@@ -135,6 +154,10 @@ pub struct RunRequest {
     pub fallback: Vec<BackendKind>,
     /// Run inside a detached temporary `git worktree` and extract a unified diff without touching `cwd`.
     pub worktree: bool,
+    /// Shell command run inside the worktree after a successful worker run (e.g. `cargo test`).
+    /// A failing check turns the run into `verify_failed`. Only used with `worktree`; it gets
+    /// its own `timeout_sec` budget, so a run can take up to twice the timeout in total.
+    pub verify: Option<String>,
     /// Optional live output sink (used by the TUI).
     pub events: Option<mpsc::UnboundedSender<ProcessEvent>>,
     /// Optional cancellation channel (used by the TUI).
@@ -233,6 +256,45 @@ pub fn excerpt_stderr(stderr: &str) -> Option<String> {
     }
 }
 
+/// Resolve a backend from `PATH`, then from the file named by `env_var`, then from per-user
+/// install locations that installers do not always add to `PATH`. Each entry of `install_paths`
+/// is a path relative to `%LOCALAPPDATA%` (Windows) and to the home directory; the first
+/// existing file wins.
+pub fn resolve_cli_or_install_dir(
+    backend: BackendKind,
+    env_var: &str,
+    install_paths: &[&[&str]],
+) -> Option<ResolvedCommand> {
+    if let Some(cmd) = resolve_cli(backend.binary_candidates()) {
+        return Some(cmd);
+    }
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        roots.push(PathBuf::from(local));
+    }
+    if let Some(home) = crate::config::home_dir() {
+        roots.push(home);
+    }
+
+    let mut candidates: Vec<PathBuf> = std::env::var_os(env_var).map(PathBuf::from).into_iter().collect();
+    for root in &roots {
+        for parts in install_paths {
+            candidates.push(parts.iter().fold(root.clone(), |acc, part| acc.join(part)));
+        }
+    }
+
+    candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .map(|program| ResolvedCommand {
+            program,
+            prefix_args: Vec::new(),
+            resolution_kind: ResolutionKind::DirectBinary,
+        })
+}
+
 /// Probe `PATH` (and known Desktop install locations) for all supported external CLI backends.
 pub fn detect_all_backends() -> Vec<BackendInfo> {
     BackendKind::all()
@@ -240,6 +302,8 @@ pub fn detect_all_backends() -> Vec<BackendInfo> {
         .map(|&backend| {
             let resolved = match backend {
                 BackendKind::Deepseek => deepseek::resolve_deepseek_cli(),
+                BackendKind::Devin => devin::resolve_devin_cli(),
+                BackendKind::Kiro => kiro::resolve_kiro_cli(),
                 _ => resolve_cli(backend.binary_candidates()),
             };
             match resolved {
@@ -266,6 +330,8 @@ pub fn detect_all_backends() -> Vec<BackendInfo> {
 pub fn is_backend_available(backend: BackendKind) -> bool {
     match backend {
         BackendKind::Deepseek => deepseek::resolve_deepseek_cli().is_some(),
+        BackendKind::Devin => devin::resolve_devin_cli().is_some(),
+        BackendKind::Kiro => kiro::resolve_kiro_cli().is_some(),
         _ => resolve_cli(backend.binary_candidates()).is_some(),
     }
 }
@@ -364,14 +430,47 @@ pub async fn execute_backend(mut req: RunRequest) -> Result<RunResult> {
         }
     }
 
-    if let Some(ref wt) = wt_handle {
+    let cancelled = req.cancel.as_ref().is_some_and(|c| *c.borrow());
+    if let Some(ref wt) = wt_handle
+        && cancelled
+    {
+        // A cancelled run's half-finished edits are never returned; drop the worktree.
+        let _ = worktree::remove_worktree(&wt.repo_root, &wt.worktree_dir);
+    } else if let Some(ref wt) = wt_handle {
         match worktree::collect_worktree_diff(wt) {
-            Ok(Some(diff)) => {
+            Ok(Some(mut diff)) => {
                 if let Some(tx) = &req.events {
                     let _ = tx.send(ProcessEvent::Stdout(format!(
                         "[worktree] diff ready: {} file(s) (+{} -{}) — press F6 to review & apply\n",
                         diff.files_changed, diff.insertions, diff.deletions
                     )));
+                }
+                if let Some(command) = req.verify.as_deref()
+                    && final_result.status == "success"
+                {
+                    if let Some(tx) = &req.events {
+                        let _ = tx.send(ProcessEvent::Stdout(format!(
+                            "[verify] running `{command}` in worktree\n"
+                        )));
+                    }
+                    let verdict = worktree::run_verify(
+                        &wt.effective_cwd(),
+                        command,
+                        req.timeout_sec,
+                        req.cancel.clone(),
+                    )
+                    .await;
+                    if let Some(tx) = &req.events {
+                        let _ = tx.send(ProcessEvent::Stdout(format!(
+                            "[verify] {} ({} ms)\n",
+                            if verdict.passed { "passed" } else { "FAILED" },
+                            verdict.elapsed_ms
+                        )));
+                    }
+                    if !verdict.passed {
+                        final_result.status = "verify_failed".to_string();
+                    }
+                    diff.verify = Some(verdict);
                 }
                 final_result.worktree = Some(diff);
             }
@@ -399,6 +498,9 @@ async fn execute_single_backend(req: RunRequest) -> Result<RunResult> {
         BackendKind::Codex => codex::run(req).await,
         BackendKind::Cline => cline::run(req).await,
         BackendKind::Deepseek => deepseek::run(req).await,
+        BackendKind::Copilot => copilot::run(req).await,
+        BackendKind::Devin => devin::run(req).await,
+        BackendKind::Kiro => kiro::run(req).await,
     }
 }
 

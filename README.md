@@ -2,14 +2,14 @@
 
 **The orchestration & shared-memory layer above your coding CLIs — not another coding agent.**
 
-Download one ~2 MB Rust binary, run `agentmux tui`, and orchestrate **7 coding CLI agents** (**OpenCode**, **Kilo**, **Gemini CLI**, **Claude Code**, **Codex**, **Cline**, and **DeepSeek Harness**) from a single terminal UI — with **no MCP or config files required**. Pull your current IDE chat locally with **`Ctrl+G`** (**0 IDE credits**, automatic secret redaction) and keep working without burning premium quota.
+Download one ~2 MB Rust binary, run `agentmux tui`, and orchestrate **10 coding CLI agents** (**OpenCode**, **Kilo**, **Gemini CLI**, **Claude Code**, **Codex**, **Cline**, **DeepSeek Harness**, **GitHub Copilot CLI**, **Devin CLI**, and **Kiro CLI**) from a single terminal UI — with **no MCP or config files required**. Pull your current IDE chat locally with **`Ctrl+G`** (**0 IDE credits**, automatic secret redaction) and keep working without burning premium quota.
 
 ![agentmux TUI — Cyberpunk Obsidian theme with 7 auto-detected CLIs](docs/media/tui-cyberpunk.jpg)
 *`agentmux tui` (`Cyberpunk Obsidian` theme — press `F7` or `Ctrl+T` to cycle 6 built-in themes).*
 
 ### Philosophy: Why `agentmux` Is Not Another Coding Agent
 
-- **Don't replace your agents — multiplex them:** Claude Code, Codex, OpenCode, Kilo, Gemini CLI, Cline, and DeepSeek Harness already excel on their own. `agentmux` is the ~2 MB Rust control plane *above* them — zero vendor lock-in, using the CLIs and subscriptions you already have.
+- **Don't replace your agents — multiplex them:** Claude Code, Codex, OpenCode, Kilo, Gemini CLI, Cline, DeepSeek Harness, GitHub Copilot CLI, Devin CLI, and Kiro CLI already excel on their own. `agentmux` is the ~2 MB Rust control plane *above* them — zero vendor lock-in, using the CLIs and subscriptions you already have.
 - **Shared memory across IDEs and CLIs:** Pull live **Antigravity**, **Claude Code**, or **Codex** sessions straight from local disk with `Ctrl+G` (**0 IDE credits**, automatic `[REDACTED]` secret scrubbing), and use persistent `[MUX]` cross-CLI threads so you can start on one CLI/model and continue on another without losing context.
 - **Spend premium credits on thinking, not boilerplate:** Keep your Manager IDE focused on architecture and hard debugging while free/low-cost CLIs handle Q&A, reviews, docs, tests, and scoped edits — with automatic fallback chains when free tiers hit rate limits.
 - **Safe by default, zero config to start:** Run edits inside isolated `git worktree` sandboxes and review diffs with `F6` (`a` Apply / `x` Discard) before touching your working tree. **MCP (`agentmux serve`) is 100% optional** — start immediately with `agentmux tui` or `agentmux run`.
@@ -54,7 +54,7 @@ cargo build --release
 
 That's it — **no JSON config, no TOML file, no MCP setup needed.** `agentmux` auto-detects every coding CLI installed on your machine and lets you start immediately:
 
-- **Free / low-cost Q&A & coding tasks:** Pick any installed CLI (including free-tier models via **OpenCode**, **Kilo**, **Cline**, **DeepSeek Harness**, or **Gemini CLI**), leave `Model` blank to use its automatic default, type a prompt, and press `Enter`.
+- **Free / low-cost Q&A & coding tasks:** Pick any installed CLI (including free-tier models via **OpenCode**, **Kilo**, **Cline**, **DeepSeek Harness**, **Gemini CLI**, **GitHub Copilot CLI**, **Devin CLI**, or **Kiro CLI**), leave `Model` blank to use its automatic default, type a prompt, and press `Enter`.
 - **Continue your IDE chat with 0 credits (`Ctrl+G`):** Attach your recent **Antigravity**, **Claude Code**, or **Codex** session directly from local disk — no LLM calls, automatic API-key redaction (`[REDACTED]`), toggleable `Chat only` vs `Full trace` preview — then ask follow-up questions or delegate edits to cheaper/free workers.
 - **Attach files & screenshots effortlessly:** Type `@` inside `Prompt` or `Files` for fuzzy file/image autocomplete, drag-and-drop paths, or press `Alt+V` / `Ctrl+V` to paste a clipboard screenshot (`Win+Shift+S`).
 - **One-shot CLI without even opening the TUI:**
@@ -81,10 +81,13 @@ Top-tier AI IDEs like **Antigravity**, **Claude Desktop**, **Claude Code**, **Co
 - **Zero-config start:** Works out of the box with `agentmux tui` — MCP and `agentmux.toml` are completely optional.
 - **Dual Memory (IDE Session Bridge + Cross-CLI Thread Memory):** Combine `Ctrl+G` local IDE context (**Antigravity**, **Claude Code**, **Codex**) with `agentmux`'s own persistent cross-CLI thread memory (`~/.agentmux/threads/`) and optional project notes (`.agentmux/memory.md`) — start on `opencode`, continue on `deepseek` or `cline` with zero lost context, and resume old `[MUX]` threads anytime via `Ctrl+G` (`Ctrl+N` starts a fresh thread).
 - **Safe `git worktree` isolation + TUI Diff Review (`F6`):** Toggle `Worktree: on` (or `--worktree` / MCP `worktree: true`) to run edit tasks in a detached temporary worktree, inspect the color-coded unified diff in the TUI, and press **`a` Apply** or **`x` Discard** — your main working copy is never touched until you approve.
+- **Parallel fan-out (`agentmux parallel` / MCP `run_parallel`):** Send one prompt to several backends at once for independent second opinions, or run independent edits side by side, each in its own worktree. Results come back together in task order.
+- **Verified worktree diffs (`--verify` / MCP `verify` / `[defaults] verify`):** After a worker edits inside its worktree, `agentmux` runs your check (e.g. `cargo test`) there. The result is attached to the diff, and a failing check turns the run into `verify_failed`, so broken patches never look like successes.
+- **Background jobs over MCP (`background: true`):** `run_agent`, `run_chain` and `run_parallel` can return a `job_id` immediately; poll with `job_status` / `job_result` (with `wait_sec`) and stop with `cancel_job`, so long runs never hit the host's tool-call timeout.
 - **Automatic fallback chains:** Configure `fallback = ["kilo", "cline", "deepseek"]` in `agentmux.toml` (or `--fallback kilo,cline`) so if a free-tier model hits a rate limit or fails, `agentmux` automatically retries on the next installed CLI with zero interruption.
 - **Agent Pipelines (`agentmux chain` / `Chain` field / `run_chain`):** Feed the output (and `git worktree` diff) of Agent A directly into Agent B using shorthand (`deepseek->opencode:safe-edit->claude`), reusable `[[pipelines.<name>.steps]]` in `agentmux.toml` with `{{input}}`, `{{prev}}`, `{{prev_diff}}`, `{{step.N}}`, `{{steps.<name>}}`, the TUI `Chain` row, or MCP `run_chain`.
 - **Built-in `agentmux` Skill Installer (`agentmux skill` / `F1` → `s`):** Ships an embedded [skills/agentmux/SKILL.md](skills/agentmux/SKILL.md) teaching any host agent (Antigravity, Claude Code, Codex, OpenCode, Kilo, Gemini CLI, Cline, DeepSeek) when and how to orchestrate workers and pipelines — installable in one keypress inside the TUI or via `agentmux skill install --all`.
-- **7 CLI backends in one ~2 MB Rust binary:** Route tasks to `opencode`, `kilo`, `gemini`, `claude`, `codex`, `cline`, or `deepseek` (`dsh`) with zero Node/Python wrapper overhead.
+- **10 CLI backends in one ~2 MB Rust binary:** Route tasks to `opencode`, `kilo`, `gemini`, `claude`, `codex`, `cline`, `deepseek` (`dsh`), `copilot` (GitHub Copilot CLI), `devin` (Devin CLI), or `kiro` (Kiro CLI, `kiro-cli`); Devin and Kiro are also found in their default install folders under `%LOCALAPPDATA%` when not on `PATH` with zero Node/Python wrapper overhead.
 - **Pure-Rust `ratatui` TUI (~5–15 MB RAM):** Backends status, built-in role templates (`qa`, `reviewer`, `investigator`, `implementer`, `security-auditor`, `test-writer`, `architect`, `refactorer`, `doc-writer`), `.md` role import, live JSON activity stream, and session history — works over SSH on Windows, macOS, and Linux.
 - **Windows-first reliability:** Unwraps npm/Desktop `.cmd` shims directly to native executables or `node.exe <script>` without spawning `cmd.exe`, closes `stdin = null` to prevent pipe deadlocks, kills full process trees on timeout/cancel, and isolates OpenCode state per run to avoid desktop DB locks.
 
@@ -125,10 +128,11 @@ Top-tier AI IDEs like **Antigravity**, **Claude Desktop**, **Claude Code**, **Co
 | --- | --- |
 | `agentmux tui [--attach antigravity]` | Interactive terminal UI (recommended starting point — no config required) |
 | `agentmux attach <antigravity\|claude\|codex> [id\|latest]` | Extract a clean redacted local session snapshot (0 IDE credits) and open the TUI ready for follow-up questions |
-| `agentmux run --backend <name> [--fallback a,b] [--worktree] "<prompt>"` | One-shot subagent run or quick Q&A from the shell (`-f <file>`, automatic fallback chain, isolated `git worktree` diff) |
-| `agentmux chain --steps "deepseek->opencode:safe-edit" "<prompt>"` | Sequential output → input multi-agent pipeline (`--pipeline <name>`, `-s <step>`, `--worktree`, `--list`) |
+| `agentmux run --backend <name> [--fallback a,b] [--worktree [--verify "<cmd>"]] "<prompt>"` | One-shot subagent run or quick Q&A from the shell (`-f <file>`, automatic fallback chain, isolated `git worktree` diff checked by `--verify`) |
+| `agentmux chain --steps "deepseek->opencode:safe-edit" "<prompt>"` | Sequential output → input multi-agent pipeline (`--pipeline <name>`, `-s <step>`, `--worktree`, `--verify "<cmd>"`, `--list`) |
+| `agentmux parallel -b gemini,codex,opencode "<prompt>"` | Same prompt on several backends/roles at once (`-a <role>`, `--worktree`, `--verify "<cmd>"`, `--max-concurrency N`) |
 | `agentmux skill [status\|install --all\|remove\|print]` | Install or manage the built-in `agentmux` skill across detected CLI & IDE skill folders |
-| `agentmux doctor [--json]` | Detect installed CLI backends (`opencode`, `kilo`, `gemini`, `claude`, `codex`, `cline`, `deepseek`) |
+| `agentmux doctor [--json]` | Detect installed CLI backends (`opencode`, `kilo`, `gemini`, `claude`, `codex`, `cline`, `deepseek`, `copilot`, `devin`, `kiro`) |
 | `agentmux sessions [ide] [--json]` | List recent local IDE sessions with short IDs and titles |
 | `agentmux list [--json]` | List configured roles (if using `agentmux.toml`) |
 | `agentmux serve` *(optional)* | Run as an MCP stdio server for Manager IDE integration |
@@ -174,7 +178,7 @@ You can create and edit roles visually inside `agentmux tui` (`F2 Roles` → `t`
 ```toml
 [defaults]
 permission = "read-only"
-timeout_sec = 180
+timeout_sec = 0 # 0 = no timeout
 isolate_state = true
 
 [agents.reviewer]
@@ -190,7 +194,10 @@ Even without `agentmux.toml`, MCP `run_agent` works out of the box when your IDE
 **MCP Tools exposed by `agentmux serve`:**
 - `list_backends` — Detects installed CLI backends and how each binary/shim is resolved.
 - `list_agents` — Lists configured worker roles from `agentmux.toml`.
-- `run_agent` — Delegates a task to a configured `agent` role and/or explicit `backend` (`model`, `permission`: `read-only` / `safe-edit` / `yolo`, `files`, `session_id`, `fallback`, `worktree`, `timeout_sec`).
+- `run_agent` — Delegates a task to a configured `agent` role and/or explicit `backend` (`model`, `permission`: `read-only` / `safe-edit` / `yolo`, `files`, `session_id`, `fallback`, `worktree`, `verify`, `timeout_sec`, `background`).
+- `list_pipelines` / `run_chain` — Lists and runs sequential output → input pipelines (`steps`, `pipeline`, `worktree`, `verify`, `background`).
+- `run_parallel` — Runs independent tasks concurrently (`tasks` and/or `backends` shorthand, shared `prompt`/`cwd`/`permission`/`worktree`/`verify`, `max_concurrency`, `background`).
+- `job_status` / `job_result` / `cancel_job` — Track, collect (`wait_sec` up to 300) and cancel background jobs. Jobs live in memory only while `agentmux serve` runs.
 
 </details>
 
