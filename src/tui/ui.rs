@@ -275,7 +275,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         match app.tab {
             Tab::Backends => &[
                 ("↑↓", "select"),
-                ("r", "re-detect"),
+                ("r", "re-detect + quota"),
                 ("s", "skills"),
                 ("Enter", "use backend"),
                 ("Ctrl+G", "IDE session"),
@@ -794,13 +794,13 @@ fn draw_backends(frame: &mut Frame, area: Rect, app: &mut App) {
         let rows = Layout::vertical([
             Constraint::Length(6),
             Constraint::Min(8),
-            Constraint::Length(8),
+            Constraint::Length(12),
         ])
         .split(area);
         draw_logo_hero(frame, rows[0], app);
         (rows[1], rows[2])
     } else {
-        let rows = Layout::vertical([Constraint::Min(8), Constraint::Length(8)]).split(area);
+        let rows = Layout::vertical([Constraint::Min(8), Constraint::Length(12)]).split(area);
         (rows[0], rows[1])
     };
 
@@ -811,12 +811,13 @@ fn draw_backends(frame: &mut Frame, area: Rect, app: &mut App) {
     let width = inner.width as usize;
     let mut lines = vec![Line::from(Span::styled(
         format!(
-            "  {:<11}{:<9}{:<24}{}",
-            "BACKEND", "STATUS", "RESOLUTION", "COMMAND"
+            "  {:<11}{:<9}{:<22}{:<24}{}",
+            "BACKEND", "STATUS", "QUOTA", "RESOLUTION", "COMMAND"
         ),
         Style::default().fg(th().text_muted).add_modifier(Modifier::BOLD),
     ))];
 
+    let now = crate::quota::now_unix();
     for (i, b) in app.backends.iter().enumerate() {
         let selected = i == app.backend_sel;
         let status = if b.available { "ready" } else { "missing" };
@@ -830,7 +831,12 @@ fn draw_backends(frame: &mut Frame, area: Rect, app: &mut App) {
             (Some(p), false) => format!("{p} {}", b.prefix_args.join(" ")),
             (None, _) => "-".to_string(),
         };
-        let cmd_width = width.saturating_sub(1 + 2 + 11 + 9 + 24 + 1);
+        let (quota_text, quota_fg) = match &b.quota {
+            Some(q) => (crate::quota::display::cell(q, now), quota_color(q.level)),
+            None if b.available => ("…".to_string(), th().dim),
+            None => ("-".to_string(), th().dim),
+        };
+        let cmd_width = width.saturating_sub(1 + 2 + 11 + 9 + 22 + 24 + 1);
         lines.push(
             Line::from(vec![
                 Span::styled(
@@ -846,6 +852,10 @@ fn draw_backends(frame: &mut Frame, area: Rect, app: &mut App) {
                 Span::styled(
                     format!("{:<9}", status),
                     Style::default().fg(status_color),
+                ),
+                Span::styled(
+                    format!("{:<22}", truncate_end(&quota_text, 21)),
+                    Style::default().fg(quota_fg),
                 ),
                 Span::styled(
                     format!("{:<24}", resolution),
@@ -871,7 +881,12 @@ fn draw_logo_hero(frame: &mut Frame, area: Rect, app: &App) {
     let ready = app.backends.iter().filter(|b| b.available).count();
     let total = app.backends.len();
     lines.push(Line::from(""));
-    lines.push(Line::from(vec![
+    let limited = app
+        .backends
+        .iter()
+        .filter(|b| b.quota.as_ref().is_some_and(|q| q.level == crate::quota::QuotaLevel::Exhausted))
+        .count();
+    let mut spans = vec![
         Span::styled(
             "Save premium IDE credits",
             Style::default().fg(th().text).add_modifier(Modifier::BOLD),
@@ -881,10 +896,18 @@ fn draw_logo_hero(frame: &mut Frame, area: Rect, app: &App) {
             format!("● {ready}/{total} CLIs ready"),
             Style::default().fg(th().ok).add_modifier(Modifier::BOLD),
         ),
-        Span::styled("  ·  ", Style::default().fg(th().dim)),
-        Span::styled("Ctrl+G ", Style::default().fg(th().accent_alt).add_modifier(Modifier::BOLD)),
-        Span::styled("shared IDE memory", Style::default().fg(th().text_muted)),
-    ]));
+    ];
+    if limited > 0 {
+        spans.push(Span::styled("  ·  ", Style::default().fg(th().dim)));
+        spans.push(Span::styled(
+            format!("● {limited} limited"),
+            Style::default().fg(th().err).add_modifier(Modifier::BOLD),
+        ));
+    }
+    spans.push(Span::styled("  ·  ", Style::default().fg(th().dim)));
+    spans.push(Span::styled("Ctrl+G ", Style::default().fg(th().accent_alt).add_modifier(Modifier::BOLD)));
+    spans.push(Span::styled("shared IDE memory", Style::default().fg(th().text_muted)));
+    lines.push(Line::from(spans));
     frame.render_widget(
         Paragraph::new(lines)
             .alignment(Alignment::Center)
@@ -919,6 +942,12 @@ fn backend_detail_lines(app: &App) -> Vec<Line<'static>> {
             },
         ),
     ];
+    if let Some(q) = &b.quota {
+        let rows = crate::quota::display::detail(q, crate::quota::now_unix());
+        for (offset, (k, v)) in rows.into_iter().enumerate() {
+            lines.insert(1 + offset, kv(&k, v));
+        }
+    }
     if let Some(target) = app
         .skill_targets
         .iter()
@@ -2648,6 +2677,15 @@ fn render_agentmux_logo(bg: Color) -> Vec<Line<'static>> {
     lines
 }
 
+fn quota_color(level: crate::quota::QuotaLevel) -> Color {
+    match level {
+        crate::quota::QuotaLevel::Ok => th().ok,
+        crate::quota::QuotaLevel::Low => th().warn,
+        crate::quota::QuotaLevel::Exhausted => th().err,
+        crate::quota::QuotaLevel::Unknown => th().dim,
+    }
+}
+
 fn kv(key: &str, value: String) -> Line<'static> {
     Line::from(vec![
         Span::styled(format!("{key:<13}"), Style::default().fg(th().text_muted)),
@@ -2834,6 +2872,33 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect()
+    }
+
+    #[test]
+    fn backends_tab_shows_quota_column_and_detail() {
+        let mut app = test_app();
+        app.tab = Tab::Backends;
+        let idx = app.backends.iter().position(|b| b.backend == BackendKind::Claude).unwrap();
+        app.backend_sel = idx;
+        app.backends[idx].available = true;
+        let mut status = crate::quota::QuotaStatus::unknown("oauth/usage", None, Some(crate::quota::now_unix()));
+        status.level = crate::quota::QuotaLevel::Ok;
+        status.windows.push(crate::quota::QuotaWindow {
+            label: "5h".into(),
+            used_percent: Some(62.0),
+            resets_at_unix: None,
+        });
+        app.apply_quota(BackendKind::Claude, status);
+        let text = render(&mut app, 140, 40);
+        assert!(text.contains("QUOTA"));
+        assert!(text.contains("62%"));
+
+        let detail: String = backend_detail_lines(&app)
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
+            .collect();
+        assert!(detail.contains("62% used"));
+        assert!(detail.contains("oauth/usage"));
     }
 
     #[test]

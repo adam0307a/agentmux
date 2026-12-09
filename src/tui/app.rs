@@ -449,6 +449,8 @@ pub enum RunEvent {
         load_id: u64,
         sessions: Vec<IdeSession>,
     },
+    /// A backend's quota changed (startup fetch, after a run, `r`, or a rate-limit mark).
+    QuotaUpdated(BackendKind, crate::quota::QuotaStatus),
 }
 
 /// Which Run-tab input owns the active `@` file picker popup.
@@ -1695,8 +1697,10 @@ impl App {
                 }
             }
             KeyCode::Char('r') => {
+                crate::quota::STORE.clear_marks();
                 self.refresh_backends();
-                self.set_status("Backends re-detected.", MsgKind::Info);
+                self.start_quota_refresh();
+                self.set_status("Backends re-detected; refreshing quota…", MsgKind::Info);
             }
             KeyCode::Char('s') => self.open_skill_modal(),
             KeyCode::Enter => self.use_selected_backend(),
@@ -2941,6 +2945,24 @@ impl App {
 
     // ----- actions ----------------------------------------------------------
 
+    pub fn apply_quota(&mut self, backend: BackendKind, status: crate::quota::QuotaStatus) {
+        if let Some(info) = self.backends.iter_mut().find(|b| b.backend == backend) {
+            info.quota = Some(status);
+        }
+    }
+
+    /// Fetch quota for every installed backend in the background.
+    pub fn start_quota_refresh(&self) {
+        if cfg!(test) {
+            return;
+        }
+        let ready: Vec<BackendKind> =
+            self.backends.iter().filter(|b| b.available).map(|b| b.backend).collect();
+        tokio::spawn(async move {
+            crate::quota::refresh_many(&ready).await;
+        });
+    }
+
     pub fn refresh_backends(&mut self) {
         self.backends = detect_all_backends();
         self.deepseek_default_model = crate::backends::deepseek::detect_active_model_label();
@@ -3996,6 +4018,7 @@ impl App {
             RunEvent::Output(ProcessEvent::Stdout(chunk)) => self.ingest_stdout(&chunk),
             RunEvent::Output(ProcessEvent::Stderr(chunk)) => self.ingest_stderr(&chunk),
             RunEvent::Finished(result) => self.finish_run(result),
+            RunEvent::QuotaUpdated(backend, status) => self.apply_quota(backend, status),
             RunEvent::SessionsLoaded { load_id, sessions } => {
                 if let Some(picker) = self.session_picker.as_mut()
                     && picker.load_id == load_id
@@ -4353,6 +4376,15 @@ fn sanitize_label(label: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_event_updates_backend_row() {
+        let mut app = test_app();
+        let status = crate::quota::QuotaStatus::unknown("local", None, None);
+        app.handle_run_event(RunEvent::QuotaUpdated(BackendKind::Codex, status.clone()));
+        let row = app.backends.iter().find(|b| b.backend == BackendKind::Codex).unwrap();
+        assert_eq!(row.quota.as_ref(), Some(&status));
+    }
 
     fn test_app() -> App {
         let cfg = AppConfig::default();

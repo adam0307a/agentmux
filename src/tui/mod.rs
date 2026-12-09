@@ -76,7 +76,9 @@ pub async fn run(cfg: AppConfig, startup_attach: Option<StartupAttach>) -> Resul
     });
 
     let (run_tx, mut run_rx) = mpsc::unbounded_channel::<RunEvent>();
+    spawn_quota_forwarder(run_tx.clone());
     let mut app = App::new(cfg, run_tx);
+    app.start_quota_refresh();
     if let Some(attach) = startup_attach {
         app.apply_startup_attach(attach);
     }
@@ -125,4 +127,23 @@ async fn event_loop(
             _ = ticker.tick() => app.on_tick(),
         }
     }
+}
+
+/// Relay quota store updates into the UI event loop.
+fn spawn_quota_forwarder(tx: mpsc::UnboundedSender<RunEvent>) {
+    let mut rx = crate::quota::STORE.subscribe();
+    tokio::spawn(async move {
+        use tokio::sync::broadcast::error::RecvError;
+        loop {
+            match rx.recv().await {
+                Ok((backend, status)) => {
+                    if tx.send(RunEvent::QuotaUpdated(backend, status)).is_err() {
+                        break;
+                    }
+                }
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => break,
+            }
+        }
+    });
 }
