@@ -8,7 +8,10 @@ pub mod time;
 pub mod claude;
 pub mod codex;
 pub mod copilot;
+pub mod deepseek;
 pub mod gemini;
+pub mod kilo;
+pub mod kiro;
 
 use serde::Serialize;
 
