@@ -298,6 +298,7 @@ mod tests {
                 program: None,
                 prefix_args: Vec::new(),
                 resolution_kind: None,
+                quota: None,
             })
             .collect()
     }

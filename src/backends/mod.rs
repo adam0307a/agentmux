@@ -199,6 +199,8 @@ pub struct BackendInfo {
     pub prefix_args: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolution_kind: Option<ResolutionKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota: Option<crate::quota::QuotaStatus>,
 }
 
 /// Return true when `path` ends with a common raster image extension.
@@ -297,6 +299,7 @@ pub fn resolve_cli_or_install_dir(
 
 /// Probe `PATH` (and known Desktop install locations) for all supported external CLI backends.
 pub fn detect_all_backends() -> Vec<BackendInfo> {
+    let now = crate::quota::now_unix();
     BackendKind::all()
         .iter()
         .map(|&backend| {
@@ -313,6 +316,7 @@ pub fn detect_all_backends() -> Vec<BackendInfo> {
                     program: Some(cmd.program.to_string_lossy().into_owned()),
                     prefix_args: cmd.prefix_args,
                     resolution_kind: Some(cmd.resolution_kind),
+                    quota: crate::quota::STORE.current(backend, now),
                 },
                 None => BackendInfo {
                     backend,
@@ -320,6 +324,7 @@ pub fn detect_all_backends() -> Vec<BackendInfo> {
                     program: None,
                     prefix_args: Vec::new(),
                     resolution_kind: None,
+                    quota: crate::quota::STORE.current(backend, now),
                 },
             }
         })
@@ -368,10 +373,25 @@ pub async fn execute_backend(mut req: RunRequest) -> Result<RunResult> {
     let primary = req.backend;
     let chain = build_fallback_chain(primary, &req.fallback);
     let mut attempted = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
     let mut last_result: Option<RunResult> = None;
     let mut last_err: Option<anyhow::Error> = None;
 
     for (idx, &candidate) in chain.iter().enumerate() {
+        let now = crate::quota::now_unix();
+        if let Some(hint) = crate::quota::STORE
+            .current(candidate, now)
+            .and_then(|s| crate::quota::exhausted_hint(&s, now))
+        {
+            if let Some(tx) = &req.events {
+                let _ = tx.send(ProcessEvent::Stderr(format!(
+                    "[quota] {candidate} exhausted ({hint}) — skipping
+"
+                )));
+            }
+            skipped.push(format!("{candidate} ({hint})"));
+            continue;
+        }
         if idx > 0 {
             if req.cancel.as_ref().is_some_and(|c| *c.borrow()) {
                 break;
@@ -379,8 +399,9 @@ pub async fn execute_backend(mut req: RunRequest) -> Result<RunResult> {
             if !is_backend_available(candidate) {
                 continue;
             }
-            if let Some(tx) = &req.events {
-                let prev = attempted.last().copied().unwrap_or(primary);
+            if let Some(tx) = &req.events
+                && let Some(prev) = attempted.last()
+            {
                 let _ = tx.send(ProcessEvent::Stderr(format!(
                     "[fallback] {prev} failed — retrying with {candidate} (auto default model)\n"
                 )));
@@ -396,7 +417,9 @@ pub async fn execute_backend(mut req: RunRequest) -> Result<RunResult> {
             attempt_req.session_id = None;
         }
 
-        match execute_single_backend(attempt_req).await {
+        let outcome = execute_single_backend(attempt_req).await;
+        crate::quota::after_run(candidate, run_failure_text(&outcome).as_deref());
+        match outcome {
             Ok(res) if res.status == "success" => {
                 last_result = Some(res);
                 last_err = None;
@@ -420,10 +443,15 @@ pub async fn execute_backend(mut req: RunRequest) -> Result<RunResult> {
             }
             return Err(err);
         }
-        (None, None) => unreachable!("fallback chain always contains primary backend"),
+        (None, None) => {
+            if let Some(ref wt) = wt_handle {
+                let _ = worktree::remove_worktree(&wt.repo_root, &wt.worktree_dir);
+            }
+            return Err(anyhow::anyhow!(no_candidate_message(&skipped)));
+        }
     };
 
-    if attempted.len() > 1 {
+    if attempted.len() > 1 || !skipped.is_empty() {
         final_result.attempted_backends = attempted;
         if final_result.backend != primary {
             final_result.fallback_from = Some(primary);
@@ -490,6 +518,24 @@ pub async fn execute_backend(mut req: RunRequest) -> Result<RunResult> {
     Ok(final_result)
 }
 
+/// Text to scan for rate-limit markers; `None` for successful runs.
+fn run_failure_text(outcome: &Result<RunResult>) -> Option<String> {
+    match outcome {
+        Ok(res) if res.status == "success" => None,
+        Ok(res) => Some(format!("{}
+{}", res.stderr_excerpt.as_deref().unwrap_or(""), res.result)),
+        Err(err) => Some(format!("{err:#}")),
+    }
+}
+
+fn no_candidate_message(skipped: &[String]) -> String {
+    if skipped.is_empty() {
+        "no backend in the chain could be run".to_string()
+    } else {
+        format!("every backend in the chain is out of quota: {}", skipped.join(", "))
+    }
+}
+
 async fn execute_single_backend(req: RunRequest) -> Result<RunResult> {
     match req.backend {
         BackendKind::Opencode | BackendKind::Kilo => opencode::run(req).await,
@@ -528,6 +574,41 @@ mod tests {
                 BackendKind::Cline,
                 BackendKind::Deepseek,
             ]
+        );
+    }
+
+    fn result_with(status: &str, stderr: Option<&str>) -> RunResult {
+        RunResult {
+            status: status.to_string(),
+            backend: BackendKind::Claude,
+            agent: None,
+            model: None,
+            result: String::new(),
+            session_id: None,
+            exit_code: None,
+            execution_time_ms: 0,
+            stderr_excerpt: stderr.map(String::from),
+            fallback_from: None,
+            attempted_backends: Vec::new(),
+            worktree: None,
+        }
+    }
+
+    #[test]
+    fn failure_text_only_for_failed_runs() {
+        assert_eq!(run_failure_text(&Ok(result_with("success", Some("429")))), None);
+        let text = run_failure_text(&Ok(result_with("error", Some("429 Too Many Requests")))).unwrap();
+        assert!(crate::quota::looks_rate_limited(&text));
+        let err: Result<RunResult> = Err(anyhow::anyhow!("rate limit hit"));
+        assert!(crate::quota::looks_rate_limited(&run_failure_text(&err).unwrap()));
+    }
+
+    #[test]
+    fn no_candidate_message_lists_skipped_backends() {
+        assert_eq!(no_candidate_message(&[]), "no backend in the chain could be run");
+        assert_eq!(
+            no_candidate_message(&["claude (resets in 2h14m)".into(), "codex (resets in 41m)".into()]),
+            "every backend in the chain is out of quota: claude (resets in 2h14m), codex (resets in 41m)"
         );
     }
 }
