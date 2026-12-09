@@ -5,6 +5,7 @@ mod memory;
 mod parallel;
 mod pipeline;
 mod process;
+mod quota;
 mod resolver;
 mod roles;
 mod sessions;
