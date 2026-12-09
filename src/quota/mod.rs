@@ -1,6 +1,8 @@
 //! Per-backend quota visibility.
 //! Design: docs/superpowers/specs/2026-12-09-agent-quota-design.md
 
+pub mod creds;
+pub mod http;
 pub mod store;
 pub mod time;
 
