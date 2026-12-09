@@ -327,7 +327,7 @@ async fn main() -> Result<()> {
                         (Some(p), false) => format!("{p} {}", b.prefix_args.join(" ")),
                         (None, _) => "-".to_string(),
                     };
-                    println!("{:<10} {:<10} {:<22} {:<24} {}", b.backend, status, quota, res, cmd);
+                    println!("{:<10} {:<10} {:<22} {:<24} {}", b.backend.to_string(), status, quota, res, cmd);
                 }
             }
         }

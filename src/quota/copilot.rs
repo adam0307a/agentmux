@@ -21,6 +21,10 @@ pub fn parse(v: &Value, _now: i64) -> Result<ProviderData, FetchError> {
             any_unlimited = true;
             continue;
         }
+        // An entitlement of 0 means the plan has no such quota (e.g. premium on Copilot Free).
+        if s.get("entitlement").and_then(Value::as_f64) == Some(0.0) {
+            continue;
+        }
         let Some(remaining) = s.get("percent_remaining").and_then(Value::as_f64) else { continue };
         windows.push(QuotaWindow {
             label: label.to_string(),
@@ -73,6 +77,23 @@ mod tests {
         assert_eq!(d.windows[0].label, "premium");
         assert_eq!(d.windows[0].used_percent, Some(70.0));
         assert_eq!(d.windows[0].resets_at_unix, Some(1_798_761_600));
+    }
+
+    #[test]
+    fn free_plan_ignores_zero_entitlement_premium() {
+        let v = json!({
+            "copilot_plan": "individual",
+            "quota_reset_date": "2027-01-01",
+            "quota_snapshots": {
+                "chat": {"entitlement": 200, "remaining": 198, "percent_remaining": 99.0, "unlimited": false},
+                "completions": {"entitlement": 2000, "remaining": 2000, "percent_remaining": 100.0, "unlimited": false},
+                "premium_interactions": {"entitlement": 0, "remaining": 0, "percent_remaining": 0.0, "unlimited": false}
+            }
+        });
+        let d = parse(&v, 0).unwrap();
+        assert_eq!(d.windows.len(), 1);
+        assert_eq!(d.windows[0].label, "chat");
+        assert_eq!(d.windows[0].used_percent, Some(1.0));
     }
 
     #[test]
