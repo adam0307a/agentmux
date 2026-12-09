@@ -140,7 +140,9 @@ impl AppConfig {
             .with_context(|| format!("Failed to read config file: {}", path.display()))?;
         let mut cfg: AppConfig = toml::from_str(&raw)
             .with_context(|| format!("Failed to parse TOML config: {}", path.display()))?;
-        let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let abs = strip_verbatim_prefix(
+            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+        );
         cfg.base_dir = abs.parent().map(Path::to_path_buf);
         cfg.loaded_from = Some(abs);
         Ok(cfg)
@@ -207,9 +209,35 @@ pub fn home_dir() -> Option<PathBuf> {
     }
 }
 
+/// `canonicalize` on Windows returns `\\?\C:\...` paths; drop the verbatim prefix for local
+/// drive paths so they display normally and work with tools that reject it. UNC
+/// (`\\?\UNC\...`) paths are left untouched.
+fn strip_verbatim_prefix(p: PathBuf) -> PathBuf {
+    match p.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) if !rest.starts_with(r"UNC\") => PathBuf::from(rest),
+        _ => p,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strips_verbatim_prefix_from_drive_paths_only() {
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\me\agentmux.toml")),
+            PathBuf::from(r"C:\Users\me\agentmux.toml")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\a.toml")),
+            PathBuf::from(r"\\?\UNC\server\share\a.toml")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from("/home/me/a.toml")),
+            PathBuf::from("/home/me/a.toml")
+        );
+    }
 
     #[test]
     fn parses_example_config_and_resolves_prompt_file() {
