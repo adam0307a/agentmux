@@ -190,7 +190,6 @@ pub async fn refresh_many(backends: &[BackendKind]) {
 }
 
 const RATE_LIMIT_MARKERS: &[&str] = &[
-    "429",
     "rate limit",
     "rate_limit",
     "ratelimit",
@@ -203,9 +202,20 @@ const RATE_LIMIT_MARKERS: &[&str] = &[
     "credit balance is too low",
 ];
 
+/// True when `t` contains "429" as a standalone number (not adjacent to another ASCII digit).
+fn has_status_429(t: &str) -> bool {
+    let bytes = t.as_bytes();
+    t.match_indices("429").any(|(i, _)| {
+        let before_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+        let after = i + 3;
+        let after_ok = after >= bytes.len() || !bytes[after].is_ascii_digit();
+        before_ok && after_ok
+    })
+}
+
 pub fn looks_rate_limited(text: &str) -> bool {
     let t = text.to_ascii_lowercase();
-    RATE_LIMIT_MARKERS.iter().any(|m| t.contains(m))
+    RATE_LIMIT_MARKERS.iter().any(|m| t.contains(m)) || has_status_429(&t)
 }
 
 /// Called after every backend attempt: count it, mark rate limits, refresh in background.
@@ -302,6 +312,16 @@ mod tests {
         assert!(looks_rate_limited("Claude usage limit reached. Resets 5pm"));
         assert!(looks_rate_limited("API error: Insufficient Balance"));
         assert!(!looks_rate_limited("compile error in main.rs"));
+    }
+
+    #[test]
+    fn bare_429_inside_numbers_is_not_a_rate_limit() {
+        assert!(!looks_rate_limited("error at src/foo.rs:4291"));
+        assert!(!looks_rate_limited("listening on port 14290"));
+        assert!(!looks_rate_limited("used 1429 tokens"));
+        assert!(looks_rate_limited("HTTP 429"));
+        assert!(looks_rate_limited("status=429, retry later"));
+        assert!(looks_rate_limited("429"));
     }
 
     #[test]
