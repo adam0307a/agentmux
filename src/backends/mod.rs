@@ -385,8 +385,7 @@ pub async fn execute_backend(mut req: RunRequest) -> Result<RunResult> {
         {
             if let Some(tx) = &req.events {
                 let _ = tx.send(ProcessEvent::Stderr(format!(
-                    "[quota] {candidate} exhausted ({hint}) — skipping
-"
+                    "[quota] {candidate} exhausted ({hint}) — skipping\n"
                 )));
             }
             skipped.push(format!("{candidate} ({hint})"));
@@ -418,7 +417,9 @@ pub async fn execute_backend(mut req: RunRequest) -> Result<RunResult> {
         }
 
         let outcome = execute_single_backend(attempt_req).await;
-        crate::quota::after_run(candidate, run_failure_text(&outcome).as_deref());
+        let cancelled_run = req.cancel.as_ref().is_some_and(|c| *c.borrow());
+        let failure = if cancelled_run { None } else { run_failure_text(&outcome) };
+        crate::quota::after_run(candidate, failure.as_deref());
         match outcome {
             Ok(res) if res.status == "success" => {
                 last_result = Some(res);
@@ -518,12 +519,16 @@ pub async fn execute_backend(mut req: RunRequest) -> Result<RunResult> {
     Ok(final_result)
 }
 
-/// Text to scan for rate-limit markers; `None` for successful runs.
+/// Text to scan for rate-limit markers: the tail of stderr (or the error text) of a failed
+/// run. Model output is never scanned, and timeouts/cancellations say nothing about quota.
 fn run_failure_text(outcome: &Result<RunResult>) -> Option<String> {
     match outcome {
-        Ok(res) if res.status == "success" => None,
-        Ok(res) => Some(format!("{}
-{}", res.stderr_excerpt.as_deref().unwrap_or(""), res.result)),
+        Ok(res) if matches!(res.status.as_str(), "success" | "timeout" | "cancelled") => None,
+        Ok(res) => {
+            let stderr = res.stderr_excerpt.as_deref().unwrap_or("");
+            let lines: Vec<&str> = stderr.lines().collect();
+            Some(lines[lines.len().saturating_sub(20)..].join("\n"))
+        }
         Err(err) => Some(format!("{err:#}")),
     }
 }
@@ -601,6 +606,66 @@ mod tests {
         assert!(crate::quota::looks_rate_limited(&text));
         let err: Result<RunResult> = Err(anyhow::anyhow!("rate limit hit"));
         assert!(crate::quota::looks_rate_limited(&run_failure_text(&err).unwrap()));
+    }
+
+    #[test]
+    fn timeout_and_model_output_are_never_scanned() {
+        let mut timeout = result_with("timeout", Some("rate limit"));
+        timeout.result = "partial output: rate limit".to_string();
+        assert_eq!(run_failure_text(&Ok(timeout)), None);
+        assert_eq!(run_failure_text(&Ok(result_with("cancelled", Some("429")))), None);
+
+        let mut error = result_with("error", Some("tool crashed"));
+        error.result = "the API returned HTTP 429".to_string();
+        let text = run_failure_text(&Ok(error)).unwrap();
+        assert!(!crate::quota::looks_rate_limited(&text));
+    }
+
+    #[test]
+    fn only_last_20_stderr_lines_are_scanned() {
+        let mut stderr = String::from("429 Too Many Requests\n");
+        for i in 0..20 {
+            stderr.push_str(&format!("line {i}\n"));
+        }
+        let text = run_failure_text(&Ok(result_with("error", Some(&stderr)))).unwrap();
+        assert!(!crate::quota::looks_rate_limited(&text));
+    }
+
+    #[tokio::test]
+    async fn exhausted_primary_is_skipped_without_spawning() {
+        // Kiro is touched by no other test, so the global store mark cannot leak elsewhere.
+        let kind = BackendKind::Kiro;
+        crate::quota::STORE.mark_exhausted(kind, None, crate::quota::now_unix());
+        let (tx, mut rx) = mpsc::unbounded_channel::<ProcessEvent>();
+        let req = RunRequest {
+            backend: kind,
+            agent_name: None,
+            system_prompt: None,
+            prompt: "hi".to_string(),
+            cwd: PathBuf::from("."),
+            model: None,
+            cli_agent: None,
+            variant: None,
+            permission: PermissionMode::ReadOnly,
+            files: Vec::new(),
+            session_id: None,
+            timeout_sec: 5,
+            isolate_state: false,
+            fallback: Vec::new(),
+            worktree: false,
+            verify: None,
+            events: Some(tx),
+            cancel: None,
+        };
+        let err = execute_backend(req).await.unwrap_err().to_string();
+        assert!(err.contains("out of quota"), "{err}");
+        let mut saw_skip = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let ProcessEvent::Stderr(line) = ev {
+                saw_skip |= line.contains("[quota]") && line.contains("skipping");
+            }
+        }
+        assert!(saw_skip);
     }
 
     #[test]
