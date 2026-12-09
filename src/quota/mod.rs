@@ -195,7 +195,7 @@ async fn fetch_provider(backend: BackendKind) -> Option<(&'static str, Result<Pr
         BackendKind::Kilo => (kilo::SOURCE, kilo::fetch),
         BackendKind::Deepseek => (deepseek::SOURCE, deepseek::fetch),
         BackendKind::Kiro => return Some((kiro::SOURCE, kiro::fetch().await)),
-        BackendKind::Opencode | BackendKind::Cline | BackendKind::Devin => return None,
+        BackendKind::Opencode | BackendKind::Cline | BackendKind::Devin | BackendKind::Agy => return None,
     };
     let result = match crate::config::home_dir() {
         Some(home) => tokio::task::spawn_blocking(move || f(&home, now))

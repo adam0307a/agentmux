@@ -97,6 +97,7 @@ impl SkillTargetKind {
             // Devin already loads skills from the shared `~/.agents/skills` folder.
             BackendKind::Devin => SkillTargetKind::SharedAgents,
             BackendKind::Kiro => SkillTargetKind::Kiro,
+            BackendKind::Agy => SkillTargetKind::Antigravity,
         }
     }
 
