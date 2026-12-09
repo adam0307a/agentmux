@@ -70,7 +70,7 @@ pub struct QuotaStatus {
     pub error: Option<String>,
     /// When a fetched Exhausted level stops blocking (unix seconds); only set for fetched
     /// Exhausted data, computed from the windows that can actually block.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "time::ser_opt_rfc3339")]
     pub exhausted_until: Option<i64>,
 }
 
@@ -182,7 +182,7 @@ pub fn compute_exhausted_until(data: &ProviderData, fetched_at: i64) -> i64 {
     end.unwrap_or(fallback)
 }
 
-type FetchFn =fn(&Path, i64) -> Result<ProviderData, FetchError>;
+type FetchFn = fn(&Path, i64) -> Result<ProviderData, FetchError>;
 
 /// Fetch raw data for `backend`. `None` for backends without a quota API.
 async fn fetch_provider(backend: BackendKind) -> Option<(&'static str, Result<ProviderData, FetchError>)> {
@@ -371,6 +371,10 @@ mod tests {
         assert_eq!(json["level"], "exhausted");
         assert_eq!(json["fetched_at"], "2026-01-22T09:00:00Z");
         assert_eq!(json["windows"][0]["resets_at"], "2026-01-22T09:00:00Z");
+        assert!(json.get("exhausted_until").is_none());
+        s.exhausted_until = Some(1_769_072_400);
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["exhausted_until"], "2026-01-22T09:00:00Z");
     }
 
     #[test]
