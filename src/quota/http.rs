@@ -38,6 +38,7 @@ pub fn get_json(url: &str, headers: &[(&str, &str)]) -> Result<Value, FetchError
     resp.body_mut().read_json::<Value>().map_err(|_| FetchError::Format)
 }
 
+/// POST a JSON body and read a JSON answer (Connect RPC style endpoints).
 pub fn post_json(url: &str, headers: &[(&str, &str)], body: &Value) -> Result<Value, FetchError> {
     let mut req = agent().post(url);
     for (k, v) in headers {

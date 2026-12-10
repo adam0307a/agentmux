@@ -89,6 +89,7 @@ impl QuotaStore {
                         .then(|| compute_exhausted_until(&data, now)),
                     windows: data.windows,
                     balance: data.balance,
+                    usage: data.usage,
                     runs_today: 0,
                     source: source.to_string(),
                     fetched_at: Some(now),
@@ -98,7 +99,7 @@ impl QuotaStore {
                 Err(err) => {
                     let reason = err.reason(cli_name(backend));
                     match e.fetched.take() {
-                        Some(prev) if !prev.windows.is_empty() || prev.balance.is_some() => {
+                        Some(prev) if !prev.windows.is_empty() || prev.balance.is_some() || prev.usage.is_some() => {
                             // A failed fetch must never keep a backend blocked.
                             let level = if prev.level == QuotaLevel::Exhausted {
                                 QuotaLevel::Unknown
@@ -217,9 +218,9 @@ mod tests {
     #[test]
     fn clear_marks_unblocks() {
         let store = QuotaStore::new();
-        store.mark_exhausted(BackendKind::Gemini, Some(NOW + 3600), NOW);
+        store.mark_exhausted(BackendKind::Codex, Some(NOW + 3600), NOW);
         store.clear_marks();
-        assert_eq!(store.current(BackendKind::Gemini, NOW).unwrap().level, QuotaLevel::Unknown);
+        assert_eq!(store.current(BackendKind::Codex, NOW).unwrap().level, QuotaLevel::Unknown);
     }
 
     #[test]
@@ -321,9 +322,9 @@ mod tests {
             exhaust_when_all: true,
             ..Default::default()
         };
-        store.apply_fetch(BackendKind::Gemini, "x", Ok(data), NOW);
-        assert_eq!(store.current(BackendKind::Gemini, NOW).unwrap().level, QuotaLevel::Exhausted);
-        assert_ne!(store.current(BackendKind::Gemini, NOW + 601).unwrap().level, QuotaLevel::Exhausted);
+        store.apply_fetch(BackendKind::Codex, "x", Ok(data), NOW);
+        assert_eq!(store.current(BackendKind::Codex, NOW).unwrap().level, QuotaLevel::Exhausted);
+        assert_ne!(store.current(BackendKind::Codex, NOW + 601).unwrap().level, QuotaLevel::Exhausted);
     }
 
     #[test]

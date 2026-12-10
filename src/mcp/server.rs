@@ -281,7 +281,7 @@ fn handle_tools_list() -> Value {
         "tools": [
             {
                 "name": "list_backends",
-                "description": "Detect installed external coding CLI backends (opencode, kilo, gemini, claude, codex, cline, deepseek, copilot, devin, kiro) and show how Windows shims/binaries are resolved. Each entry has a `quota` object; avoid backends whose quota.level is \"exhausted\".",
+                "description": "Detect installed external coding CLI backends (opencode, kilo, claude, codex, cline, deepseek, copilot, devin, kiro, agy) and show how Windows shims/binaries are resolved. Each entry has a `quota` object; avoid backends whose quota.level is \"exhausted\".",
                 "inputSchema": {
                     "type": "object",
                     "properties": {}
@@ -297,7 +297,7 @@ fn handle_tools_list() -> Value {
             },
             {
                 "name": "run_agent",
-                "description": "Delegate a task to an external coding CLI subagent (opencode, kilo, gemini, claude, codex, cline, deepseek, copilot, devin, or kiro) via a configured role (`agent`) and/or explicit `backend`. Supports multi-turn continuation via `session_id`.",
+                "description": "Delegate a task to an external coding CLI subagent (opencode, kilo, claude, codex, cline, deepseek, copilot, devin, kiro, or agy) via a configured role (`agent`) and/or explicit `backend`. Supports multi-turn continuation via `session_id`.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -311,7 +311,7 @@ fn handle_tools_list() -> Value {
                         },
                         "backend": {
                             "type": "string",
-                            "enum": ["opencode", "kilo", "gemini", "claude", "codex", "cline", "deepseek", "copilot", "devin", "kiro"],
+                            "enum": ["opencode", "kilo", "claude", "codex", "cline", "deepseek", "copilot", "devin", "kiro", "agy"],
                             "description": "External CLI backend to run (required if agent is omitted, or overrides the role's backend)."
                         },
                         "prompt": {
@@ -361,7 +361,7 @@ fn handle_tools_list() -> Value {
                             "type": "array",
                             "items": {
                                 "type": "string",
-                                "enum": ["opencode", "kilo", "gemini", "claude", "codex", "cline", "deepseek", "copilot", "devin", "kiro"]
+                                "enum": ["opencode", "kilo", "claude", "codex", "cline", "deepseek", "copilot", "devin", "kiro", "agy"]
                             },
                             "description": "Optional ordered fallback backends tried automatically if the primary backend fails or hits rate limits."
                         },
@@ -416,7 +416,7 @@ fn handle_tools_list() -> Value {
                                             "agent": { "type": "string" },
                                             "backend": {
                                                 "type": "string",
-                                                "enum": ["opencode", "kilo", "gemini", "claude", "codex", "cline", "deepseek", "copilot", "devin", "kiro"]
+                                                "enum": ["opencode", "kilo", "claude", "codex", "cline", "deepseek", "copilot", "devin", "kiro", "agy"]
                                             },
                                             "model": { "type": "string" },
                                             "permission": {
@@ -480,7 +480,7 @@ fn handle_tools_list() -> Value {
                         },
                         "backends": {
                             "type": "array",
-                            "items": { "type": "string", "enum": ["opencode", "kilo", "gemini", "claude", "codex", "cline", "deepseek", "copilot", "devin", "kiro"] },
+                            "items": { "type": "string", "enum": ["opencode", "kilo", "claude", "codex", "cline", "deepseek", "copilot", "devin", "kiro", "agy"] },
                             "description": "Shorthand: one task per backend, all using the top-level prompt."
                         },
                         "prompt": { "type": "string", "description": "Shared prompt for tasks that omit their own." },
@@ -1099,7 +1099,7 @@ mod tests {
         assert_eq!(prepared.tasks.len(), 3);
         assert_eq!(prepared.tasks[0].label, "lead");
         assert_eq!(prepared.tasks[0].request.prompt, "own prompt");
-        assert_eq!(prepared.tasks[1].request.backend, BackendKind::Gemini);
+        assert_eq!(prepared.tasks[1].request.backend, BackendKind::Agy);
         assert_eq!(prepared.tasks[1].request.prompt, "review");
         assert_eq!(prepared.max_concurrency, 3);
 

@@ -790,23 +790,28 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
 
 fn draw_backends(frame: &mut Frame, area: Rect, app: &mut App) {
     let show_hero = area.height >= 21 && area.width >= 64;
+    // The quota rows make Detail taller; give it that room only when every backend row
+    // (plus header and borders) still fits, otherwise fall back to the compact panel.
+    let hero_h: u16 = if show_hero { 6 } else { 0 };
+    let list_needed = app.backends.len() as u16 + 3;
+    let detail_h: u16 = if area.height >= hero_h + list_needed + 12 { 12 } else { 8 };
     let (list_area, detail_area) = if show_hero {
         let rows = Layout::vertical([
             Constraint::Length(6),
             Constraint::Min(8),
-            Constraint::Length(12),
+            Constraint::Length(detail_h),
         ])
         .split(area);
         draw_logo_hero(frame, rows[0], app);
         (rows[1], rows[2])
     } else {
-        let rows = Layout::vertical([Constraint::Min(8), Constraint::Length(12)]).split(area);
+        let rows =
+            Layout::vertical([Constraint::Min(8), Constraint::Length(detail_h)]).split(area);
         (rows[0], rows[1])
     };
 
-    let block = panel_block(" Backends ", true);
+    let mut block = panel_block(" Backends ", true);
     let inner = block.inner(list_area);
-    frame.render_widget(block, list_area);
 
     let width = inner.width as usize;
     let mut lines = vec![Line::from(Span::styled(
@@ -866,7 +871,31 @@ fn draw_backends(frame: &mut Frame, area: Rect, app: &mut App) {
             .style(row_style(selected)),
         );
     }
-    frame.render_widget(Paragraph::new(lines), inner);
+
+    // Keep the header fixed and scroll the rows so the selection stays visible.
+    let visible = (inner.height as usize).saturating_sub(1).max(1);
+    let total = lines.len() - 1;
+    let offset = (app.backend_sel + 1).saturating_sub(visible).min(total.saturating_sub(visible));
+    let above = offset;
+    let below = total.saturating_sub(offset + visible);
+    if above > 0 || below > 0 {
+        let mut parts = Vec::new();
+        if above > 0 {
+            parts.push(format!("↑ {above} more"));
+        }
+        if below > 0 {
+            parts.push(format!("↓ {below} more"));
+        }
+        block = block.title_bottom(Line::from(Span::styled(
+            format!(" {} ", parts.join(" · ")),
+            Style::default().fg(th().text_muted),
+        )));
+    }
+    let header = lines.remove(0);
+    let mut shown = vec![header];
+    shown.extend(lines.into_iter().skip(offset).take(visible));
+    frame.render_widget(block, list_area);
+    frame.render_widget(Paragraph::new(shown), inner);
     register_selectable(app, inner);
 
     let detail = backend_detail_lines(app);
@@ -2903,6 +2932,31 @@ mod tests {
             .collect();
         assert!(detail.contains("62% used"));
         assert!(detail.contains("oauth/usage"));
+    }
+
+    #[test]
+    fn backends_list_scrolls_to_selection_and_marks_hidden_rows() {
+        let mut app = test_app();
+        app.tab = Tab::Backends;
+        let last = app.backends.len() - 1;
+        let last_name = app.backends[last].backend.as_str().to_string();
+
+        app.backend_sel = 0;
+        let top = render(&mut app, 120, 26);
+        assert!(top.contains("more"), "short terminal must flag hidden rows:
+{top}");
+        assert!(top.contains('↓'));
+
+        app.backend_sel = last;
+        let bottom = render(&mut app, 120, 26);
+        assert!(bottom.contains(&format!("● {last_name}")) || bottom.contains(&format!("○ {last_name}")),
+            "selected last row must be scrolled into view:
+{bottom}");
+        assert!(bottom.contains('↑'));
+
+        let tall = render(&mut app, 120, 60);
+        assert!(!tall.contains(" more "), "no indicator when every row fits:
+{tall}");
     }
 
     #[test]
