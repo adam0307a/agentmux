@@ -19,7 +19,7 @@ prompt_file = "examples/agents/investigator.md"
 
 [agents.implementer]
 description = "Focused implementation and refactoring subagent"
-backend = "gemini"
+backend = "agy"
 permission = "safe-edit"
 prompt_file = "examples/agents/implementer.md"
 

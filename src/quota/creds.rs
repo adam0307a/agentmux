@@ -55,12 +55,6 @@ pub fn codex_auth(home: &Path) -> Result<CodexAuth, FetchError> {
     })
 }
 
-pub fn gemini_token(home: &Path, now: i64) -> Result<String, FetchError> {
-    let v = read_json(&home.join(".gemini").join("oauth_creds.json"))?;
-    check_expiry(v.get("expiry_date").and_then(Value::as_i64), now)?;
-    str_at(&v, &["access_token"]).map(String::from).ok_or(FetchError::NotLoggedIn)
-}
-
 pub fn kilo_token(home: &Path, now: i64) -> Result<String, FetchError> {
     let v = read_json(&home.join(".local").join("share").join("kilo").join("auth.json"))?;
     let kilo = v.get("kilo").ok_or(FetchError::NotLoggedIn)?;
@@ -170,14 +164,6 @@ mod tests {
         write(dir.path(), &[".local", "share", "kilo", "auth.json"],
             &format!(r#"{{"kilo":{{"type":"oauth","access":"tok-k","expires":{}}}}}"#, (NOW - 60) * 1000));
         assert_eq!(kilo_token(dir.path(), NOW).unwrap_err(), FetchError::TokenExpired);
-    }
-
-    #[test]
-    fn gemini_token_reads_access_token() {
-        let dir = tempfile::tempdir().unwrap();
-        write(dir.path(), &[".gemini", "oauth_creds.json"],
-            &format!(r#"{{"access_token":"tok-g","expiry_date":{}}}"#, (NOW + 60) * 1000));
-        assert_eq!(gemini_token(dir.path(), NOW).unwrap(), "tok-g");
     }
 
     #[test]

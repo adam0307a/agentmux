@@ -217,9 +217,9 @@ mod tests {
     #[test]
     fn clear_marks_unblocks() {
         let store = QuotaStore::new();
-        store.mark_exhausted(BackendKind::Gemini, Some(NOW + 3600), NOW);
+        store.mark_exhausted(BackendKind::Codex, Some(NOW + 3600), NOW);
         store.clear_marks();
-        assert_eq!(store.current(BackendKind::Gemini, NOW).unwrap().level, QuotaLevel::Unknown);
+        assert_eq!(store.current(BackendKind::Codex, NOW).unwrap().level, QuotaLevel::Unknown);
     }
 
     #[test]
@@ -321,9 +321,9 @@ mod tests {
             exhaust_when_all: true,
             ..Default::default()
         };
-        store.apply_fetch(BackendKind::Gemini, "x", Ok(data), NOW);
-        assert_eq!(store.current(BackendKind::Gemini, NOW).unwrap().level, QuotaLevel::Exhausted);
-        assert_ne!(store.current(BackendKind::Gemini, NOW + 601).unwrap().level, QuotaLevel::Exhausted);
+        store.apply_fetch(BackendKind::Codex, "x", Ok(data), NOW);
+        assert_eq!(store.current(BackendKind::Codex, NOW).unwrap().level, QuotaLevel::Exhausted);
+        assert_ne!(store.current(BackendKind::Codex, NOW + 601).unwrap().level, QuotaLevel::Exhausted);
     }
 
     #[test]

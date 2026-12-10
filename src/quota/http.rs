@@ -38,16 +38,6 @@ pub fn get_json(url: &str, headers: &[(&str, &str)]) -> Result<Value, FetchError
     resp.body_mut().read_json::<Value>().map_err(|_| FetchError::Format)
 }
 
-pub fn post_json(url: &str, headers: &[(&str, &str)], body: &Value) -> Result<Value, FetchError> {
-    let mut req = agent().post(url);
-    for (k, v) in headers {
-        req = req.header(*k, *v);
-    }
-    let mut resp = req.send_json(body).map_err(map_err)?;
-    check_redirect(resp.status().as_u16())?;
-    resp.body_mut().read_json::<Value>().map_err(|_| FetchError::Format)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

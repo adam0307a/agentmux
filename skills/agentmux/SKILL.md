@@ -1,6 +1,6 @@
 ---
 name: agentmux
-description: Delegate work to external coding CLI subagents (OpenCode, Kilo, Gemini CLI, Claude Code, Codex, Cline, DeepSeek Harness, GitHub Copilot CLI, Devin CLI, Kiro CLI), run them in parallel or in the background, and chain output->input pipelines via agentmux. Use for a second opinion or review from one or several other model families, parallel or isolated git worktree edits checked by a test command, codebase exploration, tests, docs, multi-agent chains (investigate -> implement -> review), offloading well-scoped work to free or cheaper models, or checking which backends, roles and pipelines are installed.
+description: Delegate work to external coding CLI subagents (OpenCode, Kilo, Claude Code, Codex, Cline, DeepSeek Harness, GitHub Copilot CLI, Devin CLI, Kiro CLI, Antigravity CLI), run them in parallel or in the background, and chain output->input pipelines via agentmux. Use for a second opinion or review from one or several other model families, parallel or isolated git worktree edits checked by a test command, codebase exploration, tests, docs, multi-agent chains (investigate -> implement -> review), offloading well-scoped work to free or cheaper models, or checking which backends, roles and pipelines are installed.
 ---
 
 # agentmux — Multi-Agent Orchestration & Shared Memory
@@ -35,8 +35,8 @@ Rough guidance only — the user's own accounts, plans and `agentmux.toml` roles
 
 | Need | Good first pick | Why |
 |------|-----------------|-----|
-| Bulk exploration, cheap first pass | `opencode`, `kilo`, `cline`, `deepseek`, `copilot`, `devin`, `kiro` | Often run on free or low-cost models (`copilot`, `devin` and `kiro` use the signed-in account's plan; `devin` is fast for small tasks); pair with `fallback` |
-| Large-context reading across many files | `gemini` | Long context window |
+| Bulk exploration, cheap first pass | `opencode`, `kilo`, `cline`, `deepseek`, `copilot`, `devin`, `kiro`, `agy` | Often run on free or low-cost models (`copilot`, `devin`, `kiro` and `agy` use the signed-in account's plan; `devin` is fast for small tasks); pair with `fallback` |
+| Large-context reading across many files | `agy` | Gemini-family long-context models (`gemini` is accepted as an alias for `agy`; Gemini CLI was sunset by Google) |
 | Careful implementation or final review | `claude`, `codex` | Stronger reasoning, usually paid |
 | Second opinion on your own work | Any backend from a *different* model family than yours | Catches blind spots you share with yourself |
 
@@ -50,7 +50,7 @@ Free tiers rate-limit: give cheap backends a `fallback` list. Long or uncertain 
   agentmux run --backend opencode --permission read-only --cwd . "Trace how auth tokens are refreshed"
   agentmux run --agent reviewer --fallback kilo,deepseek --cwd . "Audit src/auth.rs for edge cases"
   agentmux run --backend opencode --permission safe-edit --worktree "Fix null check in src/parser.rs"
-  agentmux run --backend gemini --json --timeout 600 "Summarize the module layout of src/"
+  agentmux run --backend agy --json --timeout 600 "Summarize the module layout of src/"
   agentmux run --backend opencode --permission safe-edit --worktree --verify "cargo test" "Fix the off-by-one in src/range.rs"
   ```
 
@@ -107,7 +107,7 @@ When no custom `prompt` is given on step `N > 1`, `agentmux` automatically injec
 
 - **Same prompt, several model families** (second opinions, consensus):
   ```json
-  { "backends": ["gemini", "codex", "opencode"], "prompt": "Review this diff for bugs: ...", "cwd": ".", "permission": "read-only" }
+  { "backends": ["agy", "codex", "opencode"], "prompt": "Review this diff for bugs: ...", "cwd": ".", "permission": "read-only" }
   ```
 - **Different tasks, each in its own worktree:** top-level `prompt`/`cwd`/`permission`/`files`/`timeout_sec`/`fallback`/`worktree`/`verify` are inherited by tasks that omit them.
   ```json
@@ -115,7 +115,7 @@ When no custom `prompt` is given on step `N > 1`, `agentmux` automatically injec
     "tasks": [ { "backend": "opencode", "label": "parser", "prompt": "Add tests for src/parser.rs" },
                { "backend": "kilo", "label": "docs", "prompt": "Document the public API in src/lib.rs" } ] }
   ```
-- CLI: `agentmux parallel -b gemini,codex -a reviewer --permission read-only "Review src/auth.rs"`
+- CLI: `agentmux parallel -b agy,codex -a reviewer --permission read-only "Review src/auth.rs"`
 
 Only run tasks in parallel when they touch different files; otherwise their diffs will conflict when applied.
 
