@@ -4,7 +4,7 @@
 
 Download one ~9 MB Rust binary, run `fmx` (short for `freemux tui`), and orchestrate **10 coding CLI agents** (**OpenCode**, **Kilo**, **Claude Code**, **Codex**, **Cline**, **DeepSeek Harness**, **GitHub Copilot CLI**, **Devin CLI**, **Kiro CLI**, and **Antigravity CLI**) from a single terminal UI — with **no MCP or config files required**. Pull your current IDE chat locally with **`Ctrl+G`** (**0 IDE credits**, automatic secret redaction) and keep working without burning premium quota.
 
-<img width="1912" height="983" alt="image" src="https://github.com/user-attachments/assets/fb192391-e142-4876-b31d-432b773604d2" />
+<img width="1917" height="1013" alt="image" src="https://github.com/user-attachments/assets/00ecd6b6-667d-4c7b-bf24-491bd324d2b3" />
 *`freemux tui` (`Cyberpunk Obsidian` theme — press `F7` or `Ctrl+T` to cycle 12 built-in themes).*
 
 ### Philosophy: Why `freemux` Is Not Another Coding Agent
