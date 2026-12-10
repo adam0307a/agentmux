@@ -243,5 +243,5 @@ Research during planning changed these points from revision 1:
 - **cline**: the account screen's credit balance comes from the Cline API with the
   token Cline stores in `providers.json`; shown as an informational balance.
 - **opencode**: no quota exists for anonymous Zen models, so the row shows the model
-  replies of the last 7 days from `opencode stats` (`N msgs 7d`), with the top five
-  models in the Detail panel. Stored as `QuotaStatus.usage`.
+  replies of the last 7 days from `opencode stats` (`N msgs 7d`), with the top three
+  models in the Detail panel (more would overflow its 10-line body). Stored as `QuotaStatus.usage`.

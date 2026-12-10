@@ -11,8 +11,9 @@ use crate::backends::BackendKind;
 pub const SOURCE: &str = "opencode stats";
 /// Days counted; shown as the period label (`7d`).
 const DAYS: u32 = 7;
-/// Models listed in the Detail panel.
-const TOP_MODELS: usize = 5;
+/// Models listed in the Detail panel; more would push its last rows out of the
+/// 10-line body.
+const TOP_MODELS: usize = 3;
 
 const BOX_CHARS: &str = "│┌┐└┘├┤┬┴┼─";
 
@@ -146,7 +147,7 @@ mod tests {
     }
 
     #[test]
-    fn total_counts_every_model_but_lists_the_top_five() {
+    fn total_counts_every_model_but_lists_the_top_three() {
         let mut text = String::from("│Messages   99 │
 │ MODEL USAGE │
 ");
@@ -157,7 +158,7 @@ mod tests {
         }
         let u = parse(&text, "7d").unwrap().usage.unwrap();
         assert_eq!(u.total, 28);
-        assert_eq!(u.by_model.len(), 5);
+        assert_eq!(u.by_model.len(), 3);
         assert_eq!(u.by_model[0], ("p/m7".to_string(), 7));
     }
 
