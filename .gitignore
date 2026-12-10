@@ -1,8 +1,8 @@
 /target
-.agentmux-sessions/
+.freemux-sessions/
 *.log
 .DS_Store
-agentmux.toml
+freemux.toml
 agents.toml
 promo-video/
 session-bridge-video/

@@ -1,7 +1,8 @@
-//! Interactive terminal UI (`agentmux tui`).
+//! Interactive terminal UI (`freemux tui`).
 
 mod activity;
 mod app;
+mod question;
 mod text;
 mod theme;
 mod ui;
@@ -30,7 +31,7 @@ const TICK: Duration = Duration::from_millis(120);
 /// Longest gap between two events that still counts as one burst.
 const BURST_GAP: Duration = Duration::from_millis(3);
 
-/// Optional IDE session context pre-attached via `agentmux attach <ide> [id]`.
+/// Optional IDE session context pre-attached via `freemux attach <ide> [id]`.
 #[derive(Debug, Clone)]
 pub struct StartupAttach {
     pub ide_label: String,

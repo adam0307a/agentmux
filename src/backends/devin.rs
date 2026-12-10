@@ -40,7 +40,7 @@ pub async fn run(req: RunRequest) -> Result<RunResult> {
 
     // `devin -p` prints only the answer; session id and model come from the export file.
     let export_path =
-        std::env::temp_dir().join(format!("agentmux-devin-{}.json", Uuid::new_v4().simple()));
+        std::env::temp_dir().join(format!("freemux-devin-{}.json", Uuid::new_v4().simple()));
     let args = build_devin_args(&req, &export_path.to_string_lossy());
 
     let output = run_process(SpawnSpec {
@@ -183,7 +183,7 @@ mod tests {
             agent_name: None,
             system_prompt: None,
             prompt: "Check Cargo.toml".to_string(),
-            cwd: PathBuf::from("E:/agentmux"),
+            cwd: PathBuf::from("E:/freemux"),
             model: None,
             cli_agent: None,
             variant: None,
@@ -197,6 +197,7 @@ mod tests {
             verify: None,
             events: None,
             cancel: None,
+            questions: None,
         }
     }
 

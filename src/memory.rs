@@ -1,4 +1,4 @@
-//! Persistent local `agentmux` conversation threads and optional project memory.
+//! Persistent local `freemux` conversation threads and optional project memory.
 //!
 //! Enables **cross-CLI continuity**: ask Turn 1 on `opencode`, switch to
 //! `deepseek` or `cline` on Turn 2 (or recover via automatic fallback), and
@@ -22,15 +22,15 @@ const MAX_PROJECT_MEMORY_CHARS: usize = 16 * 1024;
 const MAX_TURN_PROMPT_CHARS: usize = 4_000;
 const MAX_TURN_RESULT_CHARS: usize = 8_000;
 
-/// Controls which `agentmux`-owned memory layers are injected into a run.
+/// Controls which `freemux`-owned memory layers are injected into a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MemoryMode {
-    /// Do not inject `agentmux` thread or project memory.
+    /// Do not inject `freemux` thread or project memory.
     Off,
-    /// Inject and persist the active cross-CLI `agentmux` thread (default).
+    /// Inject and persist the active cross-CLI `freemux` thread (default).
     #[default]
     Thread,
-    /// Inject the active `agentmux` thread plus `<cwd>/.agentmux/memory.md` if present.
+    /// Inject the active `freemux` thread plus `<cwd>/.freemux/memory.md` if present.
     ThreadAndProject,
 }
 
@@ -50,7 +50,7 @@ impl MemoryMode {
     }
 }
 
-/// One completed turn recorded inside an `agentmux` conversation thread.
+/// One completed turn recorded inside an `freemux` conversation thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadTurn {
     pub ts_unix: u64,
@@ -86,9 +86,9 @@ enum ThreadRecord {
     Turn(ThreadTurn),
 }
 
-/// Active `agentmux` cross-CLI conversation thread backed by `~/.agentmux/threads/<id>.jsonl`.
+/// Active `freemux` cross-CLI conversation thread backed by `~/.freemux/threads/<id>.jsonl`.
 #[derive(Debug, Clone)]
-pub struct AgentmuxThread {
+pub struct FreemuxThread {
     pub id: String,
     pub cwd: Option<String>,
     pub title: String,
@@ -99,7 +99,7 @@ pub struct AgentmuxThread {
     persisted_base_session: bool,
 }
 
-impl AgentmuxThread {
+impl FreemuxThread {
     pub fn new(cwd: Option<String>) -> Self {
         let short = &Uuid::new_v4().simple().to_string()[..8];
         Self {
@@ -160,7 +160,7 @@ impl AgentmuxThread {
         Ok(())
     }
 
-    /// Append a completed turn (redacting secrets) and persist it under `~/.agentmux/threads/`.
+    /// Append a completed turn (redacting secrets) and persist it under `~/.freemux/threads/`.
     pub fn record_turn(
         &mut self,
         backend: &str,
@@ -229,10 +229,10 @@ impl AgentmuxThread {
         Ok(path)
     }
 
-    /// Load an existing persisted `agentmux` thread from its `.jsonl` file.
+    /// Load an existing persisted `freemux` thread from its `.jsonl` file.
     pub fn load_from_file(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path)
-            .with_context(|| format!("Failed to read agentmux thread {}", path.display()))?;
+            .with_context(|| format!("Failed to read freemux thread {}", path.display()))?;
         let mut id = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -290,26 +290,26 @@ impl AgentmuxThread {
     }
 }
 
-/// Directory storing persisted `agentmux` cross-CLI conversation threads (`~/.agentmux/threads`).
+/// Directory storing persisted `freemux` cross-CLI conversation threads (`~/.freemux/threads`).
 pub fn threads_dir() -> Option<PathBuf> {
-    if let Ok(custom) = std::env::var("AGENTMUX_HOME") {
+    if let Ok(custom) = std::env::var("FREEMUX_HOME") {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
             return Some(PathBuf::from(trimmed).join("threads"));
         }
     }
-    home_dir().map(|h| h.join(".agentmux").join("threads"))
+    home_dir().map(|h| h.join(".freemux").join("threads"))
 }
 
-/// Optional per-repository persistent notes file (`<cwd>/.agentmux/memory.md`).
+/// Optional per-repository persistent notes file (`<cwd>/.freemux/memory.md`).
 pub fn project_memory_path(cwd: &Path) -> PathBuf {
-    cwd.join(".agentmux").join("memory.md")
+    cwd.join(".freemux").join("memory.md")
 }
 
-/// Render the active `agentmux` thread + optional project memory into a clean,
+/// Render the active `freemux` thread + optional project memory into a clean,
 /// secret-redacted Markdown snapshot ready to attach to any CLI backend.
 pub fn render_memory_markdown(
-    thread: &AgentmuxThread,
+    thread: &FreemuxThread,
     project_memory: Option<&str>,
     mode: MemoryMode,
 ) -> Option<String> {
@@ -331,13 +331,13 @@ pub fn render_memory_markdown(
     }
 
     let mut out = String::new();
-    out.push_str("# agentmux Memory Context (local · 0 IDE credits · secrets redacted)\n\n");
+    out.push_str("# freemux Memory Context (local · 0 IDE credits · secrets redacted)\n\n");
     out.push_str(
         "Use this shared conversation history across backends to continue seamlessly without asking the user to repeat themselves.\n\n",
     );
 
     if let Some(notes) = proj {
-        out.push_str("## Project Memory (`.agentmux/memory.md`)\n\n");
+        out.push_str("## Project Memory (`.freemux/memory.md`)\n\n");
         out.push_str(&notes);
         out.push_str("\n\n---\n\n");
     }
@@ -355,7 +355,7 @@ pub fn render_memory_markdown(
 
     if !thread.turns.is_empty() {
         out.push_str(&format!(
-            "## Active agentmux Thread (`{}` · {} turn(s))\n\n",
+            "## Active freemux Thread (`{}` · {} turn(s))\n\n",
             thread.id,
             thread.turns.len()
         ));
@@ -426,7 +426,7 @@ pub fn render_memory_markdown(
 /// receives it cleanly via existing file-attachment wiring.
 /// Fast in-memory estimator of the exported memory context size in bytes (capped cleanly).
 #[cfg_attr(not(feature = "tui"), allow(dead_code))]
-pub fn estimate_memory_bytes(thread: &AgentmuxThread, cwd: &Path, mode: MemoryMode) -> u64 {
+pub fn estimate_memory_bytes(thread: &FreemuxThread, cwd: &Path, mode: MemoryMode) -> u64 {
     if mode == MemoryMode::Off {
         return 0;
     }
@@ -456,7 +456,7 @@ pub fn estimate_memory_bytes(thread: &AgentmuxThread, cwd: &Path, mode: MemoryMo
 }
 
 pub fn export_memory_context(
-    thread: &AgentmuxThread,
+    thread: &FreemuxThread,
     cwd: &Path,
     mode: MemoryMode,
 ) -> Result<Option<PathBuf>> {
@@ -473,7 +473,7 @@ pub fn export_memory_context(
         return Ok(None);
     };
 
-    let out_dir = std::env::temp_dir().join("agentmux-memory");
+    let out_dir = std::env::temp_dir().join("freemux-memory");
     fs::create_dir_all(&out_dir)?;
     let out_path = out_dir.join(format!("{}.md", thread.id));
     fs::write(&out_path, md)?;
@@ -485,7 +485,7 @@ fn first_line_title(prompt: &str) -> String {
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
-        .unwrap_or("agentmux thread");
+        .unwrap_or("freemux thread");
     truncate_chars(line, 96)
 }
 
@@ -511,7 +511,7 @@ mod tests {
     #[test]
     fn persists_redacts_and_reloads_cross_cli_thread() {
         let dir = tempfile::tempdir().unwrap();
-        let mut thread = AgentmuxThread::new(Some("E:/agentmux".to_string()));
+        let mut thread = FreemuxThread::new(Some("E:/freemux".to_string()));
         let turn1 = ThreadTurn {
             ts_unix: 100,
             backend: "opencode".to_string(),
@@ -535,7 +535,7 @@ mod tests {
         thread.turns.push(turn2.clone());
         thread.append_turn_to_dir(dir.path(), &turn2).unwrap();
 
-        let loaded = AgentmuxThread::load_from_file(&file).unwrap();
+        let loaded = FreemuxThread::load_from_file(&file).unwrap();
         assert_eq!(loaded.id, thread.id);
         assert_eq!(loaded.turns.len(), 2);
         assert_eq!(loaded.turns[0].backend, "opencode");
@@ -564,7 +564,7 @@ mod tests {
         std::fs::create_dir_all(proj.parent().unwrap()).unwrap();
         std::fs::write(&proj, "Always verify edge cases.\n").unwrap();
 
-        let mut thread = AgentmuxThread::new(None);
+        let mut thread = FreemuxThread::new(None);
         thread.turns.push(ThreadTurn {
             ts_unix: 1,
             backend: "opencode".to_string(),
@@ -584,7 +584,7 @@ mod tests {
     #[test]
     fn fuses_imported_session_and_turns_and_persists_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
-        let mut thread = AgentmuxThread::new(Some("E:/agentmux".to_string()));
+        let mut thread = FreemuxThread::new(Some("E:/freemux".to_string()));
         thread.attach_base_session(ImportedSessionSnapshot {
             ide_label: "Antigravity".to_string(),
             short_id: "0e27640e".to_string(),
@@ -620,7 +620,7 @@ mod tests {
         });
         thread.persist_base_session_to_dir(dir.path()).unwrap();
 
-        let reloaded = AgentmuxThread::load_from_file(&file).unwrap();
+        let reloaded = FreemuxThread::load_from_file(&file).unwrap();
         let base = reloaded.base_session.as_ref().expect("base_session persisted");
         assert_eq!(base.mode_label, "Full trace");
         assert_eq!(reloaded.turns.len(), 1);
@@ -628,7 +628,7 @@ mod tests {
         let fused = render_memory_markdown(&reloaded, None, MemoryMode::Thread).unwrap();
         assert!(fused.contains("## Imported IDE Session (Antigravity · 0e27640e · Full trace)"));
         assert!(fused.contains("Full trace tool outputs included"));
-        assert!(fused.contains("## Active agentmux Thread"));
+        assert!(fused.contains("## Active freemux Thread"));
         assert!(fused.contains("Continue from Antigravity chat"));
     }
 }

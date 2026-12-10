@@ -192,7 +192,7 @@ pub fn unique_role_name(base: &str, existing: &BTreeMap<String, AgentRoleConfig>
     }
 }
 
-/// Sanitize arbitrary strings or filenames into valid `agentmux` role identifiers.
+/// Sanitize arbitrary strings or filenames into valid `freemux` role identifiers.
 pub fn sanitize_role_name(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut prev_dash = false;

@@ -608,7 +608,7 @@ mod tests {
     #[test]
     fn summarizes_deepseek_events() {
         let (kind, text) = summarize_stdout_line(
-            r#"{"type":"session","sessionId":"session-abc","cwd":"E:\\agentmux"}"#,
+            r#"{"type":"session","sessionId":"session-abc","cwd":"E:\\freemux"}"#,
         )
         .unwrap();
         assert_eq!(kind, ActivityKind::Info);

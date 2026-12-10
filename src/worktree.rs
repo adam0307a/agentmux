@@ -19,7 +19,7 @@ use crate::resolver::{ResolutionKind, ResolvedCommand};
 const MAX_DIFF_BYTES: usize = 256 * 1024;
 const MAX_VERIFY_OUTPUT_BYTES: usize = 1024 * 1024;
 const VERIFY_TAIL_CHARS: usize = 4000;
-const VERIFY_ENV_VAR: &str = "AGENTMUX_VERIFY_CMD";
+const VERIFY_ENV_VAR: &str = "FREEMUX_VERIFY_CMD";
 
 static WORKTREE_CREATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -94,7 +94,7 @@ pub fn create_worktree(cwd: &Path) -> Result<WorktreeHandle> {
         .unwrap_or_default();
 
     let id = &Uuid::new_v4().simple().to_string()[..10];
-    let worktree_dir = std::env::temp_dir().join(format!("agentmux-wt-{id}"));
+    let worktree_dir = std::env::temp_dir().join(format!("freemux-wt-{id}"));
     let wt_str = worktree_dir.to_string_lossy().into_owned();
 
     // Parallel runs may create several worktrees of the same repo at once; serialize
@@ -248,7 +248,7 @@ pub fn apply_worktree_changes(repo_root: &Path, worktree_path: &Path) -> Result<
     let (files, ins, del) =
         parse_numstat(&git_stdout(worktree_path, &["diff", "--numstat", "HEAD"]).unwrap_or_default());
 
-    let patch_file = std::env::temp_dir().join(format!("agentmux-patch-{}.diff", Uuid::new_v4()));
+    let patch_file = std::env::temp_dir().join(format!("freemux-patch-{}.diff", Uuid::new_v4()));
     std::fs::write(&patch_file, patch.as_bytes())?;
     let patch_str = patch_file.to_string_lossy().into_owned();
 
@@ -387,8 +387,8 @@ mod tests {
         let repo = dir.path();
 
         run_git(repo, &["init"]).unwrap();
-        run_git(repo, &["config", "user.email", "test@agentmux.dev"]).unwrap();
-        run_git(repo, &["config", "user.name", "agentmux-test"]).unwrap();
+        run_git(repo, &["config", "user.email", "test@freemux.dev"]).unwrap();
+        run_git(repo, &["config", "user.name", "freemux-test"]).unwrap();
         std::fs::write(repo.join("hello.txt"), "line1\n").unwrap();
         run_git(repo, &["add", "."]).unwrap();
         run_git(repo, &["commit", "-m", "init"]).unwrap();

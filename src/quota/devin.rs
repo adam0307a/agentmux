@@ -71,7 +71,7 @@ pub fn fetch(home: &Path, now: i64) -> Result<ProviderData, FetchError> {
     });
     let v = http::post_json(
         &format!("{}{METHOD}", auth.server_url),
-        &[("Connect-Protocol-Version", "1"), ("Accept", "application/json"), ("User-Agent", "agentmux")],
+        &[("Connect-Protocol-Version", "1"), ("Accept", "application/json"), ("User-Agent", "freemux")],
         &body,
     )?;
     parse(&v, now)

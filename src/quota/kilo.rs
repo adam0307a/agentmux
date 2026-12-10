@@ -25,7 +25,7 @@ pub fn fetch(home: &Path, now: i64) -> Result<ProviderData, FetchError> {
     let bearer = format!("Bearer {token}");
     let v = http::get_json(
         &format!("{}/api/profile/balance", base_url()),
-        &[("Authorization", bearer.as_str()), ("User-Agent", "agentmux")],
+        &[("Authorization", bearer.as_str()), ("User-Agent", "freemux")],
     )?;
     parse(&v, now)
 }

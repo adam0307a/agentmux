@@ -19,7 +19,7 @@ use crate::pipeline::{PipelineRequest, execute_pipeline, parse_chain_spec, parse
 
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
-/// Normalized input parameters shared by MCP `run_agent` and CLI `agentmux run`.
+/// Normalized input parameters shared by MCP `run_agent` and CLI `freemux run`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RunAgentArgs {
     #[serde(default)]
@@ -77,7 +77,7 @@ pub fn resolve_run_request(
                 let known: Vec<&str> = cfg.agents.keys().map(String::as_str).collect();
                 if known.is_empty() {
                     format!(
-                        "Agent role '{name}' not found (no agent roles configured; pass 'backend' directly or provide an agentmux.toml)."
+                        "Agent role '{name}' not found (no agent roles configured; pass 'backend' directly or provide an freemux.toml)."
                     )
                 } else {
                     format!(
@@ -156,6 +156,7 @@ pub fn resolve_run_request(
         verify,
         events: None,
         cancel: None,
+        questions: None,
     })
 }
 
@@ -270,7 +271,7 @@ fn handle_initialize(params: &Value) -> Value {
             "tools": {}
         },
         "serverInfo": {
-            "name": "agentmux",
+            "name": "freemux",
             "version": env!("CARGO_PKG_VERSION")
         }
     })
@@ -289,7 +290,7 @@ fn handle_tools_list() -> Value {
             },
             {
                 "name": "list_agents",
-                "description": "List configured reusable subagent roles from agentmux.toml / agents.toml along with their backends and defaults.",
+                "description": "List configured reusable subagent roles from freemux.toml / agents.toml along with their backends and defaults.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {}
@@ -379,7 +380,7 @@ fn handle_tools_list() -> Value {
             },
             {
                 "name": "list_pipelines",
-                "description": "List configured multi-agent pipelines ([pipelines.<name>]) from agentmux.toml / agents.toml along with their step sequences.",
+                "description": "List configured multi-agent pipelines ([pipelines.<name>]) from freemux.toml / agents.toml along with their step sequences.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {}
@@ -737,6 +738,7 @@ fn prepare_chain(cfg: &AppConfig, raw_args: Value) -> Result<PipelineRequest, St
         default_verify: args.verify,
         events: None,
         cancel: None,
+        questions: None,
     })
 }
 
@@ -938,7 +940,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
-        assert_eq!(init["result"]["serverInfo"]["name"], "agentmux");
+        assert_eq!(init["result"]["serverInfo"]["name"], "freemux");
 
         let notif = handle_jsonrpc_message(
             &cfg,

@@ -7,6 +7,7 @@ pub mod deepseek;
 pub mod devin;
 pub mod kiro;
 pub mod opencode;
+pub mod opencode_bridge;
 
 use std::fmt;
 use std::path::PathBuf;
@@ -166,6 +167,9 @@ pub struct RunRequest {
     pub events: Option<mpsc::UnboundedSender<ProcessEvent>>,
     /// Optional cancellation channel (used by the TUI).
     pub cancel: Option<watch::Receiver<bool>>,
+    /// Optional sink for questions the agent asks mid-run (used by the TUI).
+    /// Backends that cannot surface questions ignore it.
+    pub questions: Option<crate::question::QuestionSink>,
 }
 
 /// Normalized execution result returned to MCP callers and CLI output.
@@ -678,6 +682,7 @@ mod tests {
             verify: None,
             events: Some(tx),
             cancel: None,
+            questions: None,
         };
         let err = execute_backend(req).await.unwrap_err().to_string();
         assert!(err.contains("out of quota"), "{err}");

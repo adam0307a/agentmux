@@ -49,7 +49,7 @@ pub fn fetch(home: &Path, now: i64) -> Result<ProviderData, FetchError> {
     let mut headers: Vec<(&str, &str)> = vec![
         ("Authorization", bearer.as_str()),
         ("Accept", "application/json"),
-        ("User-Agent", "agentmux"),
+        ("User-Agent", "freemux"),
     ];
     if let Some(id) = auth.account_id.as_deref() {
         headers.push(("chatgpt-account-id", id));

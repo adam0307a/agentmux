@@ -1,4 +1,4 @@
-//! Rendering for the agentmux TUI.
+//! Rendering for the freemux TUI.
 
 use std::cell::Cell;
 
@@ -82,6 +82,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             Tab::History => draw_history(frame, rows[2], app),
         }
     }
+    if app.question.is_some() {
+        draw_question_panel(frame, rows[2], app);
+    }
     draw_footer(frame, rows[3], app);
 
     capture_screen_buffer(frame.buffer_mut(), &mut app.screen);
@@ -104,7 +107,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
 
     let title = Line::from(vec![
         Span::styled(
-            " ◆ agentmux ",
+            " ◆ freemux ",
             Style::default()
                 .fg(th().ink_dark)
                 .bg(th().accent)
@@ -237,7 +240,16 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         Block::default().style(Style::default().bg(th().bg_surface)),
         area,
     );
-    let pairs: &[(&str, &str)] = if app.theme_modal.is_some() {
+    let pairs: &[(&str, &str)] = if app.question.is_some() {
+        &[
+            ("Tab/←→", "questions"),
+            ("↑↓", "select"),
+            ("1-9", "pick"),
+            ("Enter", "confirm"),
+            ("Esc", "dismiss"),
+            ("Ctrl+X", "cancel run"),
+        ]
+    } else if app.theme_modal.is_some() {
         &[
             ("↑↓/F7", "preview live"),
             ("Enter", "apply & save"),
@@ -568,7 +580,7 @@ fn session_scan_placeholder(spinner: &str, secs: f32, tick: usize, width: usize)
         Line::from(Span::styled(format!("   {bar}"), Style::default().fg(th().accent_cyan))),
         Line::from(""),
         Line::from(Span::styled(
-            "   Antigravity · Claude Code · Codex · agentmux",
+            "   Antigravity · Claude Code · Codex · freemux",
             Style::default().fg(th().dim),
         )),
         Line::from(Span::styled(
@@ -605,7 +617,7 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
         (Some(IdeKind::Antigravity), " Antigravity "),
         (Some(IdeKind::Claude), " Claude Code "),
         (Some(IdeKind::Codex), " Codex "),
-        (Some(IdeKind::Agentmux), " agentmux "),
+        (Some(IdeKind::Freemux), " freemux "),
     ];
     let mut filter_spans = vec![Span::styled(" Filter (F2 / Alt+←→): ", Style::default().fg(th().dim))];
     for (opt, label) in options {
@@ -702,7 +714,7 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
                         IdeKind::Antigravity => "AGY",
                         IdeKind::Claude => "CLD",
                         IdeKind::Codex => "CDX",
-                        IdeKind::Agentmux => "MUX",
+                        IdeKind::Freemux => "MUX",
                     };
                     let meta = format!("{prefix}[{tag}] {} {:>7} {:>8}  ", s.short_id, age, raw_kb);
                     let title_w = width.saturating_sub(meta.chars().count());
@@ -716,7 +728,7 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
                         IdeKind::Antigravity => th().accent_cyan,
                         IdeKind::Claude => th().warn,
                         IdeKind::Codex => th().ok,
-                        IdeKind::Agentmux => th().accent_alt,
+                        IdeKind::Freemux => th().accent_alt,
                     };
                     Some(Line::from(vec![
                         Span::styled(prefix, row_bg.fg(th().accent)),
@@ -906,7 +918,7 @@ fn draw_backends(frame: &mut Frame, area: Rect, app: &mut App) {
 }
 
 fn draw_logo_hero(frame: &mut Frame, area: Rect, app: &App) {
-    let mut lines = render_agentmux_logo(th().bg_canvas);
+    let mut lines = render_freemux_logo(th().bg_canvas);
     let ready = app.backends.iter().filter(|b| b.available).count();
     let total = app.backends.len();
     lines.push(Line::from(""));
@@ -1002,6 +1014,237 @@ fn backend_detail_lines(app: &App) -> Vec<Line<'static>> {
         )));
     }
     lines
+}
+
+/// Greedy word wrap to `width` columns (long words are split).
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut out = Vec::new();
+    for para in text.lines() {
+        let mut line = String::new();
+        let mut len = 0usize;
+        for word in para.split_whitespace() {
+            let mut chars: Vec<char> = word.chars().collect();
+            while chars.len() > width {
+                if len > 0 {
+                    out.push(std::mem::take(&mut line));
+                    len = 0;
+                }
+                out.push(chars.drain(..width).collect());
+            }
+            let wlen = chars.len();
+            if len > 0 && len + 1 + wlen > width {
+                out.push(std::mem::take(&mut line));
+                len = 0;
+            }
+            if len > 0 {
+                line.push(' ');
+                len += 1;
+            }
+            line.extend(chars);
+            len += wlen;
+        }
+        out.push(line);
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+/// Question panel docked at the bottom of the body, styled after OpenCode's own.
+fn draw_question_panel(frame: &mut Frame, area: Rect, app: &App) {
+    use super::question::CUSTOM_LABEL;
+
+    let Some(p) = app.question.as_ref() else {
+        return;
+    };
+    if area.width < 24 || area.height < 7 {
+        return;
+    }
+    let t = th();
+    // Thick left bar, 2 cols padding left, 1 right.
+    let text_w = area.width.saturating_sub(1 + 3) as usize;
+    let bold = Modifier::BOLD;
+    let mut lines: Vec<Line> = Vec::new();
+    let mut focus = 0usize;
+
+    let pending = app.question_backlog();
+    let mut title = vec![Span::styled(
+        format!("? {} is asking", p.backend),
+        Style::default().fg(t.warn).add_modifier(bold),
+    )];
+    if pending > 0 {
+        title.push(Span::styled(
+            format!("  (+{pending} more waiting)"),
+            Style::default().fg(t.dim),
+        ));
+    }
+    lines.push(Line::from(title));
+    lines.push(Line::raw(""));
+
+    if !p.single() {
+        let mut spans = Vec::new();
+        let tab_span = |name: String, active: bool, done: bool| {
+            let style = if active {
+                Style::default().fg(t.ink_dark).bg(t.accent).add_modifier(bold)
+            } else if done {
+                Style::default().fg(t.ok)
+            } else {
+                Style::default().fg(t.text_muted)
+            };
+            Span::styled(format!(" {name} "), style)
+        };
+        for (i, q) in p.questions.iter().enumerate() {
+            let name = if q.header.trim().is_empty() {
+                format!("Q{}", i + 1)
+            } else {
+                q.header.trim().to_string()
+            };
+            spans.push(tab_span(name, i == p.tab, !p.answers[i].is_empty()));
+            spans.push(Span::raw(" "));
+        }
+        spans.push(tab_span("Confirm".to_string(), p.on_confirm(), false));
+        lines.push(Line::from(spans));
+        lines.push(Line::raw(""));
+    }
+
+    if p.on_confirm() {
+        lines.push(Line::styled("Review your answers", Style::default().fg(t.text).add_modifier(bold)));
+        lines.push(Line::raw(""));
+        for (i, q) in p.questions.iter().enumerate() {
+            let label = if q.header.trim().is_empty() { q.question.trim() } else { q.header.trim() };
+            let answer = &p.answers[i];
+            let (value, style) = if answer.is_empty() {
+                ("(unanswered)".to_string(), Style::default().fg(t.dim))
+            } else {
+                (answer.join(", "), Style::default().fg(t.ok))
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!("{label}: "), Style::default().fg(t.text_muted)),
+                Span::styled(truncate_end(&value, text_w.saturating_sub(label.chars().count() + 2)), style),
+            ]));
+        }
+    } else if let Some(q) = p.current() {
+        for row in wrap_words(&q.question, text_w) {
+            lines.push(Line::styled(row, Style::default().fg(t.text).add_modifier(bold)));
+        }
+        if q.multiple {
+            lines.push(Line::styled("(select all that apply)", Style::default().fg(t.dim)));
+        }
+        lines.push(Line::raw(""));
+
+        let row = |n: usize, label: &str, selected: bool, picked: bool| -> Line<'static> {
+            let marker = if q.multiple {
+                if picked { "[x] " } else { "[ ] " }
+            } else if picked {
+                "✓ "
+            } else {
+                ""
+            };
+            let base = if selected {
+                Style::default().bg(t.select_bg)
+            } else {
+                Style::default()
+            };
+            let fg = if selected {
+                t.accent_cyan
+            } else if picked {
+                t.ok
+            } else {
+                t.text
+            };
+            let num = format!("{n}. ");
+            let avail = text_w.saturating_sub(num.chars().count() + marker.chars().count());
+            Line::from(vec![
+                Span::styled(num, base.fg(if selected { t.accent_cyan } else { t.text_muted })),
+                Span::styled(marker.to_string(), base.fg(if picked { t.ok } else { t.text_muted })),
+                Span::styled(truncate_end(label, avail), base.fg(fg).add_modifier(bold_if(selected))),
+            ])
+        };
+
+        for (i, opt) in q.options.iter().enumerate() {
+            let selected = i == p.selected;
+            if selected {
+                focus = lines.len();
+            }
+            lines.push(row(i + 1, &opt.label, selected, p.is_picked(p.tab, &opt.label)));
+            let desc = opt.description.trim();
+            if !desc.is_empty() && desc != opt.label.trim() {
+                for d in wrap_words(desc, text_w.saturating_sub(3)) {
+                    lines.push(Line::styled(format!("   {d}"), Style::default().fg(t.dim)));
+                }
+            }
+        }
+        if q.custom {
+            let idx = q.options.len();
+            let selected = idx == p.selected;
+            if selected {
+                focus = lines.len();
+            }
+            let saved = &p.custom[p.tab];
+            let picked = !saved.is_empty() && p.is_picked(p.tab, saved);
+            lines.push(row(idx + 1, CUSTOM_LABEL, selected, picked));
+            if p.editing {
+                focus = lines.len();
+                let cursor = if (app.tick / 4) % 2 == 0 { "█" } else { " " };
+                let shown: String = {
+                    let chars: Vec<char> = p.input.chars().collect();
+                    let keep = text_w.saturating_sub(6);
+                    chars[chars.len().saturating_sub(keep)..].iter().collect()
+                };
+                lines.push(Line::from(vec![
+                    Span::styled("   › ", Style::default().fg(t.accent)),
+                    Span::styled(shown, Style::default().fg(t.text)),
+                    Span::styled(cursor, Style::default().fg(t.accent)),
+                ]));
+            } else if !saved.is_empty() {
+                lines.push(Line::styled(
+                    format!("   {}", truncate_end(saved, text_w.saturating_sub(3))),
+                    Style::default().fg(t.dim),
+                ));
+            }
+        }
+    }
+
+    lines.push(Line::raw(""));
+    let mut hint = Vec::new();
+    for (i, piece) in p.hint().split("   ").enumerate() {
+        if i > 0 {
+            hint.push(Span::raw("  "));
+        }
+        let (key, desc) = piece.split_once(' ').unwrap_or((piece, ""));
+        hint.push(Span::styled(key.to_string(), Style::default().fg(t.text).add_modifier(bold)));
+        hint.push(Span::styled(format!(" {desc}"), Style::default().fg(t.dim)));
+    }
+    lines.push(Line::from(hint));
+
+    let max_h = area.height.saturating_sub(1);
+    let height = (lines.len() as u16 + 2).min(max_h);
+    let rect = Rect {
+        x: area.x,
+        y: area.y + area.height - height,
+        width: area.width,
+        height,
+    };
+    let visible = height.saturating_sub(2) as usize;
+    let offset = if lines.len() > visible && focus >= visible.saturating_sub(2) {
+        (focus + 3).saturating_sub(visible).min(lines.len() - visible)
+    } else {
+        0
+    };
+
+    let block = Block::default()
+        .borders(Borders::LEFT)
+        .border_type(BorderType::Thick)
+        .border_style(Style::default().fg(t.accent))
+        .style(Style::default().bg(t.bg_elevated).fg(t.text))
+        .padding(Padding::new(2, 1, 1, 1));
+    frame.render_widget(Clear, rect);
+    frame.render_widget(
+        Paragraph::new(lines).block(block).scroll((offset as u16, 0)),
+        rect,
+    );
 }
 
 fn draw_theme_modal(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -1107,7 +1350,7 @@ fn draw_theme_modal(frame: &mut Frame, area: Rect, app: &mut App) {
     if preview_inner.width > 4 && preview_inner.height > 2 {
         let mut plines = Vec::new();
         plines.push(Line::from(""));
-        plines.extend(render_agentmux_logo(th().bg_canvas));
+        plines.extend(render_freemux_logo(th().bg_canvas));
         plines.push(Line::from(""));
         plines.push(Line::from(vec![
             Span::styled(
@@ -1172,7 +1415,7 @@ fn draw_skill_modal(frame: &mut Frame, area: Rect, app: &mut App) {
         .border_style(Style::default().fg(th().border_focus))
         .style(Style::default().bg(th().bg_canvas))
         .title(Span::styled(
-            " agentmux Skill Manager — Install SKILL.md to CLIs & IDEs ",
+            " freemux Skill Manager — Install SKILL.md to CLIs & IDEs ",
             Style::default()
                 .fg(th().accent)
                 .add_modifier(Modifier::BOLD),
@@ -1359,7 +1602,7 @@ fn role_detail_lines(app: &App) -> Vec<Line<'static>> {
             )),
             Line::from(""),
             Line::from(Span::styled(
-                "Or add them to agentmux.toml:",
+                "Or add them to freemux.toml:",
                 Style::default().fg(th().dim),
             )),
             Line::from(Span::styled(
@@ -2324,7 +2567,7 @@ fn draw_result(frame: &mut Frame, area: Rect, app: &mut App) {
     let focused = app.run_focus == RunFocus::Result;
     app.hits.result = Some(area);
 
-    // Before the first run, render a sleek centered AGENTMUX pixel-logo welcome canvas.
+    // Before the first run, render a sleek centered FREEMUX pixel-logo welcome canvas.
     if app.result.is_none() && app.active.is_none() {
         let block = panel_block(" Result ", focused);
         let inner = block.inner(area);
@@ -2340,7 +2583,7 @@ fn draw_result(frame: &mut Frame, area: Rect, app: &mut App) {
             for _ in 0..top_pad {
                 lines.push(Line::from(""));
             }
-            lines.extend(render_agentmux_logo(th().bg_canvas));
+            lines.extend(render_freemux_logo(th().bg_canvas));
             lines.push(Line::from(""));
             lines.push(Line::from(vec![
                 Span::styled("● ", Style::default().fg(th().ok)),
@@ -2646,25 +2889,25 @@ fn surface_block(title: impl Into<String>, focused: bool) -> Block<'static> {
         .style(Style::default().bg(th().bg_surface).fg(th().text))
 }
 
-/// Render a crisp 4-row 2-tone half-block pixel `AGENTMUX` wordmark with a 1px drop shadow,
+/// Render a crisp 4-row 2-tone half-block pixel `FREEMUX` wordmark with a 1px drop shadow,
 /// inspired by modern OpenTUI / Kilo CLI headers.
-fn render_agentmux_logo(bg: Color) -> Vec<Line<'static>> {
-    // 6-row chunky bitmap for "AGENT MUX" (5x6 per letter + 1px gap; 2px gap between AGENT and MUX).
-    // '#' = AGENT main pixel, '@' = MUX main pixel.
+fn render_freemux_logo(bg: Color) -> Vec<Line<'static>> {
+    // 6-row chunky bitmap for "FREE MUX" (5x6 per letter + 1px gap; 2px gap between FREE and MUX).
+    // '#' = FREE main pixel, '@' = MUX main pixel.
     const BITMAP: [&str; 6] = [
-        ".###.. .####. #####. #...#. #####.   #...#. #...#. #...#.",
-        "#...#. #..... #..... ##..#. ..#...   ##.##. #...#. .#.#..",
-        "#####. #.###. ####.. #.#.#. ..#...   #.#.#. #...#. ..#...",
-        "#...#. #...#. #..... #..##. ..#...   #...#. #...#. .#.#..",
-        "#...#. .####. #####. #...#. ..#...   #...#. .###.. #...#.",
-        "...... ...... ...... ...... ......   ...... ...... ......",
+        "#####. ####.. #####. #####.   #...#. #...#. #...#.",
+        "#..... #...#. #..... #.....   ##.##. #...#. .#.#..",
+        "####.. ####.. ####.. ####..   #.#.#. #...#. ..#...",
+        "#..... #..#.. #..... #.....   #...#. #...#. .#.#..",
+        "#..... #...#. #####. #####.   #...#. .###.. #...#.",
+        "...... ...... ...... ......   ...... ...... ......",
     ];
-    let split_col = 35usize; // columns >= split_col belong to "MUX"
+    let split_col = 28usize; // columns >= split_col belong to "MUX"
     let h = BITMAP.len();
     let w = BITMAP[0].len();
     let mut grid = vec![vec![0u8; w + 1]; h + 1];
 
-    // 1 = AGENT fg, 2 = AGENT shadow, 3 = MUX fg, 4 = MUX shadow.
+    // 1 = FREE fg, 2 = FREE shadow, 3 = MUX fg, 4 = MUX shadow.
     for (r, row) in BITMAP.iter().enumerate() {
         for (c, ch) in row.bytes().enumerate() {
             if ch == b'#' {
@@ -2907,6 +3150,67 @@ mod tests {
             .collect()
     }
 
+    fn question_app() -> App {
+        use crate::question::{QuestionAsk, QuestionOption, QuestionPrompt};
+        let mut app = test_app();
+        let opt = |l: &str, d: &str| QuestionOption { label: l.into(), description: d.into() };
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        app.question = Some(super::super::question::QuestionPanel::new(QuestionAsk {
+            backend: BackendKind::Opencode,
+            questions: vec![
+                QuestionPrompt {
+                    question: "En sevdiğin programlama dili hangisi?".into(),
+                    header: "Programlama Dili".into(),
+                    options: vec![
+                        opt("Python", "Veri bilimi, otomasyon"),
+                        opt("Rust", "Performans ve bellek güvenliği"),
+                    ],
+                    multiple: false,
+                    custom: true,
+                },
+                QuestionPrompt {
+                    question: "Görev?".into(),
+                    header: "Görev".into(),
+                    options: vec![opt("Test", "")],
+                    multiple: false,
+                    custom: true,
+                },
+            ],
+            reply: tx,
+        }));
+        app
+    }
+
+    fn rows(text: &str, width: usize) -> Vec<String> {
+        let chars: Vec<char> = text.chars().collect();
+        chars.chunks(width).map(|c| c.iter().collect::<String>().trim_end().to_string()).collect()
+    }
+
+    #[test]
+    fn question_panel_shows_tabs_options_and_hints() {
+        let mut app = question_app();
+        let text = render(&mut app, 100, 30);
+        let screen = rows(&text, 100).join("
+");
+        println!("{screen}");
+        assert!(screen.contains("Programlama Dili"));
+        assert!(screen.contains("Confirm"));
+        assert!(screen.contains("En sevdiğin programlama dili hangisi?"));
+        assert!(screen.contains("1. Python"));
+        assert!(screen.contains("Performans ve bellek güvenliği"));
+        assert!(screen.contains("3. Type your own answer"));
+        assert!(screen.contains("enter confirm"));
+        assert!(screen.contains("esc dismiss"));
+    }
+
+    #[test]
+    fn question_panel_survives_tiny_terminals() {
+        for (w, h) in [(20, 5), (30, 8), (40, 10), (24, 7)] {
+            let mut app = question_app();
+            let _ = render(&mut app, w, h);
+        }
+    }
+
     #[test]
     fn backends_tab_shows_quota_column_and_detail() {
         let mut app = test_app();
@@ -3056,7 +3360,7 @@ mod tests {
     #[test]
     fn pixel_logo_renders_two_tone_half_blocks() {
         set_active_theme(ThemeKind::TokyoNight);
-        let lines = render_agentmux_logo(th().bg_canvas);
+        let lines = render_freemux_logo(th().bg_canvas);
         assert_eq!(lines.len(), 3);
         let joined: String = lines
             .iter()
@@ -3114,11 +3418,11 @@ mod tests {
             label: "OpenCode",
             detected: true,
             status: crate::skills::SkillInstallStatus::Installed,
-            skill_path: std::path::PathBuf::from("C:/tmp/opencode/skills/agentmux/SKILL.md"),
+            skill_path: std::path::PathBuf::from("C:/tmp/opencode/skills/freemux/SKILL.md"),
         }];
         app.open_skill_modal();
         let text = render(&mut app, 120, 40);
-        assert!(text.contains("agentmux Skill Manager"));
+        assert!(text.contains("freemux Skill Manager"));
         assert!(text.contains("OpenCode"));
         assert!(text.contains("SKILL.md Preview"));
     }

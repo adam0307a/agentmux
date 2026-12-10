@@ -82,10 +82,10 @@ jobs:
         shell: pwsh
         run: |
           $tag = "${{ steps.meta.outputs.tag }}"
-          $stem = "agentmux-$tag-${{ matrix.asset_target }}"
+          $stem = "freemux-$tag-${{ matrix.asset_target }}"
           $stage = Join-Path $PWD "dist/$stem"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/agentmux.exe" "$stage/agentmux.exe"
+          Copy-Item "target/${{ matrix.target }}/release/freemux.exe" "$stage/freemux.exe"
           Copy-Item "README.md", "LICENSE", "agents.example.toml" $stage
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/$stem.zip" -Force
 
@@ -94,11 +94,11 @@ jobs:
         shell: bash
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
-          STEM="agentmux-${TAG}-${{ matrix.asset_target }}"
+          STEM="freemux-${TAG}-${{ matrix.asset_target }}"
           STAGE="dist/${STEM}"
           mkdir -p "${STAGE}"
-          cp "target/${{ matrix.target }}/release/agentmux" "${STAGE}/agentmux"
-          chmod +x "${STAGE}/agentmux"
+          cp "target/${{ matrix.target }}/release/freemux" "${STAGE}/freemux"
+          chmod +x "${STAGE}/freemux"
           cp README.md LICENSE agents.example.toml "${STAGE}/"
           tar -C dist -czf "dist/${STEM}.tar.gz" "${STEM}"
 
@@ -125,7 +125,7 @@ jobs:
       - name: Generate SHA256SUMS.txt
         working-directory: artifacts
         run: |
-          sha256sum agentmux-* > SHA256SUMS.txt
+          sha256sum freemux-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Determine release tag
@@ -142,7 +142,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
-          name: agentmux ${{ steps.meta.outputs.tag }}
+          name: freemux ${{ steps.meta.outputs.tag }}
           generate_release_notes: true
           files: |
             artifacts/*.zip

@@ -1,6 +1,6 @@
-//! Built-in `agentmux` skill embedding, CLI/IDE discovery, and installer helpers.
+//! Built-in `freemux` skill embedding, CLI/IDE discovery, and installer helpers.
 //!
-//! Installs `skills/agentmux/SKILL.md` into standard skill folders across
+//! Installs `skills/freemux/SKILL.md` into standard skill folders across
 //! supported CLIs and IDEs (Antigravity, Claude Code, Codex, OpenCode, Kilo,
 //! Gemini CLI, Cline, DeepSeek Harness, plus `.agents/skills`).
 
@@ -13,8 +13,8 @@ use serde::Serialize;
 use crate::backends::{BackendInfo, BackendKind};
 use crate::config::home_dir;
 
-pub const SKILL_NAME: &str = "agentmux";
-pub const EMBEDDED_SKILL_MD: &str = include_str!("../skills/agentmux/SKILL.md");
+pub const SKILL_NAME: &str = "freemux";
+pub const EMBEDDED_SKILL_MD: &str = include_str!("../skills/freemux/SKILL.md");
 
 /// Supported global skill installation locations for external CLIs and IDEs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -100,7 +100,7 @@ impl SkillTargetKind {
         }
     }
 
-    /// Resolve `<skill_dir>/agentmux/SKILL.md` under a given user home directory.
+    /// Resolve `<skill_dir>/freemux/SKILL.md` under a given user home directory.
     pub fn skill_path(self, home: &Path) -> PathBuf {
         match self {
             SkillTargetKind::SharedAgents => home.join(".agents"),
@@ -261,7 +261,7 @@ pub fn install_skill_to(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Remove `SKILL.md` at `path` and clean up an empty parent `agentmux` directory.
+/// Remove `SKILL.md` at `path` and clean up an empty parent `freemux` directory.
 pub fn remove_skill_at(path: &Path) -> Result<bool> {
     if !path.is_file() {
         return Ok(false);
@@ -277,7 +277,7 @@ pub fn remove_skill_at(path: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// Return the project-local `.agents/skills/agentmux/SKILL.md` path for a repository.
+/// Return the project-local `.agents/skills/freemux/SKILL.md` path for a repository.
 pub fn project_skill_path(project_dir: &Path) -> PathBuf {
     project_dir
         .join(".agents")
@@ -353,6 +353,6 @@ mod tests {
         assert!(SkillTargetKind::from_str("unknown").is_err());
 
         let proj = project_skill_path(Path::new("E:/demo"));
-        assert!(proj.ends_with(Path::new(".agents").join("skills").join("agentmux").join("SKILL.md")));
+        assert!(proj.ends_with(Path::new(".agents").join("skills").join("freemux").join("SKILL.md")));
     }
 }

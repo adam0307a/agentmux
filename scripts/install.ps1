@@ -1,25 +1,25 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Install or update agentmux (single-binary Rust TUI/CLI/MCP orchestrator) on Windows.
+  Install or update freemux (single-binary Rust TUI/CLI/MCP orchestrator) on Windows.
 .EXAMPLE
-  irm https://raw.githubusercontent.com/adam0307a/agentmux/main/scripts/install.ps1 | iex
+  irm https://raw.githubusercontent.com/adam0307a/freemux/main/scripts/install.ps1 | iex
 #>
 $ErrorActionPreference = "Stop"
 
-$Repo = "adam0307a/agentmux"
-$InstallDir = if ($env:AGENTMUX_INSTALL_DIR) { $env:AGENTMUX_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "agentmux\bin" }
+$Repo = "adam0307a/freemux"
+$InstallDir = if ($env:FREEMUX_INSTALL_DIR) { $env:FREEMUX_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "freemux\bin" }
 
-Write-Host "Fetching latest agentmux release from GitHub..." -ForegroundColor Cyan
-$release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ "User-Agent" = "agentmux-installer" }
+Write-Host "Fetching latest freemux release from GitHub..." -ForegroundColor Cyan
+$release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ "User-Agent" = "freemux-installer" }
 $tag = $release.tag_name
 if (-not $tag) { throw "Could not determine latest release tag." }
 
-$assetName = "agentmux-$tag-windows-x86_64.zip"
+$assetName = "freemux-$tag-windows-x86_64.zip"
 $downloadUrl = "https://github.com/$Repo/releases/download/$tag/$assetName"
 $sumsUrl = "https://github.com/$Repo/releases/download/$tag/SHA256SUMS.txt"
 
-$tmpDir = Join-Path ([IO.Path]::GetTempPath()) ("agentmux-install-" + [Guid]::NewGuid().ToString("N"))
+$tmpDir = Join-Path ([IO.Path]::GetTempPath()) ("freemux-install-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
 
 try {
@@ -45,11 +45,11 @@ try {
     $extractDir = Join-Path $tmpDir "out"
     Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
 
-    $exe = Get-ChildItem -Path $extractDir -Recurse -Filter "agentmux.exe" | Select-Object -First 1
-    if (-not $exe) { throw "agentmux.exe not found inside $assetName" }
+    $exe = Get-ChildItem -Path $extractDir -Recurse -Filter "freemux.exe" | Select-Object -First 1
+    if (-not $exe) { throw "freemux.exe not found inside $assetName" }
 
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-    $destExe = Join-Path $InstallDir "agentmux.exe"
+    $destExe = Join-Path $InstallDir "freemux.exe"
     Copy-Item -Path $exe.FullName -Destination $destExe -Force
 
     # Ensure InstallDir is in User PATH
@@ -65,8 +65,8 @@ try {
     }
 
     Write-Host ""
-    Write-Host "Installed agentmux $tag -> $destExe" -ForegroundColor Green
-    Write-Host "Run 'agentmux tui' to launch the terminal UI, or 'agentmux doctor' to check your CLIs." -ForegroundColor Cyan
+    Write-Host "Installed freemux $tag -> $destExe" -ForegroundColor Green
+    Write-Host "Run 'freemux tui' to launch the terminal UI, or 'freemux doctor' to check your CLIs." -ForegroundColor Cyan
 } finally {
     Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
 }

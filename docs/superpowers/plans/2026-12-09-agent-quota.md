@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Show every backend's own quota or balance in the TUI, `agentmux doctor` and MCP `list_backends`, and skip backends whose quota is known to be exhausted.
+**Goal:** Show every backend's own quota or balance in the TUI, `freemux doctor` and MCP `list_backends`, and skip backends whose quota is known to be exhausted.
 
 **Architecture:** A new `src/quota/` module holds one small provider file per quota source, a process-wide in-memory store with a broadcast channel, and display helpers. Fetches are event-driven: once at startup, after each backend run, on the Backends-tab `r` key, and when MCP `list_backends` finds data older than 60 s. `execute_backend` asks the store before each candidate and skips exhausted ones.
 
@@ -30,7 +30,7 @@ Expected: no ` M` lines for files under `src/`.
 - `Unknown` never blocks a run. Only `Exhausted` is skipped.
 - Balances never make a backend `Exhausted`. `<= 0` is `Low`.
 - Rate-limit mark: 15 min (`DEFAULT_MARK_SECS = 900`), not cleared by fetches, cleared by `STORE.clear_marks()` (Backends-tab `r`).
-- UI and CLI strings are English, matching the rest of agentmux.
+- UI and CLI strings are English, matching the rest of freemux.
 - Every commit message ends with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
 - Run tests with `cargo test`. Single test: `cargo test <name>`.
 
@@ -271,7 +271,7 @@ pub struct Balance {
     pub currency: String,
 }
 
-/// What agentmux knows about one backend's quota. Holds no credential.
+/// What freemux knows about one backend's quota. Holds no credential.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct QuotaStatus {
     pub level: QuotaLevel,
@@ -770,7 +770,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 - [ ] **Step 1: Record the release binary size before the new dependency**
 
-Run: `cargo build --release` then `ls -l target/release/agentmux.exe` (or `target/release/agentmux` on Unix).
+Run: `cargo build --release` then `ls -l target/release/freemux.exe` (or `target/release/freemux` on Unix).
 Write the byte count down; Task 12 compares against it.
 
 - [ ] **Step 2: Add `ureq` to `Cargo.toml`**
@@ -1104,7 +1104,7 @@ pub fn fetch(home: &Path, now: i64) -> Result<ProviderData, FetchError> {
             ("Authorization", auth.as_str()),
             ("anthropic-beta", "oauth-2025-04-20"),
             ("Accept", "application/json"),
-            ("User-Agent", "agentmux"),
+            ("User-Agent", "freemux"),
         ],
     )?;
     parse(&v, now)
@@ -1193,7 +1193,7 @@ pub fn fetch(home: &Path, now: i64) -> Result<ProviderData, FetchError> {
     let mut headers: Vec<(&str, &str)> = vec![
         ("Authorization", bearer.as_str()),
         ("Accept", "application/json"),
-        ("User-Agent", "agentmux"),
+        ("User-Agent", "freemux"),
     ];
     if let Some(id) = auth.account_id.as_deref() {
         headers.push(("chatgpt-account-id", id));
@@ -1321,7 +1321,7 @@ pub fn parse(v: &Value, _now: i64) -> Result<ProviderData, FetchError> {
 pub fn fetch(home: &Path, now: i64) -> Result<ProviderData, FetchError> {
     let token = creds::gemini_token(home, now)?;
     let bearer = format!("Bearer {token}");
-    let headers = [("Authorization", bearer.as_str()), ("User-Agent", "agentmux")];
+    let headers = [("Authorization", bearer.as_str()), ("User-Agent", "freemux")];
     let env_project = creds::real_env("GOOGLE_CLOUD_PROJECT")
         .or_else(|| creds::real_env("GOOGLE_CLOUD_PROJECT_ID"))
         .filter(|p| !p.trim().is_empty());
@@ -1430,7 +1430,7 @@ pub fn fetch(_home: &Path, now: i64) -> Result<ProviderData, FetchError> {
             ("Accept", "application/json"),
             ("Editor-Version", "vscode/1.96.2"),
             ("X-Github-Api-Version", "2025-04-01"),
-            ("User-Agent", "agentmux"),
+            ("User-Agent", "freemux"),
         ],
     )?;
     parse(&v, now)
@@ -1534,7 +1534,7 @@ pub fn fetch(home: &Path, now: i64) -> Result<ProviderData, FetchError> {
     let bearer = format!("Bearer {token}");
     let v = http::get_json(
         &format!("{}/api/profile/balance", base_url()),
-        &[("Authorization", bearer.as_str()), ("User-Agent", "agentmux")],
+        &[("Authorization", bearer.as_str()), ("User-Agent", "freemux")],
     )?;
     parse(&v, now)
 }
@@ -1897,7 +1897,7 @@ Add tests to the existing `#[cfg(test)] mod tests` in `src/quota/mod.rs`:
 - [ ] **Step 2: Write `src/quota/display.rs` with failing tests**
 
 ```rust
-//! Text shown in the TUI Backends table, its Detail panel, and `agentmux doctor`.
+//! Text shown in the TUI Backends table, its Detail panel, and `freemux doctor`.
 
 use std::cmp::Ordering;
 
@@ -2261,14 +2261,14 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 ---
 
-### Task 9: `agentmux doctor` quota column
+### Task 9: `freemux doctor` quota column
 
 **Files:**
 - Modify: `src/main.rs:63-67` (`Commands::Doctor`), `src/main.rs:295-316` (doctor handler)
 
 **Interfaces:**
 - Consumes: `quota::{refresh_many, STORE, now_unix, display::doctor_cell}`, `BackendInfo.quota`.
-- Produces: `agentmux doctor [--json] [--no-quota]`.
+- Produces: `freemux doctor [--json] [--no-quota]`.
 
 - [ ] **Step 1: Add the flag**
 
@@ -2341,7 +2341,7 @@ Expected: PASS.
 
 ```bash
 git add src/main.rs
-git commit -m "feat(cli): show per-backend quota in agentmux doctor (--no-quota to skip)
+git commit -m "feat(cli): show per-backend quota in freemux doctor (--no-quota to skip)
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -2715,7 +2715,7 @@ Expected: all PASS.
 
 - [ ] **Step 2: Binary size**
 
-Run: `cargo build --release` and `ls -l target/release/agentmux.exe`
+Run: `cargo build --release` and `ls -l target/release/freemux.exe`
 Expected: compare with the size recorded in Task 3 Step 1 and report the difference in MB.
 
 - [ ] **Step 3: Real doctor output**

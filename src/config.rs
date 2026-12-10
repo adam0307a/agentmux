@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::backends::{BackendKind, PermissionMode};
 
-/// Top-level configuration loaded from `agentmux.toml` or `agents.toml`.
+/// Top-level configuration loaded from `freemux.toml` or `agents.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct AppConfig {
@@ -111,15 +111,15 @@ pub struct AgentRoleConfig {
 }
 
 impl AppConfig {
-    /// Load configuration from an explicit path, `AGENTMUX_CONFIG`, local working
-    /// directory (`agentmux.toml` / `agents.toml`), or user config directory.
+    /// Load configuration from an explicit path, `FREEMUX_CONFIG`, local working
+    /// directory (`freemux.toml` / `agents.toml`), or user config directory.
     /// Returns default empty config when no implicit config file exists.
     pub fn load(explicit_path: Option<&Path>) -> Result<Self> {
         if let Some(path) = explicit_path {
             return Self::load_from_file(path);
         }
 
-        if let Ok(env_path) = std::env::var("AGENTMUX_CONFIG") {
+        if let Ok(env_path) = std::env::var("FREEMUX_CONFIG") {
             let trimmed = env_path.trim();
             if !trimmed.is_empty() {
                 return Self::load_from_file(Path::new(trimmed));
@@ -151,12 +151,12 @@ impl AppConfig {
     fn candidate_paths() -> Vec<PathBuf> {
         let mut candidates = Vec::new();
         if let Ok(cwd) = std::env::current_dir() {
-            candidates.push(cwd.join("agentmux.toml"));
+            candidates.push(cwd.join("freemux.toml"));
             candidates.push(cwd.join("agents.toml"));
         }
         if let Some(cfg_dir) = user_config_dir() {
-            candidates.push(cfg_dir.join("agentmux").join("agentmux.toml"));
-            candidates.push(cfg_dir.join("agentmux").join("agents.toml"));
+            candidates.push(cfg_dir.join("freemux").join("freemux.toml"));
+            candidates.push(cfg_dir.join("freemux").join("agents.toml"));
         }
         candidates
     }
@@ -226,8 +226,8 @@ mod tests {
     #[test]
     fn strips_verbatim_prefix_from_drive_paths_only() {
         assert_eq!(
-            strip_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\me\agentmux.toml")),
-            PathBuf::from(r"C:\Users\me\agentmux.toml")
+            strip_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\me\freemux.toml")),
+            PathBuf::from(r"C:\Users\me\freemux.toml")
         );
         assert_eq!(
             strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\a.toml")),
@@ -246,7 +246,7 @@ mod tests {
         std::fs::create_dir_all(&agents_dir).unwrap();
         std::fs::write(agents_dir.join("reviewer.md"), "# Reviewer\nCheck bugs.").unwrap();
 
-        let toml_path = dir.path().join("agentmux.toml");
+        let toml_path = dir.path().join("freemux.toml");
         std::fs::write(
             &toml_path,
             r#"
@@ -276,7 +276,7 @@ prompt_file = "agents/reviewer.md"
     #[test]
     fn parses_pipelines_from_toml() {
         let dir = tempfile::tempdir().unwrap();
-        let toml_path = dir.path().join("agentmux.toml");
+        let toml_path = dir.path().join("freemux.toml");
         std::fs::write(
             &toml_path,
             r#"

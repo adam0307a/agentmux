@@ -1,4 +1,4 @@
-//! Concurrent fan-out of independent subagent runs (`run_parallel` / `agentmux parallel`).
+//! Concurrent fan-out of independent subagent runs (`run_parallel` / `freemux parallel`).
 //!
 //! Each task is a fully resolved [`RunRequest`]; tasks run at the same time
 //! (bounded by `max_concurrency`), each in its own worktree when requested, and
@@ -181,6 +181,7 @@ mod tests {
             verify: None,
             events: None,
             cancel: None,
+            questions: None,
         }
     }
 

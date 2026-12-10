@@ -1,7 +1,7 @@
 //! Curated true-color TUI themes with persistent selection.
 //!
 //! Themes are switched live via `F7` / `Shift+F7` / `Ctrl+T` and saved to
-//! `~/.agentmux/theme` (or `$AGENTMUX_HOME/theme`).
+//! `~/.freemux/theme` (or `$FREEMUX_HOME/theme`).
 
 use std::path::{Path, PathBuf};
 
@@ -78,7 +78,7 @@ impl ThemeKind {
         }
     }
 
-    /// Stable lowercase identifier persisted in `~/.agentmux/theme`.
+    /// Stable lowercase identifier persisted in `~/.freemux/theme`.
     pub fn slug(self) -> &'static str {
         match self {
             ThemeKind::TokyoNight => "tokyo-night",
@@ -428,15 +428,15 @@ impl Default for Theme {
     }
 }
 
-/// Returns the persistence path `~/.agentmux/theme` (or `$AGENTMUX_HOME/theme`).
+/// Returns the persistence path `~/.freemux/theme` (or `$FREEMUX_HOME/theme`).
 pub fn theme_file_path() -> Option<PathBuf> {
-    if let Ok(custom) = std::env::var("AGENTMUX_HOME") {
+    if let Ok(custom) = std::env::var("FREEMUX_HOME") {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
             return Some(PathBuf::from(trimmed).join("theme"));
         }
     }
-    crate::config::home_dir().map(|h| h.join(".agentmux").join("theme"))
+    crate::config::home_dir().map(|h| h.join(".freemux").join("theme"))
 }
 
 /// Loads the saved theme from disk, falling back to [`ThemeKind::TokyoNight`].
@@ -494,7 +494,7 @@ mod tests {
     #[test]
     fn theme_persists_to_disk_and_reloads() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join(".agentmux").join("theme");
+        let path = dir.path().join(".freemux").join("theme");
         assert_eq!(load_theme_from(&path), ThemeKind::TokyoNight);
 
         save_theme_to(&path, ThemeKind::CyberpunkObsidian).expect("save theme");

@@ -3,14 +3,18 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use serde_json::Value;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::backends::{
     BackendKind, PermissionMode, RunRequest, RunResult, excerpt_stderr, format_prompt,
 };
 use crate::config::home_dir;
-use crate::process::{SpawnSpec, run_process};
-use crate::resolver::resolve_cli;
+use crate::backends::opencode_bridge::{
+    FinalTurn, ServeBridge, server_auth_env, watch_questions,
+};
+use crate::process::{ProcessEvent, ProcessOutput, SpawnSpec, run_process};
+use crate::resolver::{ResolvedCommand, resolve_cli};
 
 const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
@@ -38,9 +42,31 @@ pub async fn run(req: RunRequest) -> Result<RunResult> {
         )
     })?;
 
-    let formatted_prompt = format_prompt(req.system_prompt.as_deref(), &req.prompt);
+    if let Some(sink) = req.questions.clone() {
+        let (env, guard) = backend_env(&req, true)?;
+        match ServeBridge::start(&resolved, &req.cwd, &env, req.session_id.as_deref()).await {
+            Ok(bridge) => {
+                let outcome = run_attached(&req, resolved, &bridge, sink).await;
+                bridge.shutdown().await;
+                drop(guard);
+                return outcome;
+            }
+            Err(err) => {
+                drop(guard);
+                if let Some(events) = &req.events {
+                    let _ = events.send(ProcessEvent::Stderr(format!(
+                        "[freemux] question bridge unavailable ({err:#}); running without it\n"
+                    )));
+                }
+            }
+        }
+    }
 
-    let mut args = vec!["run".to_string()];
+    run_direct(req, resolved).await
+}
+
+/// Model/agent/variant flags plus the JSON output flags shared by both run modes.
+fn common_args(req: &RunRequest, args: &mut Vec<String>) {
     if let Some(model) = &req.model {
         args.push("-m".to_string());
         args.push(model.clone());
@@ -53,45 +79,62 @@ pub async fn run(req: RunRequest) -> Result<RunResult> {
         args.push("--variant".to_string());
         args.push(variant.clone());
     }
-    if let Some(session_id) = &req.session_id {
-        args.push("--session".to_string());
-        args.push(session_id.clone());
-    }
+}
 
+/// Output flags, prompt and attached files (always last).
+fn tail_args(req: &RunRequest, args: &mut Vec<String>) {
     args.push("--format".to_string());
     args.push("json".to_string());
     // Emit `reasoning` events so the TUI can show the model's thinking.
     args.push("--thinking".to_string());
     args.push("--auto".to_string());
     // Prompt MUST precede `-f` because yargs treats `-f` as a variadic array.
-    args.push(formatted_prompt);
+    args.push(format_prompt(req.system_prompt.as_deref(), &req.prompt));
 
     for file in &req.files {
         args.push("-f".to_string());
         args.push(file.clone());
     }
+}
 
+/// Environment variables plus the guard that removes an isolated state dir.
+type BackendEnv = (Vec<(String, String)>, Option<TempDirGuard>);
+
+/// Environment for the process that owns the agent's state (`run` or `serve`).
+fn backend_env(
+    req: &RunRequest,
+    allow_question: bool,
+) -> Result<BackendEnv> {
     let mut env = vec![
-        (
-            "PWD".to_string(),
-            req.cwd.to_string_lossy().into_owned(),
-        ),
+        ("PWD".to_string(), req.cwd.to_string_lossy().into_owned()),
         (
             "OPENCODE_PERMISSION".to_string(),
-            permission_json(req.permission),
+            permission_json(req.permission, allow_question),
         ),
     ];
-
-    let _isolation_guard = if req.isolate_state && req.backend == BackendKind::Opencode {
+    let guard = if req.isolate_state && req.backend == BackendKind::Opencode {
         prepare_isolated_opencode_env(&mut env)?
     } else {
         None
     };
+    Ok((env, guard))
+}
+
+async fn run_direct(req: RunRequest, resolved: ResolvedCommand) -> Result<RunResult> {
+    let mut args = vec!["run".to_string()];
+    common_args(&req, &mut args);
+    if let Some(session_id) = &req.session_id {
+        args.push("--session".to_string());
+        args.push(session_id.clone());
+    }
+    tail_args(&req, &mut args);
+
+    let (env, _isolation_guard) = backend_env(&req, false)?;
 
     let output = run_process(SpawnSpec {
         command: resolved,
         args,
-        cwd: req.cwd,
+        cwd: req.cwd.clone(),
         env,
         timeout: Duration::from_secs(req.timeout_sec),
         max_output_bytes: MAX_OUTPUT_BYTES,
@@ -100,7 +143,87 @@ pub async fn run(req: RunRequest) -> Result<RunResult> {
     })
     .await?;
 
-    let parsed = parse_opencode_json_output(&output.stdout);
+    Ok(build_result(&req, req.session_id.clone(), output, None))
+}
+
+/// `opencode run --attach` against the bridge's server, answering questions meanwhile.
+async fn run_attached(
+    req: &RunRequest,
+    resolved: ResolvedCommand,
+    bridge: &ServeBridge,
+    sink: crate::question::QuestionSink,
+) -> Result<RunResult> {
+    let cwd = req.cwd.to_string_lossy().into_owned();
+    let mut args = vec![
+        "run".to_string(),
+        "--attach".to_string(),
+        bridge.client.base_url().to_string(),
+        "--dir".to_string(),
+        cwd.clone(),
+        "--session".to_string(),
+        bridge.session_id.clone(),
+    ];
+    common_args(req, &mut args);
+    tail_args(req, &mut args);
+
+    let mut env = vec![("PWD".to_string(), cwd)];
+    env.extend(server_auth_env(&bridge.password));
+
+    let (proc_cancel_tx, proc_cancel_rx) = watch::channel(false);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let watcher = tokio::spawn(watch_questions(
+        bridge.client.clone(),
+        req.backend,
+        sink,
+        req.cancel.clone(),
+        Duration::from_secs(req.timeout_sec),
+        proc_cancel_tx,
+        stop_rx,
+    ));
+
+    // The watcher owns the time budget, so the wait for an answer is not counted.
+    let output = run_process(SpawnSpec {
+        command: resolved,
+        args,
+        cwd: req.cwd.clone(),
+        env,
+        timeout: Duration::ZERO,
+        max_output_bytes: MAX_OUTPUT_BYTES,
+        events: req.events.clone(),
+        cancel: Some(proc_cancel_rx),
+    })
+    .await;
+    let _ = stop_tx.send(true);
+    let budget_spent = watcher.await.unwrap_or(false);
+
+    let mut output = output?;
+    output.timed_out |= budget_spent;
+
+    let client = bridge.client.clone();
+    let sid = bridge.session_id.clone();
+    let final_turn = tokio::task::spawn_blocking(move || client.final_turn(&sid))
+        .await
+        .ok()
+        .and_then(Result::ok);
+    Ok(build_result(req, Some(bridge.session_id.clone()), output, final_turn))
+}
+
+fn build_result(
+    req: &RunRequest,
+    session_id: Option<String>,
+    output: ProcessOutput,
+    final_turn: Option<FinalTurn>,
+) -> RunResult {
+    let mut parsed = parse_opencode_json_output(&output.stdout);
+    // The server's copy of the last turn is complete; the attached run's stdout may not be.
+    if let Some(turn) = final_turn {
+        if !turn.text.trim().is_empty() {
+            parsed.text = turn.text;
+        }
+        if parsed.error.is_none() {
+            parsed.error = turn.error;
+        }
+    }
     let stderr_excerpt = excerpt_stderr(&output.stderr);
 
     if output.timed_out {
@@ -112,20 +235,20 @@ pub async fn run(req: RunRequest) -> Result<RunResult> {
                 req.timeout_sec, parsed.text
             )
         };
-        return Ok(RunResult {
+        return RunResult {
             status: "timeout".to_string(),
             backend: req.backend,
-            agent: req.agent_name,
-            model: req.model,
+            agent: req.agent_name.clone(),
+            model: req.model.clone(),
             result: msg,
-            session_id: parsed.session_id.or(req.session_id),
+            session_id: parsed.session_id.or(session_id),
             exit_code: output.exit_code,
             execution_time_ms: output.elapsed_ms,
             stderr_excerpt,
             fallback_from: None,
             attempted_backends: Vec::new(),
             worktree: None,
-        });
+        };
     }
 
     let succeeded = output.exit_code == Some(0) && parsed.error.is_none();
@@ -144,38 +267,39 @@ pub async fn run(req: RunRequest) -> Result<RunResult> {
         )
     };
 
-    Ok(RunResult {
+    RunResult {
         status: if succeeded { "success" } else { "error" }.to_string(),
         backend: req.backend,
-        agent: req.agent_name,
-        model: req.model,
+        agent: req.agent_name.clone(),
+        model: req.model.clone(),
         result: result_text,
-        session_id: parsed.session_id.or(req.session_id),
+        session_id: parsed.session_id.or(session_id),
         exit_code: output.exit_code,
         execution_time_ms: output.elapsed_ms,
         stderr_excerpt,
         fallback_from: None,
         attempted_backends: Vec::new(),
         worktree: None,
-    })
+    }
 }
 
-fn permission_json(mode: PermissionMode) -> String {
+/// `OPENCODE_PERMISSION` for a mode. Without a question bridge nobody can answer the
+/// `question` tool, so it is denied (an allowed question would block the run forever).
+fn permission_json(mode: PermissionMode, allow_question: bool) -> String {
+    let question = if allow_question { "allow" } else { "deny" };
     match mode {
-        PermissionMode::ReadOnly => {
-            r#"{"edit":"deny","bash":"deny","task":"deny","external_directory":"deny","question":"deny"}"#
-                .to_string()
-        }
-        PermissionMode::SafeEdit => {
-            r#"{"edit":"allow","bash":"allow","task":"deny","external_directory":"deny","question":"deny"}"#
-                .to_string()
-        }
-        PermissionMode::Yolo => r#""allow""#.to_string(),
+        PermissionMode::ReadOnly => format!(
+            r#"{{"edit":"deny","bash":"deny","task":"deny","external_directory":"deny","question":"{question}"}}"#
+        ),
+        PermissionMode::SafeEdit => format!(
+            r#"{{"edit":"allow","bash":"allow","task":"deny","external_directory":"deny","question":"{question}"}}"#
+        ),
+        PermissionMode::Yolo => format!(r#"{{"*":"allow","question":"{question}"}}"#),
     }
 }
 
 fn prepare_isolated_opencode_env(env: &mut Vec<(String, String)>) -> Result<Option<TempDirGuard>> {
-    let root = std::env::temp_dir().join(format!("agentmux-opencode-{}", Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!("freemux-opencode-{}", Uuid::new_v4()));
     let data_home = root.join("data");
     let state_home = root.join("state");
     let isolated_data = data_home.join("opencode");
@@ -314,6 +438,64 @@ mod tests {
         assert_eq!(out.session_id.as_deref(), Some("ses_123"));
         assert_eq!(out.text, "Merhaba dünya!");
         assert!(out.error.is_none());
+    }
+
+    #[test]
+    fn yolo_denies_question_without_bridge() {
+        assert_eq!(
+            permission_json(PermissionMode::Yolo, false),
+            r#"{"*":"allow","question":"deny"}"#
+        );
+        assert!(permission_json(PermissionMode::ReadOnly, true).contains(r#""question":"allow""#));
+    }
+
+    /// Live check against a real `opencode` (free model): the agent asks, the sink answers.
+    /// Run with `cargo test live_question_bridge -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore]
+    async fn live_question_bridge() {
+        use crate::question::{QuestionAsk, QuestionReply};
+        let dir = std::env::temp_dir().join(format!("freemux-qtest-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (qtx, mut qrx) = tokio::sync::mpsc::unbounded_channel::<QuestionAsk>();
+        let answerer = tokio::spawn(async move {
+            let ask = qrx.recv().await.expect("agent asked nothing");
+            let n = ask.questions.len();
+            let _ = ask.reply.send(QuestionReply::Answers(vec![vec!["Rust".into()]; n]));
+            n
+        });
+        let req = RunRequest {
+            backend: if std::env::var("FREEMUX_LIVE_KILO").is_ok() {
+                BackendKind::Kilo
+            } else {
+                BackendKind::Opencode
+            },
+            agent_name: None,
+            system_prompt: None,
+            prompt: "Before anything else you MUST call the question tool once with one question:                      header 'Lang', question 'Favorite language?', options Python and Rust.                      Then reply with exactly: ANSWER=<the answer you received>"
+                .to_string(),
+            cwd: dir.clone(),
+            model: Some(std::env::var("FREEMUX_LIVE_MODEL").unwrap_or_else(|_| "opencode/deepseek-v4.1-flash-free".into())),
+            cli_agent: None,
+            variant: None,
+            permission: PermissionMode::ReadOnly,
+            files: Vec::new(),
+            session_id: None,
+            timeout_sec: 180,
+            isolate_state: false,
+            fallback: Vec::new(),
+            worktree: false,
+            verify: None,
+            events: None,
+            cancel: None,
+            questions: Some(qtx),
+        };
+        let res = run(req).await.unwrap();
+        let asked = answerer.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        println!("status={} asked={asked} result={}", res.status, res.result);
+        assert_eq!(res.status, "success");
+        assert!(res.result.contains("ANSWER=Rust"), "{}", res.result);
     }
 
     #[test]

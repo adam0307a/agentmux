@@ -368,7 +368,7 @@ fn prepare_runtime_patch(
         return Ok((None, None));
     };
 
-    let tmp_path = std::env::temp_dir().join(format!("agentmux-dsh-patch-{}.yml", Uuid::new_v4()));
+    let tmp_path = std::env::temp_dir().join(format!("freemux-dsh-patch-{}.yml", Uuid::new_v4()));
     std::fs::write(&tmp_path, yaml)?;
     Ok((Some(TempFileGuard(tmp_path.clone())), Some(tmp_path)))
 }
@@ -654,7 +654,7 @@ mod tests {
             agent_name: Some("reviewer".to_string()),
             system_prompt: Some("Be concise.".to_string()),
             prompt: "Check Cargo.toml".to_string(),
-            cwd: PathBuf::from("E:/agentmux"),
+            cwd: PathBuf::from("E:/freemux"),
             model: Some("openrouter/nvidia/nemotron-3.5-super-vl:free".to_string()),
             cli_agent: None,
             variant: None,
@@ -668,6 +668,7 @@ mod tests {
             verify: None,
             events: None,
             cancel: None,
+            questions: None,
         }
     }
 
@@ -692,9 +693,9 @@ mod tests {
 
     #[test]
     fn parses_deepseek_live_ndjson_success_and_error() {
-        let ok_stream = r#"{"type":"session","sessionId":"session-f5705e45","cwd":"E:\\agentmux"}
+        let ok_stream = r#"{"type":"session","sessionId":"session-f5705e45","cwd":"E:\\freemux"}
 {"type":"status","phase":"turn_start","turn":1}
-{"type":"tool_call","callId":"call-1","tool":"read","input":{"file_path":"E:\\agentmux\\Cargo.toml"}}
+{"type":"tool_call","callId":"call-1","tool":"read","input":{"file_path":"E:\\freemux\\Cargo.toml"}}
 {"type":"text","text":"0.1.0"}
 {"type":"final","sessionId":"session-f5705e45","reason":{"kind":"completed"},"text":"0.1.0"}"#;
         let parsed = parse_deepseek_ndjson(ok_stream);
@@ -702,7 +703,7 @@ mod tests {
         assert_eq!(parsed.text, "0.1.0");
         assert!(parsed.error.is_none());
 
-        let err_stream = r#"{"type":"session","sessionId":"session-err","cwd":"E:\\agentmux"}
+        let err_stream = r#"{"type":"session","sessionId":"session-err","cwd":"E:\\freemux"}
 {"type":"final","sessionId":"session-err","reason":{"kind":"error","error":{"message":"no API key","code":"MISSING_CREDENTIAL"}},"text":""}"#;
         let parsed_err = parse_deepseek_ndjson(err_stream);
         assert_eq!(parsed_err.session_id.as_deref(), Some("session-err"));

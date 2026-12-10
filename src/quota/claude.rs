@@ -50,7 +50,7 @@ pub fn fetch(home: &Path, now: i64) -> Result<ProviderData, FetchError> {
             ("Authorization", auth.as_str()),
             ("anthropic-beta", "oauth-2025-04-20"),
             ("Accept", "application/json"),
-            ("User-Agent", "agentmux"),
+            ("User-Agent", "freemux"),
         ],
     )?;
     parse(&v, now)

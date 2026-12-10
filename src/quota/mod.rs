@@ -70,7 +70,7 @@ pub struct MessageUsage {
     pub by_model: Vec<(String, u64)>,
 }
 
-/// What agentmux knows about one backend's quota. Holds no credential.
+/// What freemux knows about one backend's quota. Holds no credential.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct QuotaStatus {
     pub level: QuotaLevel,

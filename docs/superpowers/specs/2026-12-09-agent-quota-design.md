@@ -7,8 +7,8 @@ Status: approved (brainstorming). Revision 2 adds findings from planning researc
 ## Goal
 
 Show each backend's own remaining quota (or balance) separately, in the TUI, the
-CLI (`agentmux doctor`) and MCP (`list_backends`), and automatically skip a backend
-whose quota is known to be exhausted. Keep agentmux simple: no new screen, no new
+CLI (`freemux doctor`) and MCP (`list_backends`), and automatically skip a backend
+whose quota is known to be exhausted. Keep freemux simple: no new screen, no new
 menu, no background polling.
 
 ## Non-goals (YAGNI)
@@ -99,7 +99,7 @@ measured and reported after implementation.
 
 ## Refresh model (event-driven, no polling)
 
-1. **Startup** (TUI and `agentmux serve`): one background fetch per installed
+1. **Startup** (TUI and `freemux serve`): one background fetch per installed
    backend. Startup does not wait for it.
 2. **After a run**: when a backend run finishes, refresh that backend only.
    Hooked right after `execute_single_backend` returns, so single runs, parallel runs
@@ -126,7 +126,7 @@ candidate, the primary included:
   time. No backend process is spawned.
 - `Unknown`, `Low` and `Ok` run normally.
 
-The cache is per process, so a one-shot `agentmux run` only skips backends it has
+The cache is per process, so a one-shot `freemux run` only skips backends it has
 seen fail in the same process. The long-lived TUI and MCP server get the full
 benefit.
 
@@ -161,7 +161,7 @@ The Backends table gets a `QUOTA` column between STATUS and RESOLUTION:
 
 ### CLI
 
-- The `agentmux doctor` table gets a `QUOTA` column. Fetches run in parallel. Each
+- The `freemux doctor` table gets a `QUOTA` column. Fetches run in parallel. Each
   has its own timeout (5 s HTTP, 10 s CLI probe), so doctor waits at most about 10 s.
 - `doctor --json` includes the `quota` object per backend.
 - `doctor --no-quota` skips all network calls and keeps the old fast behavior.
@@ -214,7 +214,7 @@ No test performs network calls. `quota::refresh` returns local data under
 - **Rate-limit detection test**: stderr samples are recognised.
 - **Leak test**: serializing a `QuotaStatus` built after reading a fixture credential
   must not contain the credential string.
-- **Manual end-to-end**: run `agentmux doctor` on the developer machine and check
+- **Manual end-to-end**: run `freemux doctor` on the developer machine and check
   every installed backend's real output.
 
 ## Revision 2 changes

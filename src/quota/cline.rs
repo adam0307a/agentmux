@@ -29,7 +29,7 @@ pub fn fetch(home: &Path, now: i64) -> Result<ProviderData, FetchError> {
     let auth = creds::cline_auth(home, now)?;
     let bearer = format!("Bearer {}", auth.access_token);
     let url = format!("{API}/api/v1/users/{}/balance", encode_path_segment(&auth.account_id));
-    let v = http::get_json(&url, &[("Authorization", bearer.as_str()), ("User-Agent", "agentmux")])?;
+    let v = http::get_json(&url, &[("Authorization", bearer.as_str()), ("User-Agent", "freemux")])?;
     parse(&v, now)
 }
 

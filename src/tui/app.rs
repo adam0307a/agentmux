@@ -16,7 +16,7 @@ use crate::backends::{
 };
 use crate::config::{AgentRoleConfig, AppConfig};
 use crate::mcp::server::{RunAgentArgs, resolve_run_request};
-use crate::memory::{self, AgentmuxThread, ImportedSessionSnapshot, MemoryMode};
+use crate::memory::{self, FreemuxThread, ImportedSessionSnapshot, MemoryMode};
 use crate::process::ProcessEvent;
 use crate::roles::{
     ImportedRole, RoleTemplate, builtin_templates, load_roles_from_path, unique_role_name,
@@ -34,6 +34,8 @@ use crate::worktree::{self, WorktreeDiff};
 use super::StartupAttach;
 
 use super::activity::{ActivityKind, summarize_stderr_line, summarize_stdout_line};
+use super::question::{QuestionOutcome, QuestionPanel};
+use crate::question::{QuestionAsk, QuestionReply, QuestionSink};
 use super::text::{TextArea, TextInput};
 use super::theme::ThemeKind;
 
@@ -451,6 +453,8 @@ pub enum RunEvent {
     },
     /// A backend's quota changed (startup fetch, after a run, `r`, or a rate-limit mark).
     QuotaUpdated(BackendKind, crate::quota::QuotaStatus),
+    /// The running agent asked the user a question and waits for the answer.
+    Question(QuestionAsk),
 }
 
 /// Which Run-tab input owns the active `@` file picker popup.
@@ -615,7 +619,7 @@ impl SessionPicker {
             Some(IdeKind::Antigravity),
             Some(IdeKind::Claude),
             Some(IdeKind::Codex),
-            Some(IdeKind::Agentmux),
+            Some(IdeKind::Freemux),
         ];
         let cur = OPTIONS.iter().position(|o| *o == self.filter).unwrap_or(0);
         let next = (cur as isize + delta).rem_euclid(OPTIONS.len() as isize) as usize;
@@ -863,6 +867,10 @@ pub struct App {
     pub skill_targets: Vec<SkillTargetInfo>,
     pub skill_modal: Option<SkillModal>,
     pub theme_modal: Option<ThemeModal>,
+    /// Question the running agent is waiting on (shown over every tab).
+    pub question: Option<QuestionPanel>,
+    /// Further questions that arrived while one was already shown.
+    question_queue: VecDeque<QuestionAsk>,
 
     pub roles: Vec<(String, AgentRoleConfig)>,
     pub role_sel: usize,
@@ -887,7 +895,7 @@ pub struct App {
     pub diff_modal: Option<DiffModal>,
     pub ide_context: Option<AttachedIdeContext>,
     pub memory_mode: MemoryMode,
-    pub thread: AgentmuxThread,
+    pub thread: FreemuxThread,
     pub session: TextInput,
     pub prompt: TextArea,
     pub last_prompt: String,
@@ -960,6 +968,8 @@ impl App {
             skill_targets,
             skill_modal: None,
             theme_modal: None,
+            question: None,
+            question_queue: VecDeque::new(),
             roles,
             role_sel: 0,
             roles_detail_focus: false,
@@ -981,7 +991,7 @@ impl App {
             diff_modal: None,
             ide_context: None,
             memory_mode: MemoryMode::Thread,
-            thread: AgentmuxThread::new(if cwd.is_empty() { None } else { Some(cwd.clone()) }),
+            thread: FreemuxThread::new(if cwd.is_empty() { None } else { Some(cwd.clone()) }),
             session: TextInput::default(),
             prompt: TextArea::default(),
             last_prompt: String::new(),
@@ -1011,7 +1021,7 @@ impl App {
         }
     }
 
-    /// Apply IDE session context or Cwd override supplied via CLI `agentmux attach`.
+    /// Apply IDE session context or Cwd override supplied via CLI `freemux attach`.
     pub fn apply_startup_attach(&mut self, attach: StartupAttach) {
         if let Some(cwd) = attach.cwd {
             self.cwd.set_value(&cwd.to_string_lossy());
@@ -1419,6 +1429,9 @@ impl App {
 
     /// Whether `handle_paste` would put text into the focused field.
     fn accepts_paste(&self) -> bool {
+        if let Some(panel) = self.question.as_ref() {
+            return panel.editing;
+        }
         if self.theme_modal.is_some() || self.skill_modal.is_some() || self.diff_modal.is_some() {
             return false;
         }
@@ -1464,6 +1477,10 @@ impl App {
         } else {
             text
         };
+        if let Some(panel) = self.question.as_mut() {
+            panel.paste(text);
+            return;
+        }
         if let Some(picker) = self.session_picker.as_mut() {
             picker.search.insert_str(text);
             picker.rebuild_filtered();
@@ -1538,6 +1555,19 @@ impl App {
         // On Windows international/Turkish keyboards, AltGr sends CONTROL | ALT
         // along with a printable character (such as `@`, `\`, `[`, `]`, `{`, `}`).
         let is_altgr_char = ctrl && alt && matches!(key.code, KeyCode::Char(c) if !c.is_control());
+
+        // An open question owns the keyboard; only quit/cancel shortcuts get through.
+        if self.question.is_some()
+            && !(ctrl
+                && !alt
+                && matches!(
+                    key.code,
+                    KeyCode::Char('q' | 'Q' | 'c' | 'C' | 'x' | 'X')
+                ))
+        {
+            self.handle_question_key(key);
+            return;
+        }
 
         if ctrl && !alt {
             match key.code {
@@ -2725,11 +2755,11 @@ impl App {
 
     pub fn start_new_thread(&mut self) {
         let cwd = self.effective_cwd().to_string_lossy().into_owned();
-        self.thread = AgentmuxThread::new(Some(cwd));
+        self.thread = FreemuxThread::new(Some(cwd));
         self.ide_context = None;
         self.session.clear();
         self.set_status(
-            format!("Started fresh agentmux thread ({}).", self.thread.id),
+            format!("Started fresh freemux thread ({}).", self.thread.id),
             MsgKind::Ok,
         );
     }
@@ -2744,9 +2774,9 @@ impl App {
             return;
         };
 
-        // Selecting a saved [MUX] thread resumes it directly as the active cross-CLI agentmux thread.
-        if sess.ide == IdeKind::Agentmux {
-            match AgentmuxThread::load_from_file(&sess.source_path) {
+        // Selecting a saved [MUX] thread resumes it directly as the active cross-CLI freemux thread.
+        if sess.ide == IdeKind::Freemux {
+            match FreemuxThread::load_from_file(&sess.source_path) {
                 Ok(loaded) => {
                     if let Some(cwd) = &loaded.cwd
                         && Path::new(cwd).is_dir()
@@ -2785,7 +2815,7 @@ impl App {
                     self.run_focus = RunFocus::Field(FieldId::Prompt);
                     self.set_status(
                         format!(
-                            "Resumed agentmux thread {tid} ({count} turn(s){base_note} · {} · {} · unified memory active).",
+                            "Resumed freemux thread {tid} ({count} turn(s){base_note} · {} · {} · unified memory active).",
                             format_size_kb(mem_bytes),
                             format_approx_tokens(mem_bytes),
                         ),
@@ -3069,7 +3099,7 @@ impl App {
             Ok(()) => {
                 target.status = status_for_path(&target.skill_path);
                 let msg = format!(
-                    "Installed agentmux skill for {} ({})",
+                    "Installed freemux skill for {} ({})",
                     target.label,
                     target.skill_path.display()
                 );
@@ -3103,7 +3133,7 @@ impl App {
             self.set_status(err, MsgKind::Error);
         } else {
             self.set_status(
-                format!("Installed/updated agentmux skill for {count} detected CLI/IDE target(s)."),
+                format!("Installed/updated freemux skill for {count} detected CLI/IDE target(s)."),
                 MsgKind::Ok,
             );
         }
@@ -3121,7 +3151,7 @@ impl App {
                 target.status = SkillInstallStatus::NotInstalled;
                 let label = target.label;
                 self.skill_targets = modal.targets.clone();
-                self.set_status(format!("Removed agentmux skill from {label}."), MsgKind::Ok);
+                self.set_status(format!("Removed freemux skill from {label}."), MsgKind::Ok);
             }
             Ok(false) => {
                 let label = target.label;
@@ -3208,7 +3238,7 @@ impl App {
             .map(|(name, _)| name.clone());
         let Some(name) = selected else {
             self.set_status(
-                "No roles configured — add [agents.<name>] to agentmux.toml.",
+                "No roles configured — add [agents.<name>] to freemux.toml.",
                 MsgKind::Warn,
             );
             return;
@@ -3693,7 +3723,7 @@ impl App {
         if let Some(path) = &self.cfg.loaded_from {
             return path.clone();
         }
-        if let Ok(env) = std::env::var("AGENTMUX_CONFIG") {
+        if let Ok(env) = std::env::var("FREEMUX_CONFIG") {
             let trimmed = env.trim();
             if !trimmed.is_empty() {
                 return PathBuf::from(trimmed);
@@ -3701,7 +3731,7 @@ impl App {
         }
         std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
-            .join("agentmux.toml")
+            .join("freemux.toml")
     }
 
     /// Write the configuration to disk and reload it so the in-memory config
@@ -3793,13 +3823,13 @@ impl App {
             PathBuf::from(cwd.trim())
         };
         let file_name = format!(
-            "agentmux-run-{:02}-{}.md",
+            "freemux-run-{:02}-{}.md",
             entry.index,
             sanitize_label(&entry.label)
         );
         let path = dir.join(file_name);
         let body = format!(
-            "# agentmux run #{}\n\n- label: {}\n- backend: {}\n- model: {}\n- status: {}\n- elapsed_ms: {}\n- session_id: {}\n\n## Prompt\n\n{}\n\n## Result\n\n{}\n",
+            "# freemux run #{}\n\n- label: {}\n- backend: {}\n- model: {}\n- status: {}\n- elapsed_ms: {}\n- session_id: {}\n\n## Prompt\n\n{}\n\n## Result\n\n{}\n",
             entry.index,
             entry.label,
             entry.backend,
@@ -3922,6 +3952,7 @@ impl App {
                 default_verify: None,
                 events: Some(event_tx),
                 cancel: Some(cancel_rx),
+                questions: Some(self.question_sink()),
             };
             let done_tx = self.run_tx.clone();
             tokio::spawn(async move {
@@ -3990,6 +4021,7 @@ impl App {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         req.events = Some(event_tx);
         req.cancel = Some(cancel_rx);
+        req.questions = Some(self.question_sink());
 
         let forward_tx = self.run_tx.clone();
         tokio::spawn(async move {
@@ -4082,6 +4114,7 @@ impl App {
             RunEvent::Output(ProcessEvent::Stderr(chunk)) => self.ingest_stderr(&chunk),
             RunEvent::Finished(result) => self.finish_run(result),
             RunEvent::QuotaUpdated(backend, status) => self.apply_quota(backend, status),
+            RunEvent::Question(ask) => self.enqueue_question(ask),
             RunEvent::SessionsLoaded { load_id, sessions } => {
                 if let Some(picker) = self.session_picker.as_mut()
                     && picker.load_id == load_id
@@ -4146,7 +4179,83 @@ impl App {
         }
     }
 
+    /// Questions waiting behind the one on screen.
+    pub fn question_backlog(&self) -> usize {
+        self.question_queue.len()
+    }
+
+    /// Channel a run uses to ask the user questions; they arrive as `RunEvent::Question`.
+    fn question_sink(&self) -> QuestionSink {
+        let (tx, mut rx) = mpsc::unbounded_channel::<QuestionAsk>();
+        let forward = self.run_tx.clone();
+        tokio::spawn(async move {
+            while let Some(ask) = rx.recv().await {
+                if forward.send(RunEvent::Question(ask)).is_err() {
+                    break;
+                }
+            }
+        });
+        tx
+    }
+
+    fn enqueue_question(&mut self, ask: QuestionAsk) {
+        if self.active.is_none() {
+            // The run already ended; nobody is waiting any more.
+            let _ = ask.reply.send(QuestionReply::Dismiss);
+            return;
+        }
+        if ask.questions.is_empty() {
+            let _ = ask.reply.send(QuestionReply::Answers(Vec::new()));
+            return;
+        }
+        for q in &ask.questions {
+            self.push_activity(ActivityKind::Warn, format!("? {} asks: {}", ask.backend, q.question));
+        }
+        if self.question.is_none() {
+            self.question = Some(QuestionPanel::new(ask));
+        } else {
+            self.question_queue.push_back(ask);
+        }
+        self.set_status(
+            "The agent is asking you a question — answer it in the panel (Esc dismisses).",
+            MsgKind::Warn,
+        );
+    }
+
+    fn handle_question_key(&mut self, key: KeyEvent) {
+        let Some(panel) = self.question.as_mut() else {
+            return;
+        };
+        match panel.handle_key(key) {
+            QuestionOutcome::Pending => return,
+            QuestionOutcome::Submit(answers) => {
+                let summary: Vec<String> = panel
+                    .questions
+                    .iter()
+                    .zip(&answers)
+                    .map(|(q, a)| {
+                        let label = if q.header.is_empty() { &q.question } else { &q.header };
+                        let picked = if a.is_empty() { "(unanswered)".to_string() } else { a.join(", ") };
+                        format!("{label}: {picked}")
+                    })
+                    .collect();
+                panel.send(QuestionReply::Answers(answers));
+                self.push_activity(ActivityKind::Info, format!("answered: {}", summary.join(" · ")));
+                self.set_status("Answer sent — the agent continues.", MsgKind::Ok);
+            }
+            QuestionOutcome::Dismiss => {
+                panel.send(QuestionReply::Dismiss);
+                self.push_activity(ActivityKind::Warn, "question dismissed");
+                self.set_status("Question dismissed.", MsgKind::Warn);
+            }
+        }
+        self.question = self.question_queue.pop_front().map(QuestionPanel::new);
+    }
+
     fn finish_run(&mut self, result: Result<RunResult, String>) {
+        // Dropping the reply senders dismisses anything still unanswered.
+        self.question = None;
+        self.question_queue.clear();
         let active = self.active.take();
         let cancelled = active.as_ref().map(|a| a.cancel_requested).unwrap_or(false);
         let prompt = active.as_ref().map(|a| a.prompt.clone()).unwrap_or_default();
@@ -4563,7 +4672,7 @@ mod tests {
                 label: "OpenCode",
                 detected: true,
                 status: SkillInstallStatus::NotInstalled,
-                skill_path: dir.path().join("opencode/skills/agentmux/SKILL.md"),
+                skill_path: dir.path().join("opencode/skills/freemux/SKILL.md"),
             },
             SkillTargetInfo {
                 target: SkillTargetKind::Kilo,
@@ -4571,7 +4680,7 @@ mod tests {
                 label: "Kilo CLI",
                 detected: false,
                 status: SkillInstallStatus::NotInstalled,
-                skill_path: dir.path().join("kilo/skills/agentmux/SKILL.md"),
+                skill_path: dir.path().join("kilo/skills/freemux/SKILL.md"),
             },
         ];
 
@@ -4581,21 +4690,21 @@ mod tests {
 
         // Enter installs selected target (opencode)
         app.handle_key(key(KeyCode::Enter));
-        assert!(dir.path().join("opencode/skills/agentmux/SKILL.md").is_file());
+        assert!(dir.path().join("opencode/skills/freemux/SKILL.md").is_file());
         assert_eq!(
             app.skill_modal.as_ref().unwrap().targets[0].status,
             SkillInstallStatus::Installed
         );
 
         // 'a' installs only detected targets (skips undetected kilo)
-        std::fs::remove_file(dir.path().join("opencode/skills/agentmux/SKILL.md")).unwrap();
+        std::fs::remove_file(dir.path().join("opencode/skills/freemux/SKILL.md")).unwrap();
         app.handle_key(key(KeyCode::Char('a')));
-        assert!(dir.path().join("opencode/skills/agentmux/SKILL.md").is_file());
-        assert!(!dir.path().join("kilo/skills/agentmux/SKILL.md").exists());
+        assert!(dir.path().join("opencode/skills/freemux/SKILL.md").is_file());
+        assert!(!dir.path().join("kilo/skills/freemux/SKILL.md").exists());
 
         // 'x' removes selected
         app.handle_key(key(KeyCode::Char('x')));
-        assert!(!dir.path().join("opencode/skills/agentmux/SKILL.md").exists());
+        assert!(!dir.path().join("opencode/skills/freemux/SKILL.md").exists());
 
         app.handle_key(key(KeyCode::Tab));
         assert!(app.skill_modal.as_ref().unwrap().preview_focus);
@@ -4765,7 +4874,7 @@ mod tests {
     #[test]
     fn role_editor_arrows_navigate_fields() {
         let dir = tempfile::tempdir().unwrap();
-        let mut app = app_with_config_path(dir.path().join("agentmux.toml"));
+        let mut app = app_with_config_path(dir.path().join("freemux.toml"));
         app.tab = Tab::Roles;
         app.open_new_role();
         app.role_draft.as_mut().unwrap().focus = RoleField::Backend;
@@ -4788,6 +4897,109 @@ mod tests {
         app.handle_key(key(KeyCode::Up));
         app.handle_key(key(KeyCode::Right));
         assert_ne!(app.role_draft.as_ref().unwrap().backend_idx, before);
+    }
+
+    fn active_run(app: &mut App) {
+        app.active = Some(ActiveRun {
+            label: "opencode".to_string(),
+            backend: BackendKind::Opencode,
+            prompt: "do it".to_string(),
+            started: Instant::now(),
+            cancel_requested: false,
+        });
+    }
+
+    fn ask(
+        labels: &[&[&str]],
+    ) -> (QuestionAsk, tokio::sync::oneshot::Receiver<QuestionReply>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let questions = labels
+            .iter()
+            .enumerate()
+            .map(|(i, opts)| crate::question::QuestionPrompt {
+                question: format!("Question {i}?"),
+                header: format!("H{i}"),
+                options: opts
+                    .iter()
+                    .map(|l| crate::question::QuestionOption {
+                        label: l.to_string(),
+                        description: String::new(),
+                    })
+                    .collect(),
+                multiple: false,
+                custom: true,
+            })
+            .collect();
+        (
+            QuestionAsk {
+                backend: BackendKind::Opencode,
+                questions,
+                reply: tx,
+            },
+            rx,
+        )
+    }
+
+    #[test]
+    fn question_panel_captures_keys_and_replies() {
+        let mut app = test_app();
+        active_run(&mut app);
+        let (q, mut rx) = ask(&[&["Python", "Rust"], &["Red", "Blue"]]);
+        app.handle_run_event(RunEvent::Question(q));
+        assert!(app.question.is_some());
+
+        // Tab and Enter go to the panel, not to the Run form.
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Tab));
+        assert!(app.question.as_ref().unwrap().on_confirm());
+        assert!(app.prompt.text().is_empty());
+        app.handle_key(key(KeyCode::Enter));
+
+        assert!(app.question.is_none());
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            QuestionReply::Answers(vec![vec!["Rust".into()], vec![]])
+        );
+    }
+
+    #[test]
+    fn esc_dismisses_question_and_shows_the_next() {
+        let mut app = test_app();
+        active_run(&mut app);
+        let (q1, mut rx1) = ask(&[&["a"]]);
+        let (q2, mut rx2) = ask(&[&["b"]]);
+        app.handle_run_event(RunEvent::Question(q1));
+        app.handle_run_event(RunEvent::Question(q2));
+        assert_eq!(app.question_backlog(), 1);
+
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(rx1.try_recv().unwrap(), QuestionReply::Dismiss);
+        assert!(app.active.is_some(), "Esc on a question must not interrupt the run");
+
+        app.handle_key(key(KeyCode::Char('1')));
+        assert_eq!(rx2.try_recv().unwrap(), QuestionReply::Answers(vec![vec!["b".into()]]));
+        assert!(app.question.is_none());
+    }
+
+    #[test]
+    fn question_after_run_end_is_dismissed() {
+        let mut app = test_app();
+        let (q, mut rx) = ask(&[&["a"]]);
+        app.handle_run_event(RunEvent::Question(q));
+        assert!(app.question.is_none());
+        assert_eq!(rx.try_recv().unwrap(), QuestionReply::Dismiss);
+    }
+
+    #[test]
+    fn finishing_run_drops_open_question() {
+        let mut app = test_app();
+        active_run(&mut app);
+        let (q, mut rx) = ask(&[&["a"]]);
+        app.handle_run_event(RunEvent::Question(q));
+        app.handle_run_event(RunEvent::Finished(Err("boom".into())));
+        assert!(app.question.is_none());
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -4881,7 +5093,7 @@ mod tests {
     #[test]
     fn saving_a_new_role_writes_the_config_file() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("agentmux.toml");
+        let path = dir.path().join("freemux.toml");
         let mut app = app_with_config_path(path.clone());
 
         app.open_new_role();
@@ -4919,7 +5131,7 @@ mod tests {
     #[test]
     fn duplicate_and_invalid_role_names_are_rejected() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("agentmux.toml");
+        let path = dir.path().join("freemux.toml");
         let mut app = app_with_config_path(path);
 
         app.open_new_role();
@@ -4945,7 +5157,7 @@ mod tests {
     #[test]
     fn invalid_timeout_keeps_the_draft_open() {
         let dir = tempfile::tempdir().unwrap();
-        let mut app = app_with_config_path(dir.path().join("agentmux.toml"));
+        let mut app = app_with_config_path(dir.path().join("freemux.toml"));
 
         app.open_new_role();
         let draft = app.role_draft.as_mut().unwrap();
@@ -4967,7 +5179,7 @@ mod tests {
     #[test]
     fn editing_a_role_renames_and_updates_it() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("agentmux.toml");
+        let path = dir.path().join("freemux.toml");
         let mut app = app_with_config_path(path);
 
         app.open_new_role();
@@ -4993,7 +5205,7 @@ mod tests {
     #[test]
     fn delete_requires_a_second_press() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("agentmux.toml");
+        let path = dir.path().join("freemux.toml");
         let mut app = app_with_config_path(path.clone());
 
         app.open_new_role();
@@ -5077,7 +5289,7 @@ mod tests {
     #[test]
     fn template_picker_can_quick_add_and_open_in_editor() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("agentmux.toml");
+        let path = dir.path().join("freemux.toml");
         let mut app = app_with_config_path(path.clone());
         app.tab = Tab::Roles;
 
@@ -5104,7 +5316,7 @@ mod tests {
     #[test]
     fn import_modal_scans_md_folder_and_imports_roles() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg_path = dir.path().join("agentmux.toml");
+        let cfg_path = dir.path().join("freemux.toml");
         let md_dir = dir.path().join("md_roles");
         std::fs::create_dir_all(&md_dir).unwrap();
         std::fs::write(
@@ -5685,7 +5897,7 @@ fn read_clipboard_image_to_temp_png() -> Result<Option<PathBuf>, String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let out_path = std::env::temp_dir().join(format!("agentmux-clip-{ts}.png"));
+    let out_path = std::env::temp_dir().join(format!("freemux-clip-{ts}.png"));
 
     #[cfg(windows)]
     {
@@ -5904,7 +6116,7 @@ fn scan_cwd_files(root: &Path) -> Vec<String> {
         ".venv",
         "__pycache__",
         ".hyperframes",
-        ".agentmux-sessions",
+        ".freemux-sessions",
     ];
 
     let mut out = Vec::new();

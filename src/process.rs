@@ -187,7 +187,7 @@ fn decode_utf8_prefix(data: &[u8], pending: &mut Vec<u8>) -> String {
     }
 }
 
-async fn terminate_process_tree(child: &mut tokio::process::Child, pid: Option<u32>) {
+pub(crate) async fn terminate_process_tree(child: &mut tokio::process::Child, pid: Option<u32>) {
     #[cfg(windows)]
     if let Some(pid_val) = pid {
         let _ = Command::new("taskkill")

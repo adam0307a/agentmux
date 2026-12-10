@@ -1,4 +1,4 @@
-//! Text shown in the TUI Backends table, its Detail panel, and `agentmux doctor`.
+//! Text shown in the TUI Backends table, its Detail panel, and `freemux doctor`.
 
 use std::cmp::Ordering;
 

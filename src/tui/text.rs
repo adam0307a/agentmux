@@ -798,7 +798,7 @@ mod tests {
 
     #[test]
     fn textarea_soft_wraps_and_tracks_cursor() {
-        let mut area = TextArea::from_text("task manager da hala gozukuyor agentmux");
+        let mut area = TextArea::from_text("task manager da hala gozukuyor freemux");
         let (lines, cy, cx) = area.wrapped_view(16, 5);
         assert!(lines.len() >= 3, "should wrap across multiple visual rows");
         assert!(lines.iter().all(|l| l.chars().count() <= 16));

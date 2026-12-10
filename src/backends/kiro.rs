@@ -239,7 +239,7 @@ mod tests {
             agent_name: None,
             system_prompt: None,
             prompt: "Check Cargo.toml".to_string(),
-            cwd: PathBuf::from("E:/agentmux"),
+            cwd: PathBuf::from("E:/freemux"),
             model: Some("auto".to_string()),
             cli_agent: None,
             variant: Some("high".to_string()),
@@ -253,6 +253,7 @@ mod tests {
             verify: None,
             events: None,
             cancel: None,
+            questions: None,
         }
     }
 

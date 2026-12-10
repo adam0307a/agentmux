@@ -1,10 +1,10 @@
 #!/usr/bin/env sh
-# Install or update agentmux (single-binary Rust TUI/CLI/MCP orchestrator) on macOS / Linux.
-# Usage: curl -fsSL https://raw.githubusercontent.com/adam0307a/agentmux/main/scripts/install.sh | sh
+# Install or update freemux (single-binary Rust TUI/CLI/MCP orchestrator) on macOS / Linux.
+# Usage: curl -fsSL https://raw.githubusercontent.com/adam0307a/freemux/main/scripts/install.sh | sh
 set -eu
 
-REPO="adam0307a/agentmux"
-INSTALL_DIR="${AGENTMUX_INSTALL_DIR:-$HOME/.local/bin}"
+REPO="adam0307a/freemux"
+INSTALL_DIR="${FREEMUX_INSTALL_DIR:-$HOME/.local/bin}"
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
@@ -29,8 +29,8 @@ esac
 
 TARGET="${OS_TAG}-${ARCH_TAG}"
 
-echo "Fetching latest agentmux release from GitHub..."
-TAG="$(curl -fsSL -H "User-Agent: agentmux-installer" "https://api.github.com/repos/$REPO/releases/latest" \
+echo "Fetching latest freemux release from GitHub..."
+TAG="$(curl -fsSL -H "User-Agent: freemux-installer" "https://api.github.com/repos/$REPO/releases/latest" \
   | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
 
 if [ -z "$TAG" ]; then
@@ -38,7 +38,7 @@ if [ -z "$TAG" ]; then
   exit 1
 fi
 
-ARCHIVE="agentmux-${TAG}-${TARGET}.tar.gz"
+ARCHIVE="freemux-${TAG}-${TARGET}.tar.gz"
 URL="https://github.com/$REPO/releases/download/$TAG/$ARCHIVE"
 SUMS_URL="https://github.com/$REPO/releases/download/$TAG/SHA256SUMS.txt"
 
@@ -67,17 +67,17 @@ if curl -fsSL "$SUMS_URL" -o "$TMP_DIR/SHA256SUMS.txt" 2>/dev/null; then
 fi
 
 tar -xzf "$TMP_DIR/$ARCHIVE" -C "$TMP_DIR"
-BIN_SRC="$(find "$TMP_DIR" -type f -name agentmux | head -n 1)"
+BIN_SRC="$(find "$TMP_DIR" -type f -name freemux | head -n 1)"
 if [ -z "$BIN_SRC" ]; then
-  echo "agentmux binary not found inside $ARCHIVE" >&2
+  echo "freemux binary not found inside $ARCHIVE" >&2
   exit 1
 fi
 
 mkdir -p "$INSTALL_DIR"
-install -m 755 "$BIN_SRC" "$INSTALL_DIR/agentmux"
+install -m 755 "$BIN_SRC" "$INSTALL_DIR/freemux"
 
 echo ""
-echo "Installed agentmux $TAG -> $INSTALL_DIR/agentmux"
+echo "Installed freemux $TAG -> $INSTALL_DIR/freemux"
 case ":$PATH:" in
   *":$INSTALL_DIR:"*) ;;
   *)
@@ -85,4 +85,4 @@ case ":$PATH:" in
     echo "  export PATH=\"$INSTALL_DIR:\$PATH\""
     ;;
 esac
-echo "Run 'agentmux tui' to launch the terminal UI, or 'agentmux doctor' to check your CLIs."
+echo "Run 'freemux tui' to launch the terminal UI, or 'freemux doctor' to check your CLIs."

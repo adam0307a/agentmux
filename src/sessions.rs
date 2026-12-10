@@ -3,7 +3,7 @@
 //! Discovers recent sessions from Antigravity, Claude Code, and Codex on disk,
 //! extracts clean User/Assistant conversation turns locally in Rust (zero LLM
 //! calls, zero credits), and redacts common API keys/tokens before attaching
-//! the resulting Markdown context file to an `agentmux` worker run.
+//! the resulting Markdown context file to an `freemux` worker run.
 
 use std::fmt;
 use std::fs::{self, File};
@@ -18,14 +18,14 @@ use serde_json::Value;
 
 use crate::config::home_dir;
 
-/// Supported manager IDEs whose local session logs `agentmux` can attach.
+/// Supported manager IDEs whose local session logs `freemux` can attach.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum IdeKind {
     Antigravity,
     Claude,
     Codex,
-    Agentmux,
+    Freemux,
 }
 
 impl IdeKind {
@@ -34,7 +34,7 @@ impl IdeKind {
             IdeKind::Antigravity,
             IdeKind::Claude,
             IdeKind::Codex,
-            IdeKind::Agentmux,
+            IdeKind::Freemux,
         ]
     }
 
@@ -43,7 +43,7 @@ impl IdeKind {
             IdeKind::Antigravity => "Antigravity",
             IdeKind::Claude => "Claude Code",
             IdeKind::Codex => "Codex",
-            IdeKind::Agentmux => "agentmux",
+            IdeKind::Freemux => "freemux",
         }
     }
 
@@ -52,7 +52,7 @@ impl IdeKind {
             IdeKind::Antigravity => "antigravity",
             IdeKind::Claude => "claude",
             IdeKind::Codex => "codex",
-            IdeKind::Agentmux => "agentmux",
+            IdeKind::Freemux => "freemux",
         }
     }
 }
@@ -71,9 +71,9 @@ impl FromStr for IdeKind {
             "antigravity" | "agy" | "ag" => Ok(IdeKind::Antigravity),
             "claude" | "claude-code" | "claudecode" | "cc" => Ok(IdeKind::Claude),
             "codex" | "cx" => Ok(IdeKind::Codex),
-            "agentmux" | "mux" => Ok(IdeKind::Agentmux),
+            "freemux" | "mux" => Ok(IdeKind::Freemux),
             other => Err(anyhow!(
-                "Unknown IDE '{other}'. Expected one of: antigravity, claude, codex, agentmux"
+                "Unknown IDE '{other}'. Expected one of: antigravity, claude, codex, freemux"
             )),
         }
     }
@@ -156,7 +156,7 @@ pub fn discover_sessions(filter: Option<IdeKind>, limit: usize) -> Vec<IdeSessio
         Some(IdeKind::Antigravity) => &[IdeKind::Antigravity],
         Some(IdeKind::Claude) => &[IdeKind::Claude],
         Some(IdeKind::Codex) => &[IdeKind::Codex],
-        Some(IdeKind::Agentmux) => &[IdeKind::Agentmux],
+        Some(IdeKind::Freemux) => &[IdeKind::Freemux],
         None => IdeKind::all(),
     };
 
@@ -166,7 +166,7 @@ pub fn discover_sessions(filter: Option<IdeKind>, limit: usize) -> Vec<IdeSessio
             IdeKind::Antigravity => sessions.extend(scan_antigravity_sessions(&home, per_ide)),
             IdeKind::Claude => sessions.extend(scan_claude_sessions(&home, per_ide)),
             IdeKind::Codex => sessions.extend(scan_codex_sessions(&home, per_ide)),
-            IdeKind::Agentmux => sessions.extend(scan_agentmux_sessions(per_ide)),
+            IdeKind::Freemux => sessions.extend(scan_freemux_sessions(per_ide)),
         }
     }
 
@@ -243,7 +243,7 @@ pub fn export_session_context(
     }
     let md = extract_clean_markdown(session, mode, mode.default_max_chars())?;
     let filename = format!(
-        "agentmux-ide-ctx-{}-{}-{}.md",
+        "freemux-ide-ctx-{}-{}-{}.md",
         session.ide.slug(),
         sanitize_file_part(&session.short_id),
         mode.short_tag()
@@ -260,15 +260,15 @@ pub fn extract_clean_markdown(
     mode: ContextMode,
     max_chars: usize,
 ) -> Result<String> {
-    if session.ide == IdeKind::Agentmux {
-        let thread = crate::memory::AgentmuxThread::load_from_file(&session.source_path)?;
+    if session.ide == IdeKind::Freemux {
+        let thread = crate::memory::FreemuxThread::load_from_file(&session.source_path)?;
         return Ok(crate::memory::render_memory_markdown(
             &thread,
             None,
             crate::memory::MemoryMode::Thread,
         )
         .unwrap_or_else(|| {
-            format!("# agentmux Thread ({})\n\n_(empty thread)_\n", session.short_id)
+            format!("# freemux Thread ({})\n\n_(empty thread)_\n", session.short_id)
         }));
     }
     let content = fs::read_to_string(&session.source_path).with_context(|| {
@@ -481,7 +481,7 @@ fn scan_codex_sessions(home: &Path, max_real: usize) -> Vec<IdeSession> {
     out
 }
 
-fn scan_agentmux_sessions(max_real: usize) -> Vec<IdeSession> {
+fn scan_freemux_sessions(max_real: usize) -> Vec<IdeSession> {
     let Some(root) = crate::memory::threads_dir() else {
         return Vec::new();
     };
@@ -508,7 +508,7 @@ fn scan_agentmux_sessions(max_real: usize) -> Vec<IdeSession> {
         if out.len() >= max_real {
             break;
         }
-        let Ok(thread) = crate::memory::AgentmuxThread::load_from_file(&source_path) else {
+        let Ok(thread) = crate::memory::FreemuxThread::load_from_file(&source_path) else {
             continue;
         };
         if thread.turns.is_empty() && thread.base_session.is_none() {
@@ -525,7 +525,7 @@ fn scan_agentmux_sessions(max_real: usize) -> Vec<IdeSession> {
         };
         let short_id: String = thread.id.chars().take(12).collect();
         out.push(IdeSession {
-            ide: IdeKind::Agentmux,
+            ide: IdeKind::Freemux,
             id: thread.id,
             short_id,
             title,
@@ -618,7 +618,7 @@ fn peek_session_summary(ide: IdeKind, path: &Path) -> Option<(String, Option<Str
                 trimmed.contains("\"session_meta\"")
                     || (trimmed.contains("\"response_item\"") && trimmed.contains("\"user\""))
             }
-            IdeKind::Agentmux => {
+            IdeKind::Freemux => {
                 trimmed.contains("\"type\":\"thread\"") || trimmed.contains("\"type\":\"turn\"")
             }
         };
@@ -807,7 +807,7 @@ fn parse_full_trace_turns(ide: IdeKind, v: &Value, out: &mut Vec<Turn>) {
                 }
             }
         }
-        IdeKind::Agentmux => {
+        IdeKind::Freemux => {
             if v.get("type").and_then(Value::as_str) == Some("turn") {
                 if let Some(prompt) = v.get("prompt").and_then(Value::as_str) {
                     let trimmed = prompt.trim();
@@ -824,7 +824,7 @@ fn parse_full_trace_turns(ide: IdeKind, v: &Value, out: &mut Vec<Turn>) {
                         let backend = v
                             .get("backend")
                             .and_then(Value::as_str)
-                            .unwrap_or("agentmux");
+                            .unwrap_or("freemux");
                         out.push(Turn {
                             role: "Assistant",
                             text: format!("[{backend}] {trimmed}"),
@@ -839,7 +839,7 @@ fn parse_full_trace_turns(ide: IdeKind, v: &Value, out: &mut Vec<Turn>) {
 fn extract_cwd_from_record(ide: IdeKind, v: &Value) -> Option<String> {
     match ide {
         IdeKind::Antigravity => None,
-        IdeKind::Claude | IdeKind::Agentmux => v
+        IdeKind::Claude | IdeKind::Freemux => v
             .get("cwd")
             .and_then(Value::as_str)
             .map(str::trim)
@@ -865,7 +865,7 @@ fn parse_single_turn(ide: IdeKind, v: &Value) -> Option<Turn> {
         IdeKind::Antigravity => parse_antigravity_turn(v),
         IdeKind::Claude => parse_claude_turn(v),
         IdeKind::Codex => parse_codex_turn(v),
-        IdeKind::Agentmux => {
+        IdeKind::Freemux => {
             if v.get("type").and_then(Value::as_str) == Some("turn")
                 && let Some(p) = v.get("prompt").and_then(Value::as_str)
                 && !p.trim().is_empty()
@@ -1213,7 +1213,7 @@ mod tests {
 
     #[test]
     fn parses_claude_and_codex_turns() {
-        let claude = r#"{"type":"user","isSidechain":false,"cwd":"E:/agentmux","message":{"role":"user","content":"Review auth.rs"}}
+        let claude = r#"{"type":"user","isSidechain":false,"cwd":"E:/freemux","message":{"role":"user","content":"Review auth.rs"}}
 {"type":"assistant","isSidechain":false,"message":{"role":"assistant","content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"Looks solid."}]}}
 "#;
         let cl_turns = parse_turns(IdeKind::Claude, claude);
@@ -1254,14 +1254,14 @@ mod tests {
     }
 
     #[test]
-    fn extracts_unified_markdown_for_agentmux_thread_with_base_session() {
+    fn extracts_unified_markdown_for_freemux_thread_with_base_session() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mux_1234.jsonl");
         let lines = [
             serde_json::json!({
                 "type": "thread",
                 "id": "mux_1234",
-                "cwd": "E:/agentmux",
+                "cwd": "E:/freemux",
                 "title": "Follow up",
                 "created_unix": 100
             }),
@@ -1290,7 +1290,7 @@ mod tests {
         std::fs::write(&path, body).unwrap();
 
         let sess = IdeSession {
-            ide: IdeKind::Agentmux,
+            ide: IdeKind::Freemux,
             id: "mux_1234".to_string(),
             short_id: "mux_1234".to_string(),
             title: "Follow up".to_string(),
@@ -1302,7 +1302,7 @@ mod tests {
         let md = extract_clean_markdown(&sess, ContextMode::ChatOnly, 10_000).unwrap();
         assert!(md.contains("## Imported IDE Session (Claude Code · cld-99 · Chat only)"));
         assert!(md.contains("Base IDE chat body"));
-        assert!(md.contains("## Active agentmux Thread"));
+        assert!(md.contains("## Active freemux Thread"));
         assert!(md.contains("Now finish step 2"));
     }
 }

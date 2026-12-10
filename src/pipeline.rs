@@ -33,6 +33,8 @@ pub struct PipelineRequest {
     pub default_verify: Option<String>,
     pub events: Option<mpsc::UnboundedSender<ProcessEvent>>,
     pub cancel: Option<watch::Receiver<bool>>,
+    /// Where steps deliver the questions their agents ask (used by the TUI).
+    pub questions: Option<crate::question::QuestionSink>,
 }
 
 /// Output captured for a single completed pipeline step.
@@ -443,6 +445,7 @@ pub async fn execute_pipeline(cfg: &AppConfig, req: PipelineRequest) -> Result<P
         let mut run_req = resolve_run_request(cfg, args).map_err(anyhow::Error::msg)?;
         run_req.events = req.events.clone();
         run_req.cancel = req.cancel.clone();
+        run_req.questions = req.questions.clone();
 
         emit_chain_event(
             req.events.as_ref(),

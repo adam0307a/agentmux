@@ -314,7 +314,7 @@ mod tests {
             agent_name: Some("reviewer".to_string()),
             system_prompt: Some("Be concise.".to_string()),
             prompt: "Check Cargo.toml".to_string(),
-            cwd: PathBuf::from("E:/agentmux"),
+            cwd: PathBuf::from("E:/freemux"),
             model: Some("cline-free/nemotron-3.5-super-vl".to_string()),
             cli_agent: None,
             variant: Some("high".to_string()),
@@ -328,6 +328,7 @@ mod tests {
             verify: None,
             events: None,
             cancel: None,
+            questions: None,
         }
     }
 

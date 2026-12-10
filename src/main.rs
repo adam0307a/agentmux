@@ -5,6 +5,9 @@ mod memory;
 mod parallel;
 mod pipeline;
 mod process;
+// Only the TUI answers questions; headless builds still compile the bridge types.
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+mod question;
 mod quota;
 mod resolver;
 mod roles;
@@ -41,7 +44,7 @@ use crate::skills::{
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "agentmux",
+    name = "freemux",
     version,
     about = "Single-binary Rust MCP orchestrator for external coding CLI subagents"
 )]
@@ -56,7 +59,7 @@ struct Cli {
 enum Commands {
     /// Start the MCP stdio server (default when no subcommand is given)
     Serve {
-        /// Path to agentmux.toml / agents.toml
+        /// Path to freemux.toml / agents.toml
         #[arg(long)]
         config: Option<PathBuf>,
     },
@@ -71,7 +74,7 @@ enum Commands {
     },
     /// List configured agent roles
     List {
-        /// Path to agentmux.toml / agents.toml
+        /// Path to freemux.toml / agents.toml
         #[arg(long)]
         config: Option<PathBuf>,
         /// Output machine-readable JSON
@@ -123,7 +126,7 @@ enum Commands {
     Chain {
         #[arg(long)]
         config: Option<PathBuf>,
-        /// Named pipeline from [pipelines.<name>] in agentmux.toml
+        /// Named pipeline from [pipelines.<name>] in freemux.toml
         #[arg(short = 'p', long)]
         pipeline: Option<String>,
         /// Inline step chain shorthand, e.g. "deepseek->opencode:safe-edit->claude"
@@ -145,7 +148,7 @@ enum Commands {
         /// Continue executing later steps even if an earlier step fails
         #[arg(long)]
         continue_on_error: bool,
-        /// List configured pipelines from agentmux.toml
+        /// List configured pipelines from freemux.toml
         #[arg(long)]
         list: bool,
         #[arg(long)]
@@ -188,7 +191,7 @@ enum Commands {
     },
     /// Launch the interactive terminal UI
     Tui {
-        /// Path to agentmux.toml / agents.toml
+        /// Path to freemux.toml / agents.toml
         #[arg(long)]
         config: Option<PathBuf>,
         /// Optional IDE whose session context to attach on startup (antigravity|claude|codex)
@@ -213,7 +216,7 @@ enum Commands {
         ide: IdeKind,
         /// Optional session ID, ID prefix, or "latest" (defaults to latest)
         session: Option<String>,
-        /// Path to agentmux.toml / agents.toml
+        /// Path to freemux.toml / agents.toml
         #[arg(long)]
         config: Option<PathBuf>,
         /// Optional working directory override for the Run form
@@ -243,7 +246,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Inspect, install, update, or remove the built-in `agentmux` skill across CLIs and IDEs
+    /// Inspect, install, update, or remove the built-in `freemux` skill across CLIs and IDEs
     Skill {
         #[command(subcommand)]
         action: Option<SkillAction>,
@@ -264,13 +267,13 @@ enum SkillAction {
         /// Install/update into all detected CLI & IDE skill directories
         #[arg(long)]
         all: bool,
-        /// Install project-locally into <DIR>/.agents/skills/agentmux/SKILL.md
+        /// Install project-locally into <DIR>/.agents/skills/freemux/SKILL.md
         #[arg(long)]
         project: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
-    /// Remove the installed `agentmux` skill from targets or a project folder
+    /// Remove the installed `freemux` skill from targets or a project folder
     Remove {
         targets: Vec<String>,
         #[arg(long)]
@@ -278,7 +281,7 @@ enum SkillAction {
         #[arg(long)]
         project: Option<PathBuf>,
     },
-    /// Print the embedded `agentmux` SKILL.md to stdout
+    /// Print the embedded `freemux` SKILL.md to stdout
     Print,
 }
 
@@ -339,7 +342,7 @@ async fn main() -> Result<()> {
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&cfg)?);
             } else if cfg.agents.is_empty() {
-                println!("No agent roles configured. Pass --backend directly or create agentmux.toml.");
+                println!("No agent roles configured. Pass --backend directly or create freemux.toml.");
             } else {
                 println!("{:<16} {:<10} {:<28} DESCRIPTION", "ROLE", "BACKEND", "MODEL");
                 for (name, role) in &cfg.agents {
@@ -406,7 +409,7 @@ async fn main() -> Result<()> {
                 println!("{}", result.result);
                 if let Some(wt) = &result.worktree {
                     eprintln!(
-                        "\n[agentmux worktree] {} file(s) changed (+{} -{}) at {}",
+                        "\n[freemux worktree] {} file(s) changed (+{} -{}) at {}",
                         wt.files_changed, wt.insertions, wt.deletions, wt.worktree_path
                     );
                     if !wt.stat.is_empty() {
@@ -414,7 +417,7 @@ async fn main() -> Result<()> {
                     }
                     if let Some(v) = &wt.verify {
                         eprintln!(
-                            "[agentmux verify] `{}` {} ({} ms)",
+                            "[freemux verify] `{}` {} ({} ms)",
                             v.command,
                             if v.passed { "passed" } else { "FAILED" },
                             v.elapsed_ms
@@ -425,10 +428,10 @@ async fn main() -> Result<()> {
                     }
                 }
                 if let Some(orig) = result.fallback_from {
-                    eprintln!("[agentmux] fallback: {} -> {}", orig, result.backend);
+                    eprintln!("[freemux] fallback: {} -> {}", orig, result.backend);
                 }
                 if let Some(sid) = result.session_id {
-                    eprintln!("[agentmux] status={} session_id={} elapsed_ms={}", result.status, sid, result.execution_time_ms);
+                    eprintln!("[freemux] status={} session_id={} elapsed_ms={}", result.status, sid, result.execution_time_ms);
                 }
             }
             if result.status != "success" {
@@ -520,12 +523,12 @@ async fn main() -> Result<()> {
                         println!("{}", run.result);
                         if let Some(wt) = &run.worktree {
                             eprintln!(
-                                "[agentmux worktree] {} file(s) changed (+{} -{}) at {}",
+                                "[freemux worktree] {} file(s) changed (+{} -{}) at {}",
                                 wt.files_changed, wt.insertions, wt.deletions, wt.worktree_path
                             );
                             if let Some(v) = &wt.verify {
                                 eprintln!(
-                                    "[agentmux verify] `{}` {}",
+                                    "[freemux verify] `{}` {}",
                                     v.command,
                                     if v.passed { "passed" } else { "FAILED" }
                                 );
@@ -538,7 +541,7 @@ async fn main() -> Result<()> {
                     println!();
                 }
                 eprintln!(
-                    "[agentmux parallel] status={} succeeded={} failed={} elapsed_ms={}",
+                    "[freemux parallel] status={} succeeded={} failed={} elapsed_ms={}",
                     res.status, res.succeeded, res.failed, res.total_elapsed_ms
                 );
             }
@@ -678,7 +681,7 @@ async fn main() -> Result<()> {
                     );
                 } else if cfg.pipelines.is_empty() {
                     println!(
-                        "No pipelines configured. Pass --steps \"a->b\" or define [pipelines.<name>] in agentmux.toml."
+                        "No pipelines configured. Pass --steps \"a->b\" or define [pipelines.<name>] in freemux.toml."
                     );
                 } else {
                     println!("{:<20} {:<6} DESCRIPTION", "PIPELINE", "STEPS");
@@ -756,6 +759,7 @@ async fn main() -> Result<()> {
                     default_verify: verify,
                     events: if as_json { None } else { Some(event_tx) },
                     cancel: None,
+                    questions: None,
                 },
             )
             .await?;
@@ -771,13 +775,13 @@ async fn main() -> Result<()> {
                 for st in &res.steps {
                     if let Some(wt) = &st.worktree {
                         eprintln!(
-                            "\n[agentmux worktree step {} ({})] {} file(s) changed (+{} -{}) at {}",
+                            "\n[freemux worktree step {} ({})] {} file(s) changed (+{} -{}) at {}",
                             st.index, st.name, wt.files_changed, wt.insertions, wt.deletions, wt.worktree_path
                         );
                     }
                 }
                 eprintln!(
-                    "[agentmux chain] status={} steps={} elapsed_ms={}",
+                    "[freemux chain] status={} steps={} elapsed_ms={}",
                     res.status,
                     res.steps.len(),
                     res.total_elapsed_ms
@@ -860,7 +864,7 @@ fn handle_skill_command(action: SkillAction) -> Result<()> {
                 for item in &installed {
                     println!(
                         "Installed {} skill -> {}",
-                        item["target"].as_str().unwrap_or("agentmux"),
+                        item["target"].as_str().unwrap_or("freemux"),
                         item["path"].as_str().unwrap_or("")
                     );
                 }

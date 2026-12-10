@@ -56,7 +56,7 @@ pub fn fetch(_home: &Path, now: i64) -> Result<ProviderData, FetchError> {
             ("Accept", "application/json"),
             ("Editor-Version", "vscode/1.96.2"),
             ("X-Github-Api-Version", "2025-04-01"),
-            ("User-Agent", "agentmux"),
+            ("User-Agent", "freemux"),
         ],
     )?;
     parse(&v, now)
