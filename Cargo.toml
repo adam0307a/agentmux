@@ -7,6 +7,19 @@ license = "MIT"
 repository = "https://github.com/adam0307a/freemux"
 readme = "README.md"
 
+[lib]
+# Doc comments hold prose and sample output, not runnable examples.
+doctest = false
+
+[[bin]]
+name = "freemux"
+path = "src/main.rs"
+
+[[bin]]
+name = "fmx"
+path = "src/bin/fmx.rs"
+required-features = ["tui"]
+
 [features]
 default = ["tui"]
 tui = ["dep:crossterm", "dep:ratatui"]

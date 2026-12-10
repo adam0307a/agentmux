@@ -2,7 +2,7 @@
 
 **The orchestration & shared-memory layer above your coding CLIs — not another coding agent.**
 
-Download one ~9 MB Rust binary, run `freemux tui`, and orchestrate **10 coding CLI agents** (**OpenCode**, **Kilo**, **Claude Code**, **Codex**, **Cline**, **DeepSeek Harness**, **GitHub Copilot CLI**, **Devin CLI**, **Kiro CLI**, and **Antigravity CLI**) from a single terminal UI — with **no MCP or config files required**. Pull your current IDE chat locally with **`Ctrl+G`** (**0 IDE credits**, automatic secret redaction) and keep working without burning premium quota.
+Download one ~9 MB Rust binary, run `fmx` (short for `freemux tui`), and orchestrate **10 coding CLI agents** (**OpenCode**, **Kilo**, **Claude Code**, **Codex**, **Cline**, **DeepSeek Harness**, **GitHub Copilot CLI**, **Devin CLI**, **Kiro CLI**, and **Antigravity CLI**) from a single terminal UI — with **no MCP or config files required**. Pull your current IDE chat locally with **`Ctrl+G`** (**0 IDE credits**, automatic secret redaction) and keep working without burning premium quota.
 
 ![freemux TUI — Cyberpunk Obsidian theme with 7 auto-detected CLIs](docs/media/tui-cyberpunk.jpg)
 *`freemux tui` (`Cyberpunk Obsidian` theme — press `F7` or `Ctrl+T` to cycle 12 built-in themes).*
@@ -49,10 +49,10 @@ cargo build --release
 ### 2. Launch the Terminal UI
 
 ```bash
-./freemux tui
+fmx            # shortcut for `freemux tui`
 ```
 
-That's it — **no JSON config, no TOML file, no MCP setup needed.** `freemux` auto-detects every coding CLI installed on your machine and lets you start immediately:
+`fmx` takes the same flags as `freemux tui` (`fmx --attach antigravity`, `fmx --cwd <dir>`). That's it — **no JSON config, no TOML file, no MCP setup needed.** `freemux` auto-detects every coding CLI installed on your machine and lets you start immediately:
 
 - **Free / low-cost Q&A & coding tasks:** Pick any installed CLI (including free-tier models via **OpenCode**, **Kilo**, **Cline**, **DeepSeek Harness**, **GitHub Copilot CLI**, **Devin CLI**, **Kiro CLI**, or **Antigravity CLI**), leave `Model` blank to use its automatic default, type a prompt, and press `Enter`.
 - **Continue your IDE chat with 0 credits (`Ctrl+G`):** Attach your recent **Antigravity**, **Claude Code**, or **Codex** session directly from local disk — no LLM calls, automatic API-key redaction (`[REDACTED]`), toggleable `Chat only` vs `Full trace` preview — then ask follow-up questions or delegate edits to cheaper/free workers.
@@ -129,6 +129,7 @@ Top-tier AI IDEs like **Antigravity**, **Claude Desktop**, **Claude Code**, **Co
 | Command | Purpose |
 | --- | --- |
 | `freemux tui [--attach antigravity]` | Interactive terminal UI (recommended starting point — no config required) |
+| `fmx [--attach antigravity]` | Shortcut for `freemux tui`, installed next to `freemux`; every flag goes to the TUI |
 | `freemux attach <antigravity\|claude\|codex> [id\|latest]` | Extract a clean redacted local session snapshot (0 IDE credits) and open the TUI ready for follow-up questions |
 | `freemux run --backend <name> [--fallback a,b] [--worktree [--verify "<cmd>"]] "<prompt>"` | One-shot subagent run or quick Q&A from the shell (`-f <file>`, automatic fallback chain, isolated `git worktree` diff checked by `--verify`) |
 | `freemux chain --steps "deepseek->opencode:safe-edit" "<prompt>"` | Sequential output → input multi-agent pipeline (`--pipeline <name>`, `-s <step>`, `--worktree`, `--verify "<cmd>"`, `--list`) |

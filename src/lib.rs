@@ -1,0 +1,994 @@
+mod backends;
+mod config;
+mod mcp;
+mod memory;
+mod parallel;
+mod pipeline;
+mod process;
+// Only the TUI answers questions; headless builds still compile the bridge types.
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+mod question;
+mod quota;
+mod resolver;
+mod roles;
+mod sessions;
+mod skills;
+#[cfg(feature = "tui")]
+mod tui;
+mod worktree;
+
+use std::path::PathBuf;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use serde_json::json;
+use tokio::sync::mpsc;
+use tracing_subscriber::EnvFilter;
+
+use crate::backends::{BackendKind, PermissionMode, detect_all_backends, execute_backend};
+use crate::config::AppConfig;
+use crate::mcp::server::{RunAgentArgs, resolve_run_request, serve_stdio};
+use crate::parallel::{
+    DEFAULT_MAX_CONCURRENCY, MAX_PARALLEL_TASKS, ParallelRequest, ParallelTask, execute_parallel,
+};
+use crate::pipeline::{PipelineRequest, execute_pipeline, parse_chain_spec, parse_step_spec};
+use crate::process::ProcessEvent;
+use crate::sessions::{
+    ContextMode, IdeKind, discover_sessions, export_session_context, find_session,
+    format_relative_age, format_size_kb,
+};
+use crate::skills::{
+    EMBEDDED_SKILL_MD, SkillTargetKind, discover_all_skill_targets, install_skill_to,
+    project_skill_path, remove_skill_at, status_for_path,
+};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "freemux",
+    version,
+    about = "Single-binary Rust MCP orchestrator for external coding CLI subagents"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Subcommand, Debug)]
+// `Run` carries every CLI flag inline; boxing it would only complicate the clap derive.
+#[allow(clippy::large_enum_variant)]
+enum Commands {
+    /// Start the MCP stdio server (default when no subcommand is given)
+    Serve {
+        /// Path to freemux.toml / agents.toml
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Probe installed external CLI backends and show Windows shim resolution
+    Doctor {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Skip quota lookups (no network calls)
+        #[arg(long)]
+        no_quota: bool,
+    },
+    /// List configured agent roles
+    List {
+        /// Path to freemux.toml / agents.toml
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Execute a single subagent task directly from the CLI
+    Run {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        backend: Option<BackendKind>,
+        #[arg(short, long)]
+        model: Option<String>,
+        #[arg(long)]
+        cli_agent: Option<String>,
+        #[arg(long)]
+        variant: Option<String>,
+        #[arg(long)]
+        permission: Option<PermissionMode>,
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(short = 'f', long = "file")]
+        files: Vec<String>,
+        #[arg(long)]
+        session: Option<String>,
+        /// Optional execution timeout in seconds (0 = no timeout, default)
+        #[arg(long)]
+        timeout: Option<u64>,
+        #[arg(long)]
+        no_isolate: bool,
+        /// Ordered fallback backends tried automatically on failure (comma-separated or repeatable)
+        #[arg(long, value_delimiter = ',')]
+        fallback: Vec<BackendKind>,
+        /// Run in an isolated temporary git worktree and print the unified diff without touching cwd
+        #[arg(long)]
+        worktree: bool,
+        /// Shell command run inside the worktree after the worker finishes (e.g. "cargo test"); requires --worktree
+        #[arg(long, requires = "worktree")]
+        verify: Option<String>,
+        #[arg(long)]
+        json: bool,
+        #[arg(required = true)]
+        prompt: Vec<String>,
+    },
+    /// Run a multi-agent output->input pipeline from config or shorthand (`a->b`)
+    Chain {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Named pipeline from [pipelines.<name>] in freemux.toml
+        #[arg(short = 'p', long)]
+        pipeline: Option<String>,
+        /// Inline step chain shorthand, e.g. "deepseek->opencode:safe-edit->claude"
+        #[arg(long)]
+        steps: Option<String>,
+        /// Repeatable individual step spec: <target>[@model][:permission][=<prompt>]
+        #[arg(short = 's', long = "step")]
+        step: Vec<String>,
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(short = 'f', long = "file")]
+        files: Vec<String>,
+        /// Run steps in isolated git worktrees
+        #[arg(long)]
+        worktree: bool,
+        /// Shell command run inside each worktree step after it finishes (e.g. "cargo test")
+        #[arg(long)]
+        verify: Option<String>,
+        /// Continue executing later steps even if an earlier step fails
+        #[arg(long)]
+        continue_on_error: bool,
+        /// List configured pipelines from freemux.toml
+        #[arg(long)]
+        list: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(required = false)]
+        prompt: Vec<String>,
+    },
+    /// Run the same prompt on several backends/roles at once and print every result
+    Parallel {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Backends to fan out to (comma-separated or repeatable)
+        #[arg(short = 'b', long = "backend", value_delimiter = ',')]
+        backends: Vec<BackendKind>,
+        /// Configured agent roles to fan out to (comma-separated or repeatable)
+        #[arg(short = 'a', long = "agent", value_delimiter = ',')]
+        agents: Vec<String>,
+        #[arg(long)]
+        permission: Option<PermissionMode>,
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(short = 'f', long = "file")]
+        files: Vec<String>,
+        /// Optional per-task timeout in seconds (0 = no timeout, default)
+        #[arg(long)]
+        timeout: Option<u64>,
+        /// Run every task in its own isolated git worktree
+        #[arg(long)]
+        worktree: bool,
+        /// Shell command run inside each task's worktree after it finishes; requires --worktree
+        #[arg(long, requires = "worktree")]
+        verify: Option<String>,
+        /// How many tasks run at once (default 4, max 16)
+        #[arg(long)]
+        max_concurrency: Option<usize>,
+        #[arg(long)]
+        json: bool,
+        #[arg(required = true)]
+        prompt: Vec<String>,
+    },
+    /// Launch the interactive terminal UI
+    Tui {
+        /// Path to freemux.toml / agents.toml
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Optional IDE whose session context to attach on startup (antigravity|claude|codex)
+        #[arg(long)]
+        attach: Option<IdeKind>,
+        /// Optional session ID or prefix when using --attach (defaults to latest)
+        #[arg(long)]
+        session: Option<String>,
+        /// Optional working directory override for the Run form
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Include tool calls and condensed tool outputs (Full trace) instead of Chat only
+        #[arg(long)]
+        full: bool,
+        /// Attach the untouched raw session log file instead of clean Markdown
+        #[arg(long)]
+        raw: bool,
+    },
+    /// Attach a local IDE session (Antigravity, Claude Code, Codex) and open the TUI on Run
+    Attach {
+        /// Source IDE (antigravity | claude | codex)
+        ide: IdeKind,
+        /// Optional session ID, ID prefix, or "latest" (defaults to latest)
+        session: Option<String>,
+        /// Path to freemux.toml / agents.toml
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Optional working directory override for the Run form
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Include tool calls and condensed tool outputs (Full trace) instead of Chat only
+        #[arg(long)]
+        full: bool,
+        /// Attach the untouched raw transcript file instead of clean Markdown
+        #[arg(long)]
+        raw: bool,
+        /// List recent sessions for this IDE instead of launching the TUI
+        #[arg(long)]
+        list: bool,
+        /// Output machine-readable JSON (with --list)
+        #[arg(long)]
+        json: bool,
+    },
+    /// List recent local IDE sessions (Antigravity, Claude Code, Codex)
+    Sessions {
+        /// Optional IDE filter (antigravity | claude | codex)
+        ide: Option<IdeKind>,
+        /// Maximum number of sessions to show
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect, install, update, or remove the built-in `freemux` skill across CLIs and IDEs
+    Skill {
+        #[command(subcommand)]
+        action: Option<SkillAction>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum SkillAction {
+    /// Show skill install status across all supported CLI & IDE skill directories
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install or update `SKILL.md` for detected CLIs/IDEs or explicit targets
+    Install {
+        /// Optional target IDs (agents, antigravity, claude, codex, gemini, opencode, kilo, cline, deepseek, copilot, kiro)
+        targets: Vec<String>,
+        /// Install/update into all detected CLI & IDE skill directories
+        #[arg(long)]
+        all: bool,
+        /// Install project-locally into <DIR>/.agents/skills/freemux/SKILL.md
+        #[arg(long)]
+        project: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove the installed `freemux` skill from targets or a project folder
+    Remove {
+        targets: Vec<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Print the embedded `freemux` SKILL.md to stdout
+    Print,
+}
+
+/// Which binary is running: they share every subcommand and differ only in
+/// what bare arguments mean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Entry {
+    /// `freemux`: no subcommand starts the MCP stdio server.
+    Freemux,
+    /// `fmx`: shortcut for `freemux tui`; every argument goes to the TUI.
+    Fmx,
+}
+
+/// Shared entry point of the `freemux` and `fmx` binaries.
+pub async fn run(entry: Entry) -> Result<()> {
+    init_tracing();
+    let cli = match entry {
+        Entry::Freemux => Cli::parse(),
+        Entry::Fmx => Cli::parse_from(fmx_args(std::env::args_os())),
+    };
+
+    match cli.command {
+        None => {
+            let cfg = AppConfig::load(None)?;
+            serve_stdio(cfg).await?;
+        }
+        Some(Commands::Serve { config }) => {
+            let cfg = AppConfig::load(config.as_deref())?;
+            serve_stdio(cfg).await?;
+        }
+        Some(Commands::Doctor { json: as_json, no_quota }) => {
+            let mut backends = detect_all_backends();
+            if !no_quota {
+                let ready: Vec<BackendKind> =
+                    backends.iter().filter(|b| b.available).map(|b| b.backend).collect();
+                crate::quota::refresh_many(&ready).await;
+                let now = crate::quota::now_unix();
+                for b in &mut backends {
+                    b.quota = crate::quota::STORE.current(b.backend, now);
+                }
+            }
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&json!({ "backends": backends }))?);
+            } else {
+                let now = crate::quota::now_unix();
+                println!(
+                    "{:<10} {:<10} {:<22} {:<24} COMMAND",
+                    "BACKEND", "STATUS", "QUOTA", "RESOLUTION"
+                );
+                for b in backends {
+                    let status = if b.available { "ready" } else { "missing" };
+                    let quota = crate::quota::display::doctor_cell(b.quota.as_ref(), now);
+                    let res = b
+                        .resolution_kind
+                        .map(|r| format!("{r:?}"))
+                        .unwrap_or_else(|| "-".to_string());
+                    let cmd = match (&b.program, b.prefix_args.is_empty()) {
+                        (Some(p), true) => p.clone(),
+                        (Some(p), false) => format!("{p} {}", b.prefix_args.join(" ")),
+                        (None, _) => "-".to_string(),
+                    };
+                    println!("{:<10} {:<10} {:<22} {:<24} {}", b.backend.to_string(), status, quota, res, cmd);
+                }
+            }
+        }
+        Some(Commands::List {
+            config,
+            json: as_json,
+        }) => {
+            let cfg = AppConfig::load(config.as_deref())?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&cfg)?);
+            } else if cfg.agents.is_empty() {
+                println!("No agent roles configured. Pass --backend directly or create freemux.toml.");
+            } else {
+                println!("{:<16} {:<10} {:<28} DESCRIPTION", "ROLE", "BACKEND", "MODEL");
+                for (name, role) in &cfg.agents {
+                    println!(
+                        "{:<16} {:<10} {:<28} {}",
+                        name,
+                        role.backend,
+                        role.model.as_deref().unwrap_or("(default)"),
+                        role.description.as_deref().unwrap_or("")
+                    );
+                }
+            }
+        }
+        Some(Commands::Run {
+            config,
+            agent,
+            backend,
+            model,
+            cli_agent,
+            variant,
+            permission,
+            cwd,
+            files,
+            session,
+            timeout,
+            no_isolate,
+            fallback,
+            worktree,
+            verify,
+            json: as_json,
+            prompt,
+        }) => {
+            let cfg = AppConfig::load(config.as_deref())?;
+            let resolved_cwd = match cwd {
+                Some(p) => p,
+                None => std::env::current_dir()?,
+            };
+            let req = resolve_run_request(
+                &cfg,
+                RunAgentArgs {
+                    agent,
+                    backend,
+                    prompt: prompt.join(" "),
+                    cwd: resolved_cwd.to_string_lossy().into_owned(),
+                    model,
+                    cli_agent,
+                    variant,
+                    permission,
+                    files,
+                    session_id: session,
+                    timeout_sec: timeout,
+                    isolate_state: if no_isolate { Some(false) } else { None },
+                    fallback,
+                    worktree,
+                    verify,
+                },
+            )
+            .map_err(anyhow::Error::msg)?;
+
+            let result = execute_backend(req).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                println!("{}", result.result);
+                if let Some(wt) = &result.worktree {
+                    eprintln!(
+                        "\n[freemux worktree] {} file(s) changed (+{} -{}) at {}",
+                        wt.files_changed, wt.insertions, wt.deletions, wt.worktree_path
+                    );
+                    if !wt.stat.is_empty() {
+                        eprintln!("{}", wt.stat);
+                    }
+                    if let Some(v) = &wt.verify {
+                        eprintln!(
+                            "[freemux verify] `{}` {} ({} ms)",
+                            v.command,
+                            if v.passed { "passed" } else { "FAILED" },
+                            v.elapsed_ms
+                        );
+                        if !v.passed {
+                            eprintln!("{}", v.output_tail);
+                        }
+                    }
+                }
+                if let Some(orig) = result.fallback_from {
+                    eprintln!("[freemux] fallback: {} -> {}", orig, result.backend);
+                }
+                if let Some(sid) = result.session_id {
+                    eprintln!("[freemux] status={} session_id={} elapsed_ms={}", result.status, sid, result.execution_time_ms);
+                }
+            }
+            if result.status != "success" {
+                // A non-success status (e.g. `verify_failed`) can carry a worker exit code of 0.
+                std::process::exit(result.exit_code.filter(|c| *c != 0).unwrap_or(1));
+            }
+        }
+        Some(Commands::Parallel {
+            config,
+            backends,
+            agents,
+            permission,
+            cwd,
+            files,
+            timeout,
+            worktree,
+            verify,
+            max_concurrency,
+            json: as_json,
+            prompt,
+        }) => {
+            let cfg = AppConfig::load(config.as_deref())?;
+            let resolved_cwd = match cwd {
+                Some(p) => p,
+                None => std::env::current_dir()?,
+            };
+            let targets: Vec<(Option<String>, Option<BackendKind>)> = agents
+                .into_iter()
+                .map(|a| (Some(a), None))
+                .chain(backends.into_iter().map(|b| (None, Some(b))))
+                .collect();
+            if targets.is_empty() {
+                anyhow::bail!("Specify at least one --backend or --agent.");
+            }
+            if targets.len() > MAX_PARALLEL_TASKS {
+                anyhow::bail!("At most {MAX_PARALLEL_TASKS} parallel tasks are supported.");
+            }
+
+            let prompt = prompt.join(" ");
+            let mut tasks = Vec::with_capacity(targets.len());
+            for (idx, (agent, backend)) in targets.into_iter().enumerate() {
+                let label = agent
+                    .clone()
+                    .or_else(|| backend.map(|b| b.to_string()))
+                    .unwrap_or_default();
+                let request = resolve_run_request(
+                    &cfg,
+                    RunAgentArgs {
+                        agent,
+                        backend,
+                        prompt: prompt.clone(),
+                        cwd: resolved_cwd.to_string_lossy().into_owned(),
+                        model: None,
+                        cli_agent: None,
+                        variant: None,
+                        permission,
+                        files: files.clone(),
+                        session_id: None,
+                        timeout_sec: timeout,
+                        isolate_state: None,
+                        fallback: Vec::new(),
+                        worktree,
+                        verify: verify.clone(),
+                    },
+                )
+                .map_err(anyhow::Error::msg)?;
+                tasks.push(ParallelTask {
+                    label: format!("{}:{label}", idx + 1),
+                    request,
+                });
+            }
+
+            let max_concurrency = max_concurrency
+                .unwrap_or(DEFAULT_MAX_CONCURRENCY)
+                .min(tasks.len());
+            let res = execute_parallel(ParallelRequest {
+                tasks,
+                max_concurrency,
+                cancel: None,
+            })
+            .await;
+
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                for task in &res.results {
+                    println!("===== [{}] {} =====", task.label, task.status);
+                    if let Some(run) = &task.run {
+                        println!("{}", run.result);
+                        if let Some(wt) = &run.worktree {
+                            eprintln!(
+                                "[freemux worktree] {} file(s) changed (+{} -{}) at {}",
+                                wt.files_changed, wt.insertions, wt.deletions, wt.worktree_path
+                            );
+                            if let Some(v) = &wt.verify {
+                                eprintln!(
+                                    "[freemux verify] `{}` {}",
+                                    v.command,
+                                    if v.passed { "passed" } else { "FAILED" }
+                                );
+                            }
+                        }
+                    }
+                    if let Some(err) = &task.error {
+                        println!("{err}");
+                    }
+                    println!();
+                }
+                eprintln!(
+                    "[freemux parallel] status={} succeeded={} failed={} elapsed_ms={}",
+                    res.status, res.succeeded, res.failed, res.total_elapsed_ms
+                );
+            }
+            if res.status != "success" {
+                std::process::exit(1);
+            }
+        }
+        Some(Commands::Tui {
+            config,
+            attach,
+            session,
+            cwd,
+            full,
+            raw,
+        }) => {
+            #[cfg(feature = "tui")]
+            {
+                let cfg = AppConfig::load(config.as_deref())?;
+                let mode = if full {
+                    ContextMode::FullTrace
+                } else {
+                    ContextMode::ChatOnly
+                };
+                let initial = if let Some(ide) = attach {
+                    let found = find_session(ide, session.as_deref())?;
+                    let ctx_path = export_session_context(&found, mode, raw)?;
+                    Some(crate::tui::StartupAttach {
+                        ide_label: found.ide.label().to_string(),
+                        short_id: found.short_id,
+                        title: found.title,
+                        mode_label: if raw {
+                            "raw".to_string()
+                        } else {
+                            mode.label().to_string()
+                        },
+                        context_file: ctx_path,
+                        cwd: cwd.or_else(|| found.cwd.map(PathBuf::from)),
+                    })
+                } else {
+                    cwd.map(|c| crate::tui::StartupAttach {
+                        ide_label: String::new(),
+                        short_id: String::new(),
+                        title: String::new(),
+                        mode_label: String::new(),
+                        context_file: PathBuf::new(),
+                        cwd: Some(c),
+                    })
+                };
+                crate::tui::run(cfg, initial).await?;
+            }
+            #[cfg(not(feature = "tui"))]
+            {
+                let _ = (config, attach, session, cwd, full, raw);
+                anyhow::bail!(
+                    "This build was compiled without the `tui` feature. Rebuild with: cargo build --features tui"
+                );
+            }
+        }
+        Some(Commands::Attach {
+            ide,
+            session,
+            config,
+            cwd,
+            full,
+            raw,
+            list,
+            json: as_json,
+        }) => {
+            if list {
+                let items = discover_sessions(Some(ide), 25);
+                print_sessions(&items, as_json)?;
+                return Ok(());
+            }
+            #[cfg(feature = "tui")]
+            {
+                let cfg = AppConfig::load(config.as_deref())?;
+                let mode = if full {
+                    ContextMode::FullTrace
+                } else {
+                    ContextMode::ChatOnly
+                };
+                let found = find_session(ide, session.as_deref())?;
+                let ctx_path = export_session_context(&found, mode, raw)?;
+                let initial = crate::tui::StartupAttach {
+                    ide_label: found.ide.label().to_string(),
+                    short_id: found.short_id,
+                    title: found.title,
+                    mode_label: if raw {
+                        "raw".to_string()
+                    } else {
+                        mode.label().to_string()
+                    },
+                    context_file: ctx_path,
+                    cwd: cwd.or_else(|| found.cwd.map(PathBuf::from)),
+                };
+                crate::tui::run(cfg, Some(initial)).await?;
+            }
+            #[cfg(not(feature = "tui"))]
+            {
+                let _ = (ide, session, config, cwd, full, raw);
+                anyhow::bail!(
+                    "This build was compiled without the `tui` feature. Rebuild with: cargo build --features tui"
+                );
+            }
+        }
+        Some(Commands::Sessions {
+            ide,
+            limit,
+            json: as_json,
+        }) => {
+            let items = discover_sessions(ide, limit);
+            print_sessions(&items, as_json)?;
+        }
+        Some(Commands::Skill { action }) => {
+            handle_skill_command(action.unwrap_or(SkillAction::Status { json: false }))?;
+        }
+        Some(Commands::Chain {
+            config,
+            pipeline,
+            steps,
+            step,
+            cwd,
+            files,
+            worktree,
+            verify,
+            continue_on_error,
+            list,
+            json: as_json,
+            prompt,
+        }) => {
+            let cfg = AppConfig::load(config.as_deref())?;
+            if list {
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({ "pipelines": cfg.pipelines }))?
+                    );
+                } else if cfg.pipelines.is_empty() {
+                    println!(
+                        "No pipelines configured. Pass --steps \"a->b\" or define [pipelines.<name>] in freemux.toml."
+                    );
+                } else {
+                    println!("{:<20} {:<6} DESCRIPTION", "PIPELINE", "STEPS");
+                    for (name, pipe) in &cfg.pipelines {
+                        println!(
+                            "{:<20} {:<6} {}",
+                            name,
+                            pipe.steps.len(),
+                            pipe.description.as_deref().unwrap_or("")
+                        );
+                    }
+                }
+                return Ok(());
+            }
+
+            let initial_prompt = prompt.join(" ");
+            if initial_prompt.trim().is_empty() {
+                anyhow::bail!("Prompt is required (unless --list is specified).");
+            }
+            let resolved_cwd = match cwd {
+                Some(p) => p,
+                None => std::env::current_dir()?,
+            };
+
+            let (pipeline_name, resolved_steps, mut stop_on_error) = if let Some(name) = pipeline {
+                let pipe = cfg.pipelines.get(&name).ok_or_else(|| {
+                    anyhow::anyhow!("Pipeline '{name}' not found in configuration.")
+                })?;
+                (Some(name), pipe.steps.clone(), pipe.stop_on_error)
+            } else if let Some(spec) = steps {
+                (Some(spec.clone()), parse_chain_spec(&cfg, &spec).map_err(anyhow::Error::msg)?, true)
+            } else if !step.is_empty() {
+                let mut parsed = Vec::with_capacity(step.len());
+                for s in &step {
+                    parsed.push(parse_step_spec(&cfg, s).map_err(anyhow::Error::msg)?);
+                }
+                (None, parsed, true)
+            } else {
+                anyhow::bail!(
+                    "Specify --pipeline <name>, --steps \"a->b\", or --step <spec> (or pass --list)."
+                );
+            };
+            if continue_on_error {
+                stop_on_error = false;
+            }
+
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel::<ProcessEvent>();
+            let printer = if !as_json {
+                Some(tokio::spawn(async move {
+                    while let Some(ev) = event_rx.recv().await {
+                        if let ProcessEvent::Stdout(chunk) = ev {
+                            for line in chunk.lines() {
+                                if line.starts_with("[chain") {
+                                    eprintln!("{line}");
+                                }
+                            }
+                        }
+                    }
+                }))
+            } else {
+                drop(event_rx);
+                None
+            };
+
+            let res = execute_pipeline(
+                &cfg,
+                PipelineRequest {
+                    pipeline_name,
+                    steps: resolved_steps,
+                    initial_prompt,
+                    cwd: resolved_cwd,
+                    files,
+                    stop_on_error,
+                    default_worktree: worktree,
+                    default_verify: verify,
+                    events: if as_json { None } else { Some(event_tx) },
+                    cancel: None,
+                    questions: None,
+                },
+            )
+            .await?;
+
+            if let Some(handle) = printer {
+                let _ = handle.await;
+            }
+
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!("{}", res.final_output);
+                for st in &res.steps {
+                    if let Some(wt) = &st.worktree {
+                        eprintln!(
+                            "\n[freemux worktree step {} ({})] {} file(s) changed (+{} -{}) at {}",
+                            st.index, st.name, wt.files_changed, wt.insertions, wt.deletions, wt.worktree_path
+                        );
+                    }
+                }
+                eprintln!(
+                    "[freemux chain] status={} steps={} elapsed_ms={}",
+                    res.status,
+                    res.steps.len(),
+                    res.total_elapsed_ms
+                );
+            }
+            if res.status != "success" {
+                std::process::exit(1);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn handle_skill_command(action: SkillAction) -> Result<()> {
+    use std::str::FromStr;
+
+    let backends = detect_all_backends();
+    match action {
+        SkillAction::Status { json: as_json } => {
+            let targets = discover_all_skill_targets(&backends);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&json!({ "targets": targets }))?);
+            } else {
+                println!("{:<14} {:<10} {:<15} PATH", "TARGET", "ENV", "SKILL");
+                for t in &targets {
+                    println!(
+                        "{:<14} {:<10} {:<15} {}",
+                        t.id,
+                        if t.detected { "detected" } else { "-" },
+                        t.status.as_str(),
+                        t.skill_path.display()
+                    );
+                }
+            }
+        }
+        SkillAction::Install {
+            targets,
+            all: _,
+            project,
+            json: as_json,
+        } => {
+            let mut installed = Vec::new();
+            if let Some(proj_dir) = project {
+                let path = project_skill_path(&proj_dir);
+                install_skill_to(&path)?;
+                installed.push(json!({ "target": "project", "path": path }));
+            } else {
+                let discovered = discover_all_skill_targets(&backends);
+                let chosen: Vec<_> = if !targets.is_empty() {
+                    let mut parsed = Vec::with_capacity(targets.len());
+                    for raw in &targets {
+                        let kind = SkillTargetKind::from_str(raw).map_err(anyhow::Error::msg)?;
+                        if let Some(info) = discovered.iter().find(|d| d.target == kind) {
+                            parsed.push(info.clone());
+                        }
+                    }
+                    parsed
+                } else {
+                    discovered.into_iter().filter(|d| d.detected).collect()
+                };
+
+                for t in &chosen {
+                    install_skill_to(&t.skill_path)?;
+                    installed.push(json!({
+                        "target": t.id,
+                        "label": t.label,
+                        "status": status_for_path(&t.skill_path),
+                        "path": t.skill_path,
+                    }));
+                }
+            }
+
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "installed": installed }))?
+                );
+            } else {
+                for item in &installed {
+                    println!(
+                        "Installed {} skill -> {}",
+                        item["target"].as_str().unwrap_or("freemux"),
+                        item["path"].as_str().unwrap_or("")
+                    );
+                }
+            }
+        }
+        SkillAction::Remove {
+            targets,
+            all,
+            project,
+        } => {
+            if let Some(proj_dir) = project {
+                let path = project_skill_path(&proj_dir);
+                if remove_skill_at(&path)? {
+                    println!("Removed {}", path.display());
+                } else {
+                    println!("Not installed at {}", path.display());
+                }
+            } else {
+                let discovered = discover_all_skill_targets(&backends);
+                let chosen: Vec<_> = if !targets.is_empty() {
+                    let mut parsed = Vec::with_capacity(targets.len());
+                    for raw in &targets {
+                        let kind = SkillTargetKind::from_str(raw).map_err(anyhow::Error::msg)?;
+                        if let Some(info) = discovered.iter().find(|d| d.target == kind) {
+                            parsed.push(info.clone());
+                        }
+                    }
+                    parsed
+                } else if all {
+                    discovered
+                } else {
+                    anyhow::bail!("Specify target ID(s), --all, or --project <dir>.");
+                };
+
+                for t in &chosen {
+                    if remove_skill_at(&t.skill_path)? {
+                        println!("Removed {} ({})", t.id, t.skill_path.display());
+                    }
+                }
+            }
+        }
+        SkillAction::Print => {
+            print!("{EMBEDDED_SKILL_MD}");
+        }
+    }
+    Ok(())
+}
+
+fn print_sessions(items: &[crate::sessions::IdeSession], as_json: bool) -> Result<()> {
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&json!({ "sessions": items }))?);
+        return Ok(());
+    }
+    if items.is_empty() {
+        println!("No local IDE sessions found (checked Antigravity, Claude Code, Codex).");
+        return Ok(());
+    }
+    println!(
+        "{:<13} {:<10} {:<9} {:<9} TITLE",
+        "IDE", "SESSION", "UPDATED", "SIZE"
+    );
+    for s in items {
+        println!(
+            "{:<13} {:<10} {:<9} {:<9} {}",
+            s.ide.slug(),
+            s.short_id,
+            format_relative_age(s.modified_unix),
+            format_size_kb(s.size_bytes),
+            s.title
+        );
+    }
+    Ok(())
+}
+
+/// Rewrite `fmx [ARGS]` into `freemux tui [ARGS]`.
+fn fmx_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let mut args = args.into_iter();
+    let mut out = vec![args.next().unwrap_or_else(|| "fmx".into()), "tui".into()];
+    out.extend(args);
+    out
+}
+
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_fmx(args: &[&str]) -> Cli {
+        Cli::try_parse_from(fmx_args(args.iter().map(std::ffi::OsString::from))).unwrap()
+    }
+
+    #[test]
+    fn fmx_without_args_opens_tui() {
+        assert!(matches!(parse_fmx(&["fmx"]).command, Some(Commands::Tui { .. })));
+    }
+
+    #[test]
+    fn fmx_passes_flags_to_tui() {
+        match parse_fmx(&["fmx", "--cwd", "E:/proj", "--full"]).command {
+            Some(Commands::Tui { cwd, full, .. }) => {
+                assert_eq!(cwd, Some(PathBuf::from("E:/proj")));
+                assert!(full);
+            }
+            other => panic!("expected tui, got {other:?}"),
+        }
+    }
+}

@@ -76,6 +76,12 @@ fi
 mkdir -p "$INSTALL_DIR"
 install -m 755 "$BIN_SRC" "$INSTALL_DIR/freemux"
 
+# `fmx` (shortcut for `freemux tui`): older release archives do not include it.
+FMX_SRC="$(find "$TMP_DIR" -type f -name fmx | head -n 1)"
+if [ -n "$FMX_SRC" ]; then
+  install -m 755 "$FMX_SRC" "$INSTALL_DIR/fmx"
+fi
+
 echo ""
 echo "Installed freemux $TAG -> $INSTALL_DIR/freemux"
 case ":$PATH:" in
@@ -85,4 +91,4 @@ case ":$PATH:" in
     echo "  export PATH=\"$INSTALL_DIR:\$PATH\""
     ;;
 esac
-echo "Run 'freemux tui' to launch the terminal UI, or 'freemux doctor' to check your CLIs."
+echo "Run 'fmx' (or 'freemux tui') to launch the terminal UI, or 'freemux doctor' to check your CLIs."

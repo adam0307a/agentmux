@@ -52,6 +52,10 @@ try {
     $destExe = Join-Path $InstallDir "freemux.exe"
     Copy-Item -Path $exe.FullName -Destination $destExe -Force
 
+    # `fmx` (shortcut for `freemux tui`): older release archives do not include it.
+    $fmx = Get-ChildItem -Path $extractDir -Recurse -Filter "fmx.exe" | Select-Object -First 1
+    if ($fmx) { Copy-Item -Path $fmx.FullName -Destination (Join-Path $InstallDir "fmx.exe") -Force }
+
     # Ensure InstallDir is in User PATH
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
     $segments = @()
@@ -66,7 +70,7 @@ try {
 
     Write-Host ""
     Write-Host "Installed freemux $tag -> $destExe" -ForegroundColor Green
-    Write-Host "Run 'freemux tui' to launch the terminal UI, or 'freemux doctor' to check your CLIs." -ForegroundColor Cyan
+    Write-Host "Run 'fmx' (or 'freemux tui') to launch the terminal UI, or 'freemux doctor' to check your CLIs." -ForegroundColor Cyan
 } finally {
     Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
 }

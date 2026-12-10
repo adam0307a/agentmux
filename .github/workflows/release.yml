@@ -86,6 +86,7 @@ jobs:
           $stage = Join-Path $PWD "dist/$stem"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/freemux.exe" "$stage/freemux.exe"
+          Copy-Item "target/${{ matrix.target }}/release/fmx.exe" "$stage/fmx.exe"
           Copy-Item "README.md", "LICENSE", "agents.example.toml" $stage
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/$stem.zip" -Force
 
@@ -98,7 +99,8 @@ jobs:
           STAGE="dist/${STEM}"
           mkdir -p "${STAGE}"
           cp "target/${{ matrix.target }}/release/freemux" "${STAGE}/freemux"
-          chmod +x "${STAGE}/freemux"
+          cp "target/${{ matrix.target }}/release/fmx" "${STAGE}/fmx"
+          chmod +x "${STAGE}/freemux" "${STAGE}/fmx"
           cp README.md LICENSE agents.example.toml "${STAGE}/"
           tar -C dist -czf "dist/${STEM}.tar.gz" "${STEM}"
 
