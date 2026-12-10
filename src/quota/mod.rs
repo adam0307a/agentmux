@@ -14,6 +14,7 @@ pub mod deepseek;
 pub mod devin;
 pub mod kilo;
 pub mod kiro;
+pub mod opencode;
 pub mod display;
 
 use std::path::Path;
@@ -58,12 +59,25 @@ pub struct Balance {
     pub currency: String,
 }
 
+/// Messages a CLI reports for a recent period (OpenCode `stats`). Informational only:
+/// it never changes the level.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MessageUsage {
+    /// The period the counts cover, e.g. `7d`.
+    pub period: String,
+    pub total: u64,
+    /// Busiest models first, as `(provider/model, messages)`.
+    pub by_model: Vec<(String, u64)>,
+}
+
 /// What agentmux knows about one backend's quota. Holds no credential.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct QuotaStatus {
     pub level: QuotaLevel,
     pub windows: Vec<QuotaWindow>,
     pub balance: Option<Balance>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<MessageUsage>,
     pub runs_today: u32,
     pub source: String,
     #[serde(serialize_with = "time::ser_opt_rfc3339")]
@@ -82,6 +96,7 @@ impl QuotaStatus {
             level: QuotaLevel::Unknown,
             windows: Vec::new(),
             balance: None,
+            usage: None,
             runs_today: 0,
             source: source.to_string(),
             fetched_at,
@@ -97,6 +112,7 @@ impl QuotaStatus {
 pub struct ProviderData {
     pub windows: Vec<QuotaWindow>,
     pub balance: Option<Balance>,
+    pub usage: Option<MessageUsage>,
     /// The provider says the limit is reached even if no window shows 100%.
     pub limit_reached: bool,
     /// Exhausted only when every window is at 100% (per-model buckets, e.g. Gemini).
@@ -199,7 +215,7 @@ async fn fetch_provider(backend: BackendKind) -> Option<(&'static str, Result<Pr
         BackendKind::Devin => (devin::SOURCE, devin::fetch),
         BackendKind::Kiro => return Some((kiro::SOURCE, kiro::fetch().await)),
         BackendKind::Agy => return Some((agy::SOURCE, agy::fetch().await)),
-        BackendKind::Opencode => return None,
+        BackendKind::Opencode => return Some((opencode::SOURCE, opencode::fetch().await)),
     };
     let result = match crate::config::home_dir() {
         Some(home) => tokio::task::spawn_blocking(move || f(&home, now))

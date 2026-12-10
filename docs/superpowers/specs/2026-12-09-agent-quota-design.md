@@ -35,7 +35,7 @@ own row into `Unknown`.
 | kiro | CLI probe: `kiro-cli chat --no-interactive /usage` | none (CLI uses its own login) | `Credits (0.59 of 50 covered in plan), 1.2%` and `resets on 2027-01-01` |
 | cline | `GET https://api.cline.bot/api/v1/users/{accountId}/balance` | `~/.cline/data/settings/providers.json` → `providers.cline.settings.auth.accessToken` (kept with its `workos:` prefix), `accountId`, `expiresAt` ms | `data.balance` in millionths of a USD, informational |
 | devin | `POST {api_server_url}/exa.seat_management_pb.SeatManagementService/GetUserStatus` (Connect JSON, body `{"metadata":{"apiKey":…,"ideName":"windsurf",…}}`) | `credentials.toml` in the config dir + `devin` (`%APPDATA%\devin` on Windows) → `windsurf_api_key`; `api_server_url` only when https, else `https://server.codeium.com` | `userStatus.planStatus`: `daily`/`weeklyQuotaRemainingPercent` (omitted when 0), `*QuotaResetAtUnix`, `overageBalanceMicros`; `planInfo.hideDaily`/`hideWeeklyQuota` hide a window. Overage left makes both windows soft |
-| opencode | no quota API. Local counter only | none | runs today, rate-limit mark |
+| opencode | CLI probe: `opencode stats --days 7 --tools 0 --models` | none (local OpenCode database) | model replies per `provider/model` under MODEL USAGE; total = their sum (the OVERVIEW `Messages` row also counts user prompts). Informational `usage`, never changes the level. Free Zen models have no queryable quota |
 
 ## Architecture
 
@@ -242,3 +242,6 @@ Research during planning changed these points from revision 1:
   balance (see the table).
 - **cline**: the account screen's credit balance comes from the Cline API with the
   token Cline stores in `providers.json`; shown as an informational balance.
+- **opencode**: no quota exists for anonymous Zen models, so the row shows the model
+  replies of the last 7 days from `opencode stats` (`N msgs 7d`), with the top five
+  models in the Detail panel. Stored as `QuotaStatus.usage`.

@@ -89,6 +89,7 @@ impl QuotaStore {
                         .then(|| compute_exhausted_until(&data, now)),
                     windows: data.windows,
                     balance: data.balance,
+                    usage: data.usage,
                     runs_today: 0,
                     source: source.to_string(),
                     fetched_at: Some(now),
@@ -98,7 +99,7 @@ impl QuotaStore {
                 Err(err) => {
                     let reason = err.reason(cli_name(backend));
                     match e.fetched.take() {
-                        Some(prev) if !prev.windows.is_empty() || prev.balance.is_some() => {
+                        Some(prev) if !prev.windows.is_empty() || prev.balance.is_some() || prev.usage.is_some() => {
                             // A failed fetch must never keep a backend blocked.
                             let level = if prev.level == QuotaLevel::Exhausted {
                                 QuotaLevel::Unknown

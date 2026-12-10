@@ -18,7 +18,8 @@ pub fn format_balance(b: &Balance) -> String {
     }
 }
 
-/// One-line summary: most-used window, else balance, else run counter, else `?`.
+/// One-line summary: most-used window, else balance, else message count, else run counter,
+/// else `?`.
 pub fn cell(status: &QuotaStatus, now: i64) -> String {
     let worst = status
         .windows
@@ -36,6 +37,9 @@ pub fn cell(status: &QuotaStatus, now: i64) -> String {
     }
     if let Some(b) = &status.balance {
         return format_balance(b);
+    }
+    if let Some(u) = &status.usage {
+        return format!("{} msgs {}", u.total, u.period);
     }
     if status.runs_today > 0 {
         return format!("{} runs today", status.runs_today);
@@ -62,6 +66,12 @@ pub fn detail(status: &QuotaStatus, now: i64) -> Vec<(String, String)> {
     if let Some(b) = &status.balance {
         out.push(("  balance".to_string(), format_balance(b)));
     }
+    if let Some(u) = &status.usage {
+        out.push((format!("  msgs {}", u.period), u.total.to_string()));
+        for (model, n) in &u.by_model {
+            out.push((String::new(), format!("{n:>4}  {model}")));
+        }
+    }
     out.push(("  runs today".to_string(), status.runs_today.to_string()));
     out.push(("  source".to_string(), status.source.clone()));
     let updated = match status.fetched_at {
@@ -78,7 +88,7 @@ pub fn detail(status: &QuotaStatus, now: i64) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::quota::{QuotaLevel, QuotaWindow};
+    use crate::quota::{MessageUsage, QuotaLevel, QuotaWindow};
 
     fn status() -> QuotaStatus {
         QuotaStatus::unknown("oauth/usage", None, Some(1_000))
@@ -90,6 +100,8 @@ mod tests {
         assert_eq!(cell(&s, 1_000), "?");
         s.runs_today = 12;
         assert_eq!(cell(&s, 1_000), "12 runs today");
+        s.usage = Some(MessageUsage { period: "7d".into(), total: 6, by_model: vec![] });
+        assert_eq!(cell(&s, 1_000), "6 msgs 7d");
         s.balance = Some(Balance { amount: 4.2, currency: "USD".into() });
         assert_eq!(cell(&s, 1_000), "$4.20");
         s.windows = vec![
@@ -97,6 +109,21 @@ mod tests {
             QuotaWindow { label: "5h".into(), used_percent: Some(62.0), resets_at_unix: Some(1_000 + 8_040) },
         ];
         assert_eq!(cell(&s, 1_000), "▰▰▰▱▱ 62% 2h14m");
+    }
+
+    #[test]
+    fn detail_lists_message_counts_per_model() {
+        let mut s = status();
+        s.usage = Some(MessageUsage {
+            period: "7d".into(),
+            total: 6,
+            by_model: vec![("opencode/big-pickle".into(), 2), ("evren/glm-5.3".into(), 1)],
+        });
+        let rows = detail(&s, 1_000);
+        let at = rows.iter().position(|(k, _)| k == "  msgs 7d").unwrap();
+        assert_eq!(rows[at].1, "6");
+        assert_eq!(rows[at + 1], (String::new(), "   2  opencode/big-pickle".into()));
+        assert_eq!(rows[at + 2], (String::new(), "   1  evren/glm-5.3".into()));
     }
 
     #[test]
