@@ -7,9 +7,11 @@ pub mod store;
 pub mod time;
 pub mod agy;
 pub mod claude;
+pub mod cline;
 pub mod codex;
 pub mod copilot;
 pub mod deepseek;
+pub mod devin;
 pub mod kilo;
 pub mod kiro;
 pub mod display;
@@ -49,7 +51,7 @@ pub struct QuotaWindow {
     pub resets_at_unix: Option<i64>,
 }
 
-/// Prepaid balance (Kilo, DeepSeek). Informational only.
+/// Prepaid balance (Kilo, DeepSeek, Cline, Devin extra usage). Informational only.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Balance {
     pub amount: f64,
@@ -193,9 +195,11 @@ async fn fetch_provider(backend: BackendKind) -> Option<(&'static str, Result<Pr
         BackendKind::Copilot => (copilot::SOURCE, copilot::fetch),
         BackendKind::Kilo => (kilo::SOURCE, kilo::fetch),
         BackendKind::Deepseek => (deepseek::SOURCE, deepseek::fetch),
+        BackendKind::Cline => (cline::SOURCE, cline::fetch),
+        BackendKind::Devin => (devin::SOURCE, devin::fetch),
         BackendKind::Kiro => return Some((kiro::SOURCE, kiro::fetch().await)),
         BackendKind::Agy => return Some((agy::SOURCE, agy::fetch().await)),
-        BackendKind::Opencode | BackendKind::Cline | BackendKind::Devin => return None,
+        BackendKind::Opencode => return None,
     };
     let result = match crate::config::home_dir() {
         Some(home) => tokio::task::spawn_blocking(move || f(&home, now))

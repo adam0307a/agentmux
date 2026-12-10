@@ -62,6 +62,76 @@ pub fn kilo_token(home: &Path, now: i64) -> Result<String, FetchError> {
     str_at(kilo, &["access"]).map(String::from).ok_or(FetchError::NotLoggedIn)
 }
 
+/// Cline account login. No `Debug`, so it cannot be printed by accident.
+pub struct ClineAuth {
+    pub access_token: String,
+    pub account_id: String,
+}
+
+/// `~/.cline/data/settings/providers.json` → `providers.cline.settings.auth`. The stored
+/// token keeps its `workos:` prefix; the Cline API expects it as-is.
+pub fn cline_auth(home: &Path, now: i64) -> Result<ClineAuth, FetchError> {
+    let path = home.join(".cline").join("data").join("settings").join("providers.json");
+    let v = read_json(&path)?;
+    let auth = v.pointer("/providers/cline/settings/auth").ok_or(FetchError::NotLoggedIn)?;
+    let access_token = str_at(auth, &["accessToken"]).ok_or(FetchError::NotLoggedIn)?.to_string();
+    let account_id = str_at(auth, &["accountId"])
+        .or_else(|| str_at(auth, &["metadata", "userInfo", "clineUserId"]))
+        .ok_or(FetchError::NotLoggedIn)?
+        .to_string();
+    check_expiry(auth.get("expiresAt").and_then(Value::as_i64), now)?;
+    Ok(ClineAuth { access_token, account_id })
+}
+
+/// Devin CLI login. No `Debug`, so it cannot be printed by accident.
+pub struct DevinAuth {
+    pub api_key: String,
+    pub server_url: String,
+}
+
+pub const DEVIN_DEFAULT_SERVER: &str = "https://server.codeium.com";
+
+/// Where Devin CLI keeps `credentials.toml`: the platform config dir plus `devin`.
+fn devin_credential_paths(home: &Path, env: &impl Fn(&str) -> Option<String>) -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if cfg!(windows)
+        && let Some(appdata) = clean(env("APPDATA"))
+    {
+        dirs.push(std::path::PathBuf::from(appdata));
+    }
+    if let Some(xdg) = clean(env("XDG_CONFIG_HOME")) {
+        dirs.push(std::path::PathBuf::from(xdg));
+    }
+    dirs.push(home.join(".config"));
+    dirs.push(home.join("Library").join("Application Support"));
+    dirs.into_iter().map(|d| d.join("devin").join("credentials.toml")).collect()
+}
+
+/// `credentials.toml` → `windsurf_api_key`, and `api_server_url` when it is https.
+pub fn devin_auth(home: &Path, env: impl Fn(&str) -> Option<String>) -> Result<DevinAuth, FetchError> {
+    let text = devin_credential_paths(home, &env)
+        .iter()
+        .find_map(|p| std::fs::read_to_string(p).ok())
+        .ok_or(FetchError::NotLoggedIn)?;
+    let table: toml::Table = text.parse().map_err(|_| FetchError::Format)?;
+    let api_key = table
+        .get("windsurf_api_key")
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(FetchError::NotLoggedIn)?
+        .to_string();
+    // The key goes only to an https host; anything else falls back to the default server.
+    let server_url = table
+        .get("api_server_url")
+        .and_then(toml::Value::as_str)
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| s.starts_with("https://") && s.len() > "https://".len())
+        .unwrap_or(DEVIN_DEFAULT_SERVER)
+        .to_string();
+    Ok(DevinAuth { api_key, server_url })
+}
+
 /// Copilot CLI token order: COPILOT_GITHUB_TOKEN, GH_TOKEN, GITHUB_TOKEN, then `gh auth token`.
 pub fn copilot_token(
     env: impl Fn(&str) -> Option<String>,
@@ -164,6 +234,43 @@ mod tests {
         write(dir.path(), &[".local", "share", "kilo", "auth.json"],
             &format!(r#"{{"kilo":{{"type":"oauth","access":"tok-k","expires":{}}}}}"#, (NOW - 60) * 1000));
         assert_eq!(kilo_token(dir.path(), NOW).unwrap_err(), FetchError::TokenExpired);
+    }
+
+    #[test]
+    fn cline_auth_reads_providers_json_and_checks_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(cline_auth(dir.path(), NOW).err(), Some(FetchError::NotLoggedIn));
+        let rel = [".cline", "data", "settings", "providers.json"];
+        write(dir.path(), &rel, r#"{"providers":{"openrouter":{}}}"#);
+        assert_eq!(cline_auth(dir.path(), NOW).err(), Some(FetchError::NotLoggedIn));
+        let body = |exp: i64| {
+            format!(
+                r#"{{"providers":{{"cline":{{"settings":{{"auth":{{"accessToken":"workos:tok-cl","expiresAt":{exp},"metadata":{{"userInfo":{{"clineUserId":"usr-1"}}}}}}}}}}}}}}"#
+            )
+        };
+        write(dir.path(), &rel, &body((NOW + 60) * 1000));
+        let auth = cline_auth(dir.path(), NOW).ok().unwrap();
+        assert_eq!(auth.access_token, "workos:tok-cl");
+        assert_eq!(auth.account_id, "usr-1");
+        write(dir.path(), &rel, &body((NOW - 60) * 1000));
+        assert_eq!(cline_auth(dir.path(), NOW).err(), Some(FetchError::TokenExpired));
+    }
+
+    #[test]
+    fn devin_auth_reads_toml_and_rejects_non_https_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let no_env = |_: &str| None;
+        assert_eq!(devin_auth(dir.path(), no_env).err(), Some(FetchError::NotLoggedIn));
+        write(dir.path(), &[".config", "devin", "credentials.toml"],
+            "windsurf_api_key = \"key-d\"\napi_server_url = \"https://example.test/\"\n");
+        let auth = devin_auth(dir.path(), no_env).ok().unwrap();
+        assert_eq!(auth.api_key, "key-d");
+        assert_eq!(auth.server_url, "https://example.test");
+        write(dir.path(), &[".config", "devin", "credentials.toml"],
+            "windsurf_api_key = \"key-d\"\napi_server_url = \"http://evil.test\"\n");
+        assert_eq!(devin_auth(dir.path(), no_env).ok().unwrap().server_url, DEVIN_DEFAULT_SERVER);
+        write(dir.path(), &[".config", "devin", "credentials.toml"], "windsurf_api_key = \"\"\n");
+        assert_eq!(devin_auth(dir.path(), no_env).err(), Some(FetchError::NotLoggedIn));
     }
 
     #[test]

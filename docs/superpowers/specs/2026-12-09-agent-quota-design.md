@@ -33,7 +33,9 @@ own row into `Unknown`.
 | kilo | `GET https://api.kilo.ai/api/profile/balance` (`KILO_API_URL` overrides the host) | `~/.local/share/kilo/auth.json` → `kilo.access` (`kilo.expires`) | `balance` (USD), informational |
 | deepseek | `GET https://api.deepseek.com/user/balance` (official) | env `DEEPSEEK_API_KEY` | `balance_infos[0].total_balance` + `currency`, informational |
 | kiro | CLI probe: `kiro-cli chat --no-interactive /usage` | none (CLI uses its own login) | `Credits (0.59 of 50 covered in plan), 1.2%` and `resets on 2027-01-01` |
-| devin, opencode, cline | no quota API. Local counter only | none | runs today, rate-limit mark |
+| cline | `GET https://api.cline.bot/api/v1/users/{accountId}/balance` | `~/.cline/data/settings/providers.json` → `providers.cline.settings.auth.accessToken` (kept with its `workos:` prefix), `accountId`, `expiresAt` ms | `data.balance` in millionths of a USD, informational |
+| devin | `POST {api_server_url}/exa.seat_management_pb.SeatManagementService/GetUserStatus` (Connect JSON, body `{"metadata":{"apiKey":…,"ideName":"windsurf",…}}`) | `credentials.toml` in the config dir + `devin` (`%APPDATA%\devin` on Windows) → `windsurf_api_key`; `api_server_url` only when https, else `https://server.codeium.com` | `userStatus.planStatus`: `daily`/`weeklyQuotaRemainingPercent` (omitted when 0), `*QuotaResetAtUnix`, `overageBalanceMicros`; `planInfo.hideDaily`/`hideWeeklyQuota` hide a window. Overage left makes both windows soft |
+| opencode | no quota API. Local counter only | none | runs today, rate-limit mark |
 
 ## Architecture
 
@@ -220,7 +222,7 @@ No test performs network calls. `quota::refresh` returns local data under
 Research during planning changed these points from revision 1:
 
 - **devin**: the CLI has no non-interactive usage command. `devin -p "/usage"` could
-  be sent to the model and cost ACUs, so devin is local-counter only.
+  be sent to the model and cost ACUs, so devin is local-counter only. *(Superseded in revision 3.)*
 - **Balances are informational**: a zero balance shows yellow (`Low`) and never
   causes a skip. Kilo and DeepSeek can run free models with a zero balance.
   Insufficient-balance errors are caught by the rate-limit mark.
@@ -232,3 +234,11 @@ Research during planning changed these points from revision 1:
   `DEEPSEEK_API_KEY`, kilo host is `api.kilo.ai`.
 - **MCP**: `serve` prefetches at startup, and `list_backends` refreshes values
   older than 60 s.
+
+## Revision 3 changes
+
+- **devin**: `/usage` reads the seat-management `GetUserStatus` RPC, which answers
+  without a model call, so devin now shows daily/weekly windows and the extra-usage
+  balance (see the table).
+- **cline**: the account screen's credit balance comes from the Cline API with the
+  token Cline stores in `providers.json`; shown as an informational balance.
