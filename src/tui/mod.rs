@@ -27,6 +27,8 @@ use crate::config::AppConfig;
 use app::{App, RunEvent};
 
 const TICK: Duration = Duration::from_millis(120);
+/// Longest gap between two events that still counts as one burst.
+const BURST_GAP: Duration = Duration::from_millis(3);
 
 /// Optional IDE session context pre-attached via `agentmux attach <ide> [id]`.
 #[derive(Debug, Clone)]
@@ -66,10 +68,21 @@ pub async fn run(cfg: AppConfig, startup_attach: Option<StartupAttach>) -> Resul
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout))
         .context("Failed to initialize terminal backend")?;
 
-    let (term_tx, mut term_rx) = mpsc::unbounded_channel::<Event>();
+    // Send events in bursts: everything the terminal has queued at once goes
+    // together, so the app can tell a paste delivered as keystrokes (Windows
+    // console has no bracketed paste) from typing. The short wait joins a
+    // paste the terminal writes in chunks; keystrokes are far further apart.
+    let (term_tx, mut term_rx) = mpsc::unbounded_channel::<Vec<Event>>();
     std::thread::spawn(move || {
-        while let Ok(event) = crossterm::event::read() {
-            if term_tx.send(event).is_err() {
+        while let Ok(first) = crossterm::event::read() {
+            let mut burst = vec![first];
+            while matches!(crossterm::event::poll(BURST_GAP), Ok(true)) {
+                match crossterm::event::read() {
+                    Ok(event) => burst.push(event),
+                    Err(_) => break,
+                }
+            }
+            if term_tx.send(burst).is_err() {
                 break;
             }
         }
@@ -102,7 +115,7 @@ pub async fn run(cfg: AppConfig, startup_attach: Option<StartupAttach>) -> Resul
 async fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
-    term_rx: &mut mpsc::UnboundedReceiver<Event>,
+    term_rx: &mut mpsc::UnboundedReceiver<Vec<Event>>,
     run_rx: &mut mpsc::UnboundedReceiver<RunEvent>,
 ) -> Result<()> {
     let mut ticker = tokio::time::interval(TICK);
@@ -116,7 +129,7 @@ async fn event_loop(
         tokio::select! {
             maybe_event = term_rx.recv() => {
                 match maybe_event {
-                    Some(event) => app.handle_event(event),
+                    Some(events) => app.handle_event_burst(events),
                     None => return Ok(()),
                 }
             }

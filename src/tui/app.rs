@@ -1397,10 +1397,73 @@ impl App {
         }
     }
 
+    /// Handle every event the terminal had queued at the same moment.
+    ///
+    /// The Windows console never reports a bracketed paste: pasted text
+    /// arrives as one key press per character, so a Tab in it moves focus to
+    /// the next field and a newline starts a run. No one types several keys
+    /// within the same instant, so a burst made only of typable keys that
+    /// carries a Tab or a newline is a paste, and the focused text field
+    /// takes it whole.
+    pub fn handle_event_burst(&mut self, events: Vec<Event>) {
+        if let Some(text) = paste_text_from_key_burst(&events)
+            && self.accepts_paste()
+        {
+            self.handle_paste(&text);
+            return;
+        }
+        for event in events {
+            self.handle_event(event);
+        }
+    }
+
+    /// Whether `handle_paste` would put text into the focused field.
+    fn accepts_paste(&self) -> bool {
+        if self.theme_modal.is_some() || self.skill_modal.is_some() || self.diff_modal.is_some() {
+            return false;
+        }
+        if self.session_picker.is_some() {
+            return true;
+        }
+        match self.tab {
+            Tab::Roles => {
+                if let Some(draft) = self.role_draft.as_ref() {
+                    draft.focus == RoleField::SystemPrompt
+                        || draft.text_field(draft.focus).is_some()
+                } else {
+                    self.import_modal
+                        .as_ref()
+                        .is_some_and(|m| m.focus == ImportFocus::Path)
+                }
+            }
+            Tab::Run => matches!(
+                self.run_focus,
+                RunFocus::Field(
+                    FieldId::Prompt
+                        | FieldId::Chain
+                        | FieldId::Model
+                        | FieldId::Cwd
+                        | FieldId::Files
+                        | FieldId::Session
+                )
+            ),
+            _ => false,
+        }
+    }
+
     pub fn handle_paste(&mut self, text: &str) {
         if text.is_empty() {
             return;
         }
+        // Text widgets count one column per char and the renderer drops
+        // control chars, so a raw Tab would hide text and shift the cursor.
+        let expanded;
+        let text = if text.contains('\t') {
+            expanded = text.replace('\t', "    ");
+            expanded.as_str()
+        } else {
+            text
+        };
         if let Some(picker) = self.session_picker.as_mut() {
             picker.search.insert_str(text);
             picker.rebuild_filtered();
@@ -4611,6 +4674,73 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
+    /// Key events as the Windows console delivers pasted text.
+    fn keystroke_paste(text: &str) -> Vec<Event> {
+        text.chars()
+            .map(|c| {
+                let code = match c {
+                    '\t' => KeyCode::Tab,
+                    '\n' => KeyCode::Enter,
+                    c => KeyCode::Char(c),
+                };
+                Event::Key(key(code))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn keystroke_paste_with_tabs_and_newlines_stays_in_prompt() {
+        let mut app = test_app();
+        app.tab = Tab::Run;
+        app.run_focus = RunFocus::Field(FieldId::Prompt);
+        let chain_before = app.chain.value();
+        let model_before = app.model.value();
+
+        app.handle_event_burst(keystroke_paste(
+            "Sağlayıcı / model\tMesaj\nopencode / big-pickle\t112\nevren / glm-5.3\t21",
+        ));
+
+        assert_eq!(app.run_focus, RunFocus::Field(FieldId::Prompt));
+        assert!(app.active.is_none(), "a pasted newline must not start a run");
+        assert_eq!(
+            app.prompt.text(),
+            "Sağlayıcı / model    Mesaj\nopencode / big-pickle    112\nevren / glm-5.3    21"
+        );
+        assert_eq!(app.chain.value(), chain_before);
+        assert_eq!(app.model.value(), model_before);
+    }
+
+    #[test]
+    fn single_keys_and_mixed_bursts_still_act_as_keys() {
+        let mut app = test_app();
+        app.tab = Tab::Run;
+        app.run_focus = RunFocus::Field(FieldId::Prompt);
+
+        // A lone Tab is typing: it moves focus.
+        app.handle_event_burst(vec![Event::Key(key(KeyCode::Tab))]);
+        assert_ne!(app.run_focus, RunFocus::Field(FieldId::Prompt));
+
+        // A burst with a non-typable key is replayed key by key.
+        app.run_focus = RunFocus::Field(FieldId::Prompt);
+        app.handle_event_burst(vec![
+            Event::Key(key(KeyCode::Char('a'))),
+            Event::Key(key(KeyCode::Left)),
+            Event::Key(key(KeyCode::Tab)),
+        ]);
+        assert_eq!(app.prompt.text(), "a");
+        assert_ne!(app.run_focus, RunFocus::Field(FieldId::Prompt));
+    }
+
+    #[test]
+    fn keystroke_paste_is_not_taken_by_a_selector() {
+        let mut app = test_app();
+        app.tab = Tab::Run;
+        app.run_focus = RunFocus::Field(FieldId::Backend);
+        app.handle_event_burst(keystroke_paste("x\ty"));
+        // Replayed as keys: the Tab moved focus off the selector.
+        assert_ne!(app.run_focus, RunFocus::Field(FieldId::Backend));
+    }
+
     #[test]
     fn arrows_navigate_fields_and_only_left_right_change_selectors() {
         let mut app = test_app();
@@ -5398,6 +5528,36 @@ fn append_attached_file(input: &mut TextInput, path: &str) -> bool {
 }
 
 /// Detect whether pasted text consists exclusively of existing local file paths (drag-and-drop).
+/// The text a burst of queued key events spells, when the burst looks like a
+/// paste the terminal delivered as keystrokes: at least two typable keys
+/// (chars, Tab, Enter), nothing else pressed, and a Tab or newline among them.
+/// Key releases are ignored. Any other event in the burst means no paste.
+fn paste_text_from_key_burst(events: &[Event]) -> Option<String> {
+    let mut text = String::new();
+    let mut keys = 0usize;
+    for event in events {
+        let Event::Key(key) = event else {
+            return None;
+        };
+        if key.kind == KeyEventKind::Release {
+            continue;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        // AltGr arrives as CONTROL | ALT with a printable char.
+        let plain = (!ctrl && !alt) || (ctrl && alt);
+        match key.code {
+            KeyCode::Char(c) if plain && !c.is_control() => text.push(c),
+            KeyCode::Char('\r' | '\n') if !ctrl && !alt => text.push('\n'),
+            KeyCode::Tab if !ctrl && !alt => text.push('\t'),
+            KeyCode::Enter if !ctrl && !alt => text.push('\n'),
+            _ => return None,
+        }
+        keys += 1;
+    }
+    (keys >= 2 && text.contains(['\t', '\n'])).then_some(text)
+}
+
 fn extract_dropped_file_paths(text: &str, cwd: &Path) -> Vec<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
