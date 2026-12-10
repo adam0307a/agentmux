@@ -215,10 +215,11 @@ Even without `agentmux.toml`, MCP `run_agent` works out of the box when your IDE
 MIT
 ## Star History
 
-<a href="https://star-history.com/#adam0307a/agentmux&Date">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=adam0307a/agentmux&type=Date&theme=dark" />
-    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=adam0307a/agentmux&type=Date" />
-    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=adam0307a/agentmux&type=Date" />
-  </picture>
+
+<a href="https://www.star-history.com/?type=date&repos=adam0307a%2Fagentmux">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=adam0307a/agentmux&type=date&theme=dark&legend=top-left" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=adam0307a/agentmux&type=date&legend=top-left" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=adam0307a/agentmux&type=date&legend=top-left" />
+ </picture>
 </a>
