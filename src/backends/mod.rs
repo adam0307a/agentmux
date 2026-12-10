@@ -1,8 +1,11 @@
 pub mod claude;
 pub mod cline;
 pub mod codex;
+pub mod copilot;
 pub mod deepseek;
+pub mod devin;
 pub mod gemini;
+pub mod kiro;
 pub mod opencode;
 
 use std::fmt;
@@ -15,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 
 use crate::process::ProcessEvent;
-use crate::resolver::{ResolutionKind, resolve_cli};
+use crate::resolver::{ResolutionKind, ResolvedCommand, resolve_cli};
 use crate::worktree::{self, WorktreeDiff};
 
 /// Supported external coding CLI backends.
@@ -29,6 +32,9 @@ pub enum BackendKind {
     Codex,
     Cline,
     Deepseek,
+    Copilot,
+    Devin,
+    Kiro,
 }
 
 impl BackendKind {
@@ -42,6 +48,9 @@ impl BackendKind {
             BackendKind::Codex,
             BackendKind::Cline,
             BackendKind::Deepseek,
+            BackendKind::Copilot,
+            BackendKind::Devin,
+            BackendKind::Kiro,
         ]
     }
 
@@ -55,6 +64,10 @@ impl BackendKind {
             BackendKind::Codex => &["codex"],
             BackendKind::Cline => &["cline"],
             BackendKind::Deepseek => &["dsh", "deepseek-harness"],
+            BackendKind::Copilot => &["copilot"],
+            BackendKind::Devin => &["devin"],
+            // Only the CLI: plain `kiro` is the IDE launcher, which cannot run headless.
+            BackendKind::Kiro => &["kiro-cli"],
         }
     }
 
@@ -68,6 +81,9 @@ impl BackendKind {
             BackendKind::Codex => "codex",
             BackendKind::Cline => "cline",
             BackendKind::Deepseek => "deepseek",
+            BackendKind::Copilot => "copilot",
+            BackendKind::Devin => "devin",
+            BackendKind::Kiro => "kiro",
         }
     }
 }
@@ -90,6 +106,9 @@ impl FromStr for BackendKind {
             "codex" => Ok(BackendKind::Codex),
             "cline" | "cline-cli" => Ok(BackendKind::Cline),
             "deepseek" | "dsh" | "deepseek-harness" => Ok(BackendKind::Deepseek),
+            "copilot" | "copilot-cli" | "github-copilot" => Ok(BackendKind::Copilot),
+            "devin" | "devin-cli" => Ok(BackendKind::Devin),
+            "kiro" | "kiro-cli" => Ok(BackendKind::Kiro),
             other => Err(format!("Unsupported backend '{other}'")),
         }
     }
@@ -135,6 +154,10 @@ pub struct RunRequest {
     pub fallback: Vec<BackendKind>,
     /// Run inside a detached temporary `git worktree` and extract a unified diff without touching `cwd`.
     pub worktree: bool,
+    /// Shell command run inside the worktree after a successful worker run (e.g. `cargo test`).
+    /// A failing check turns the run into `verify_failed`. Only used with `worktree`; it gets
+    /// its own `timeout_sec` budget, so a run can take up to twice the timeout in total.
+    pub verify: Option<String>,
     /// Optional live output sink (used by the TUI).
     pub events: Option<mpsc::UnboundedSender<ProcessEvent>>,
     /// Optional cancellation channel (used by the TUI).
@@ -176,6 +199,8 @@ pub struct BackendInfo {
     pub prefix_args: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolution_kind: Option<ResolutionKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota: Option<crate::quota::QuotaStatus>,
 }
 
 /// Return true when `path` ends with a common raster image extension.
@@ -233,13 +258,55 @@ pub fn excerpt_stderr(stderr: &str) -> Option<String> {
     }
 }
 
+/// Resolve a backend from `PATH`, then from the file named by `env_var`, then from per-user
+/// install locations that installers do not always add to `PATH`. Each entry of `install_paths`
+/// is a path relative to `%LOCALAPPDATA%` (Windows) and to the home directory; the first
+/// existing file wins.
+pub fn resolve_cli_or_install_dir(
+    backend: BackendKind,
+    env_var: &str,
+    install_paths: &[&[&str]],
+) -> Option<ResolvedCommand> {
+    if let Some(cmd) = resolve_cli(backend.binary_candidates()) {
+        return Some(cmd);
+    }
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        roots.push(PathBuf::from(local));
+    }
+    if let Some(home) = crate::config::home_dir() {
+        roots.push(home);
+    }
+
+    let mut candidates: Vec<PathBuf> = std::env::var_os(env_var).map(PathBuf::from).into_iter().collect();
+    for root in &roots {
+        for parts in install_paths {
+            candidates.push(parts.iter().fold(root.clone(), |acc, part| acc.join(part)));
+        }
+    }
+
+    candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .map(|program| ResolvedCommand {
+            program,
+            prefix_args: Vec::new(),
+            resolution_kind: ResolutionKind::DirectBinary,
+        })
+}
+
 /// Probe `PATH` (and known Desktop install locations) for all supported external CLI backends.
 pub fn detect_all_backends() -> Vec<BackendInfo> {
+    let now = crate::quota::now_unix();
     BackendKind::all()
         .iter()
         .map(|&backend| {
             let resolved = match backend {
                 BackendKind::Deepseek => deepseek::resolve_deepseek_cli(),
+                BackendKind::Devin => devin::resolve_devin_cli(),
+                BackendKind::Kiro => kiro::resolve_kiro_cli(),
                 _ => resolve_cli(backend.binary_candidates()),
             };
             match resolved {
@@ -249,6 +316,7 @@ pub fn detect_all_backends() -> Vec<BackendInfo> {
                     program: Some(cmd.program.to_string_lossy().into_owned()),
                     prefix_args: cmd.prefix_args,
                     resolution_kind: Some(cmd.resolution_kind),
+                    quota: crate::quota::STORE.current(backend, now),
                 },
                 None => BackendInfo {
                     backend,
@@ -256,6 +324,7 @@ pub fn detect_all_backends() -> Vec<BackendInfo> {
                     program: None,
                     prefix_args: Vec::new(),
                     resolution_kind: None,
+                    quota: crate::quota::STORE.current(backend, now),
                 },
             }
         })
@@ -266,6 +335,8 @@ pub fn detect_all_backends() -> Vec<BackendInfo> {
 pub fn is_backend_available(backend: BackendKind) -> bool {
     match backend {
         BackendKind::Deepseek => deepseek::resolve_deepseek_cli().is_some(),
+        BackendKind::Devin => devin::resolve_devin_cli().is_some(),
+        BackendKind::Kiro => kiro::resolve_kiro_cli().is_some(),
         _ => resolve_cli(backend.binary_candidates()).is_some(),
     }
 }
@@ -302,10 +373,24 @@ pub async fn execute_backend(mut req: RunRequest) -> Result<RunResult> {
     let primary = req.backend;
     let chain = build_fallback_chain(primary, &req.fallback);
     let mut attempted = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
     let mut last_result: Option<RunResult> = None;
     let mut last_err: Option<anyhow::Error> = None;
 
     for (idx, &candidate) in chain.iter().enumerate() {
+        let now = crate::quota::now_unix();
+        if let Some(hint) = crate::quota::STORE
+            .current(candidate, now)
+            .and_then(|s| crate::quota::exhausted_hint(&s, now))
+        {
+            if let Some(tx) = &req.events {
+                let _ = tx.send(ProcessEvent::Stderr(format!(
+                    "[quota] {candidate} exhausted ({hint}) — skipping\n"
+                )));
+            }
+            skipped.push(format!("{candidate} ({hint})"));
+            continue;
+        }
         if idx > 0 {
             if req.cancel.as_ref().is_some_and(|c| *c.borrow()) {
                 break;
@@ -313,8 +398,9 @@ pub async fn execute_backend(mut req: RunRequest) -> Result<RunResult> {
             if !is_backend_available(candidate) {
                 continue;
             }
-            if let Some(tx) = &req.events {
-                let prev = attempted.last().copied().unwrap_or(primary);
+            if let Some(tx) = &req.events
+                && let Some(prev) = attempted.last()
+            {
                 let _ = tx.send(ProcessEvent::Stderr(format!(
                     "[fallback] {prev} failed — retrying with {candidate} (auto default model)\n"
                 )));
@@ -330,7 +416,11 @@ pub async fn execute_backend(mut req: RunRequest) -> Result<RunResult> {
             attempt_req.session_id = None;
         }
 
-        match execute_single_backend(attempt_req).await {
+        let outcome = execute_single_backend(attempt_req).await;
+        let cancelled_run = req.cancel.as_ref().is_some_and(|c| *c.borrow());
+        let failure = if cancelled_run { None } else { run_failure_text(&outcome) };
+        crate::quota::after_run(candidate, failure.as_deref());
+        match outcome {
             Ok(res) if res.status == "success" => {
                 last_result = Some(res);
                 last_err = None;
@@ -354,24 +444,62 @@ pub async fn execute_backend(mut req: RunRequest) -> Result<RunResult> {
             }
             return Err(err);
         }
-        (None, None) => unreachable!("fallback chain always contains primary backend"),
+        (None, None) => {
+            if let Some(ref wt) = wt_handle {
+                let _ = worktree::remove_worktree(&wt.repo_root, &wt.worktree_dir);
+            }
+            return Err(anyhow::anyhow!(no_candidate_message(&skipped)));
+        }
     };
 
-    if attempted.len() > 1 {
+    if attempted.len() > 1 || !skipped.is_empty() {
         final_result.attempted_backends = attempted;
         if final_result.backend != primary {
             final_result.fallback_from = Some(primary);
         }
     }
 
-    if let Some(ref wt) = wt_handle {
+    let cancelled = req.cancel.as_ref().is_some_and(|c| *c.borrow());
+    if let Some(ref wt) = wt_handle
+        && cancelled
+    {
+        // A cancelled run's half-finished edits are never returned; drop the worktree.
+        let _ = worktree::remove_worktree(&wt.repo_root, &wt.worktree_dir);
+    } else if let Some(ref wt) = wt_handle {
         match worktree::collect_worktree_diff(wt) {
-            Ok(Some(diff)) => {
+            Ok(Some(mut diff)) => {
                 if let Some(tx) = &req.events {
                     let _ = tx.send(ProcessEvent::Stdout(format!(
                         "[worktree] diff ready: {} file(s) (+{} -{}) — press F6 to review & apply\n",
                         diff.files_changed, diff.insertions, diff.deletions
                     )));
+                }
+                if let Some(command) = req.verify.as_deref()
+                    && final_result.status == "success"
+                {
+                    if let Some(tx) = &req.events {
+                        let _ = tx.send(ProcessEvent::Stdout(format!(
+                            "[verify] running `{command}` in worktree\n"
+                        )));
+                    }
+                    let verdict = worktree::run_verify(
+                        &wt.effective_cwd(),
+                        command,
+                        req.timeout_sec,
+                        req.cancel.clone(),
+                    )
+                    .await;
+                    if let Some(tx) = &req.events {
+                        let _ = tx.send(ProcessEvent::Stdout(format!(
+                            "[verify] {} ({} ms)\n",
+                            if verdict.passed { "passed" } else { "FAILED" },
+                            verdict.elapsed_ms
+                        )));
+                    }
+                    if !verdict.passed {
+                        final_result.status = "verify_failed".to_string();
+                    }
+                    diff.verify = Some(verdict);
                 }
                 final_result.worktree = Some(diff);
             }
@@ -391,6 +519,28 @@ pub async fn execute_backend(mut req: RunRequest) -> Result<RunResult> {
     Ok(final_result)
 }
 
+/// Text to scan for rate-limit markers: the tail of stderr (or the error text) of a failed
+/// run. Model output is never scanned, and timeouts/cancellations say nothing about quota.
+fn run_failure_text(outcome: &Result<RunResult>) -> Option<String> {
+    match outcome {
+        Ok(res) if matches!(res.status.as_str(), "success" | "timeout" | "cancelled") => None,
+        Ok(res) => {
+            let stderr = res.stderr_excerpt.as_deref().unwrap_or("");
+            let lines: Vec<&str> = stderr.lines().collect();
+            Some(lines[lines.len().saturating_sub(20)..].join("\n"))
+        }
+        Err(err) => Some(format!("{err:#}")),
+    }
+}
+
+fn no_candidate_message(skipped: &[String]) -> String {
+    if skipped.is_empty() {
+        "no backend in the chain could be run".to_string()
+    } else {
+        format!("every backend in the chain is out of quota: {}", skipped.join(", "))
+    }
+}
+
 async fn execute_single_backend(req: RunRequest) -> Result<RunResult> {
     match req.backend {
         BackendKind::Opencode | BackendKind::Kilo => opencode::run(req).await,
@@ -399,6 +549,9 @@ async fn execute_single_backend(req: RunRequest) -> Result<RunResult> {
         BackendKind::Codex => codex::run(req).await,
         BackendKind::Cline => cline::run(req).await,
         BackendKind::Deepseek => deepseek::run(req).await,
+        BackendKind::Copilot => copilot::run(req).await,
+        BackendKind::Devin => devin::run(req).await,
+        BackendKind::Kiro => kiro::run(req).await,
     }
 }
 
@@ -426,6 +579,101 @@ mod tests {
                 BackendKind::Cline,
                 BackendKind::Deepseek,
             ]
+        );
+    }
+
+    fn result_with(status: &str, stderr: Option<&str>) -> RunResult {
+        RunResult {
+            status: status.to_string(),
+            backend: BackendKind::Claude,
+            agent: None,
+            model: None,
+            result: String::new(),
+            session_id: None,
+            exit_code: None,
+            execution_time_ms: 0,
+            stderr_excerpt: stderr.map(String::from),
+            fallback_from: None,
+            attempted_backends: Vec::new(),
+            worktree: None,
+        }
+    }
+
+    #[test]
+    fn failure_text_only_for_failed_runs() {
+        assert_eq!(run_failure_text(&Ok(result_with("success", Some("429")))), None);
+        let text = run_failure_text(&Ok(result_with("error", Some("429 Too Many Requests")))).unwrap();
+        assert!(crate::quota::looks_rate_limited(&text));
+        let err: Result<RunResult> = Err(anyhow::anyhow!("rate limit hit"));
+        assert!(crate::quota::looks_rate_limited(&run_failure_text(&err).unwrap()));
+    }
+
+    #[test]
+    fn timeout_and_model_output_are_never_scanned() {
+        let mut timeout = result_with("timeout", Some("rate limit"));
+        timeout.result = "partial output: rate limit".to_string();
+        assert_eq!(run_failure_text(&Ok(timeout)), None);
+        assert_eq!(run_failure_text(&Ok(result_with("cancelled", Some("429")))), None);
+
+        let mut error = result_with("error", Some("tool crashed"));
+        error.result = "the API returned HTTP 429".to_string();
+        let text = run_failure_text(&Ok(error)).unwrap();
+        assert!(!crate::quota::looks_rate_limited(&text));
+    }
+
+    #[test]
+    fn only_last_20_stderr_lines_are_scanned() {
+        let mut stderr = String::from("429 Too Many Requests\n");
+        for i in 0..20 {
+            stderr.push_str(&format!("line {i}\n"));
+        }
+        let text = run_failure_text(&Ok(result_with("error", Some(&stderr)))).unwrap();
+        assert!(!crate::quota::looks_rate_limited(&text));
+    }
+
+    #[tokio::test]
+    async fn exhausted_primary_is_skipped_without_spawning() {
+        // Kiro is touched by no other test, so the global store mark cannot leak elsewhere.
+        let kind = BackendKind::Kiro;
+        crate::quota::STORE.mark_exhausted(kind, None, crate::quota::now_unix());
+        let (tx, mut rx) = mpsc::unbounded_channel::<ProcessEvent>();
+        let req = RunRequest {
+            backend: kind,
+            agent_name: None,
+            system_prompt: None,
+            prompt: "hi".to_string(),
+            cwd: PathBuf::from("."),
+            model: None,
+            cli_agent: None,
+            variant: None,
+            permission: PermissionMode::ReadOnly,
+            files: Vec::new(),
+            session_id: None,
+            timeout_sec: 5,
+            isolate_state: false,
+            fallback: Vec::new(),
+            worktree: false,
+            verify: None,
+            events: Some(tx),
+            cancel: None,
+        };
+        let err = execute_backend(req).await.unwrap_err().to_string();
+        assert!(err.contains("out of quota"), "{err}");
+        let mut saw_skip = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let ProcessEvent::Stderr(line) = ev {
+                saw_skip |= line.contains("[quota]") && line.contains("skipping");
+            }
+        }
+        assert!(saw_skip);
+    }
+
+    #[test]
+    fn no_candidate_message_lists_skipped_backends() {
+        assert_eq!(no_candidate_message(&[]), "no backend in the chain could be run");
+        assert_eq!(
+            no_candidate_message(&["claude (resets in 2h14m)".into(), "codex (resets in 41m)".into()]),
+            "every backend in the chain is out of quota: claude (resets in 2h14m), codex (resets in 41m)"
         );
     }
 }

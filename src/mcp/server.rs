@@ -5,12 +5,16 @@ use anyhow::Result;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
+use super::jobs::JOBS;
 use crate::backends::{
     BackendKind, PermissionMode, RunRequest, detect_all_backends, execute_backend,
 };
 use crate::config::{AppConfig, PipelineStepConfig};
+use crate::parallel::{
+    DEFAULT_MAX_CONCURRENCY, MAX_PARALLEL_TASKS, ParallelRequest, ParallelTask, execute_parallel,
+};
 use crate::pipeline::{PipelineRequest, execute_pipeline, parse_chain_spec, parse_step_spec};
 
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -44,6 +48,10 @@ pub struct RunAgentArgs {
     pub fallback: Vec<BackendKind>,
     #[serde(default)]
     pub worktree: bool,
+    /// Shell command run inside the worktree after the worker finishes; requires `worktree`.
+    /// An empty string disables `[defaults] verify` for this run.
+    #[serde(default)]
+    pub verify: Option<String>,
 }
 
 /// Resolve an MCP/CLI invocation against `AppConfig` and validate `cwd`.
@@ -91,6 +99,16 @@ pub fn resolve_run_request(
         }
     };
 
+    let verify = if args.worktree {
+        args.verify
+            .or_else(|| cfg.defaults.verify.clone())
+            .filter(|cmd| !cmd.trim().is_empty())
+    } else if args.verify.as_deref().is_some_and(|cmd| !cmd.trim().is_empty()) {
+        return Err("Parameter 'verify' requires 'worktree: true'.".to_string());
+    } else {
+        None
+    };
+
     let system_prompt = match role {
         Some(r) => cfg
             .resolve_role_prompt(r)
@@ -135,6 +153,7 @@ pub fn resolve_run_request(
             cfg.defaults.fallback.clone()
         },
         worktree: args.worktree,
+        verify,
         events: None,
         cancel: None,
     })
@@ -143,6 +162,15 @@ pub fn resolve_run_request(
 /// Run the newline-delimited JSON-RPC 2.0 MCP server over stdio.
 pub async fn serve_stdio(cfg: AppConfig) -> Result<()> {
     let cfg = Arc::new(cfg);
+    crate::quota::enable_background_refresh();
+    tokio::spawn(async {
+        let ready: Vec<BackendKind> = detect_all_backends()
+            .into_iter()
+            .filter(|b| b.available)
+            .map(|b| b.backend)
+            .collect();
+        crate::quota::refresh_many(&ready).await;
+    });
     let stdin = tokio::io::stdin();
     let mut lines = BufReader::new(stdin).lines();
 
@@ -253,7 +281,7 @@ fn handle_tools_list() -> Value {
         "tools": [
             {
                 "name": "list_backends",
-                "description": "Detect installed external coding CLI backends (opencode, kilo, gemini, claude, codex, cline, deepseek) and show how Windows shims/binaries are resolved.",
+                "description": "Detect installed external coding CLI backends (opencode, kilo, gemini, claude, codex, cline, deepseek, copilot, devin, kiro) and show how Windows shims/binaries are resolved. Each entry has a `quota` object; avoid backends whose quota.level is \"exhausted\".",
                 "inputSchema": {
                     "type": "object",
                     "properties": {}
@@ -269,17 +297,21 @@ fn handle_tools_list() -> Value {
             },
             {
                 "name": "run_agent",
-                "description": "Delegate a task to an external coding CLI subagent (opencode, kilo, gemini, claude, codex, cline, or deepseek) via a configured role (`agent`) and/or explicit `backend`. Supports multi-turn continuation via `session_id`.",
+                "description": "Delegate a task to an external coding CLI subagent (opencode, kilo, gemini, claude, codex, cline, deepseek, copilot, devin, or kiro) via a configured role (`agent`) and/or explicit `backend`. Supports multi-turn continuation via `session_id`.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "background": {
+                            "type": "boolean",
+                            "description": "Return a job_id immediately and run in the background; poll with job_status / job_result. Use for anything that may take more than ~1 minute."
+                        },
                         "agent": {
                             "type": "string",
                             "description": "Configured role name from list_agents (optional if backend is provided)."
                         },
                         "backend": {
                             "type": "string",
-                            "enum": ["opencode", "kilo", "gemini", "claude", "codex", "cline", "deepseek"],
+                            "enum": ["opencode", "kilo", "gemini", "claude", "codex", "cline", "deepseek", "copilot", "devin", "kiro"],
                             "description": "External CLI backend to run (required if agent is omitted, or overrides the role's backend)."
                         },
                         "prompt": {
@@ -318,8 +350,8 @@ fn handle_tools_list() -> Value {
                         },
                         "timeout_sec": {
                             "type": "integer",
-                            "minimum": 5,
-                            "description": "Optional execution timeout in seconds."
+                            "minimum": 0,
+                            "description": "Optional execution timeout in seconds (0 = no timeout, default)."
                         },
                         "isolate_state": {
                             "type": "boolean",
@@ -329,13 +361,17 @@ fn handle_tools_list() -> Value {
                             "type": "array",
                             "items": {
                                 "type": "string",
-                                "enum": ["opencode", "kilo", "gemini", "claude", "codex", "cline", "deepseek"]
+                                "enum": ["opencode", "kilo", "gemini", "claude", "codex", "cline", "deepseek", "copilot", "devin", "kiro"]
                             },
                             "description": "Optional ordered fallback backends tried automatically if the primary backend fails or hits rate limits."
                         },
                         "worktree": {
                             "type": "boolean",
                             "description": "Run the subagent inside a detached temporary git worktree and return the extracted unified diff without modifying the working tree."
+                        },
+                        "verify": {
+                            "type": "string",
+                            "description": "Shell command (e.g. \"cargo test\") run inside the worktree after the worker finishes, only when it produced a diff. Result is returned in worktree.verify; a failing check sets status to \"verify_failed\". Requires worktree: true. Defaults to [defaults] verify; pass \"\" to skip it. The worktree is a fresh checkout: include dependency install steps if needed."
                         }
                     },
                     "required": ["prompt", "cwd"]
@@ -355,6 +391,10 @@ fn handle_tools_list() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "background": {
+                            "type": "boolean",
+                            "description": "Return a job_id immediately and run in the background; poll with job_status / job_result. Use for anything that may take more than ~1 minute."
+                        },
                         "pipeline": {
                             "type": "string",
                             "description": "Named pipeline from list_pipelines (optional if `steps` is provided)."
@@ -376,7 +416,7 @@ fn handle_tools_list() -> Value {
                                             "agent": { "type": "string" },
                                             "backend": {
                                                 "type": "string",
-                                                "enum": ["opencode", "kilo", "gemini", "claude", "codex", "cline", "deepseek"]
+                                                "enum": ["opencode", "kilo", "gemini", "claude", "codex", "cline", "deepseek", "copilot", "devin", "kiro"]
                                             },
                                             "model": { "type": "string" },
                                             "permission": {
@@ -387,7 +427,8 @@ fn handle_tools_list() -> Value {
                                                 "type": "string",
                                                 "description": "Optional template with {{input}}, {{prev}}, {{prev_diff}}, {{step.N}}, {{steps.<name>}}."
                                             },
-                                            "worktree": { "type": "boolean" }
+                                            "worktree": { "type": "boolean" },
+                                            "verify": { "type": "string" }
                                         }
                                     }
                                 }
@@ -413,9 +454,77 @@ fn handle_tools_list() -> Value {
                         "worktree": {
                             "type": "boolean",
                             "description": "Run steps inside isolated git worktrees by default."
+                        },
+                        "verify": {
+                            "type": "string",
+                            "description": "Default shell command run inside every worktree step that produced a diff (a step object's own `verify` wins). A failing check marks the step \"verify_failed\"."
                         }
                     },
                     "required": ["prompt", "cwd"]
+                }
+            },
+            {
+                "name": "run_parallel",
+                "description": "Run several independent subagent tasks at the same time and return all results in task order. Use for second opinions from several model families (same prompt, `backends` list) or for independent edits in separate worktrees (`tasks`). Top-level prompt/cwd/permission/files/timeout_sec/fallback/worktree/verify are inherited by tasks that omit them (a task that sets worktree: false while a shared verify is set is rejected, since verify needs a worktree).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "background": {
+                            "type": "boolean",
+                            "description": "Return a job_id immediately and run in the background; poll with job_status / job_result. Use for anything that may take more than ~1 minute."
+                        },
+                        "tasks": {
+                            "type": "array",
+                            "description": "Task objects with the same fields as run_agent (agent, backend, prompt, model, permission, worktree, verify, ...) plus an optional `label`.",
+                            "items": { "type": "object" }
+                        },
+                        "backends": {
+                            "type": "array",
+                            "items": { "type": "string", "enum": ["opencode", "kilo", "gemini", "claude", "codex", "cline", "deepseek", "copilot", "devin", "kiro"] },
+                            "description": "Shorthand: one task per backend, all using the top-level prompt."
+                        },
+                        "prompt": { "type": "string", "description": "Shared prompt for tasks that omit their own." },
+                        "cwd": { "type": "string", "description": "Shared absolute working directory for tasks that omit their own." },
+                        "permission": { "type": "string", "enum": ["read-only", "safe-edit", "yolo"] },
+                        "files": { "type": "array", "items": { "type": "string" } },
+                        "timeout_sec": { "type": "integer", "minimum": 0 },
+                        "worktree": { "type": "boolean", "description": "Run each task in its own isolated worktree (recommended for parallel edits)." },
+                        "verify": { "type": "string", "description": "Shell command run inside each task's worktree after it finishes (requires worktree)." },
+                        "max_concurrency": { "type": "integer", "minimum": 1, "description": "How many tasks run at once (default 4, max 16)." }
+                    }
+                }
+            },
+            {
+                "name": "job_status",
+                "description": "Status of a background job (running / completed / failed / cancelled), or of all jobs when job_id is omitted. Jobs live in memory only while this MCP server runs.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "job_id": { "type": "string" }
+                    }
+                }
+            },
+            {
+                "name": "job_result",
+                "description": "Wait up to wait_sec (default 0, max 300) for a background job, then return its status and, once finished, the full result of the original run tool.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "job_id": { "type": "string" },
+                        "wait_sec": { "type": "integer", "minimum": 0 }
+                    },
+                    "required": ["job_id"]
+                }
+            },
+            {
+                "name": "cancel_job",
+                "description": "Cancel a running background job: its CLI processes are terminated and the temporary worktrees of cancelled runs are removed (no diff is returned for them).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "job_id": { "type": "string" }
+                    },
+                    "required": ["job_id"]
                 }
             }
         ]
@@ -428,6 +537,13 @@ async fn handle_tools_call(cfg: &AppConfig, params: &Value) -> Value {
 
     match name {
         "list_backends" => {
+            let now = crate::quota::now_unix();
+            let due: Vec<BackendKind> = detect_all_backends()
+                .into_iter()
+                .filter(|b| b.available && crate::quota::STORE.needs_refresh(b.backend, now, 60))
+                .map(|b| b.backend)
+                .collect();
+            crate::quota::refresh_many(&due).await;
             let backends = detect_all_backends();
             let payload = json!({ "backends": backends });
             let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
@@ -463,32 +579,19 @@ async fn handle_tools_call(cfg: &AppConfig, params: &Value) -> Value {
                 "isError": false
             })
         }
-        "run_agent" => {
-            let parsed_args: RunAgentArgs = match serde_json::from_value(raw_args) {
-                Ok(a) => a,
-                Err(e) => return tool_error(format!("Invalid arguments for run_agent: {e}")),
-            };
-            let run_req = match resolve_run_request(cfg, parsed_args) {
-                Ok(r) => r,
+        "run_agent" | "run_chain" | "run_parallel" => {
+            let background = raw_args
+                .get("background")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let prepared = match prepare_run(cfg, name, raw_args) {
+                Ok(p) => p,
                 Err(msg) => return tool_error(msg),
             };
-
-            match execute_backend(run_req).await {
-                Ok(res) => {
-                    let is_err = res.status != "success";
-                    let structured = serde_json::to_value(&res).unwrap_or_else(|_| json!({}));
-                    let text = serde_json::to_string_pretty(&structured).unwrap_or_default();
-                    let mut response = json!({
-                        "content": [{ "type": "text", "text": text }],
-                        "structuredContent": structured,
-                        "isError": is_err
-                    });
-                    if let Some(sid) = res.session_id {
-                        response["_meta"] = json!({ "session_id": sid });
-                    }
-                    response
-                }
-                Err(e) => tool_error(format!("Execution failed: {e}")),
+            if background {
+                start_background_job(cfg, name, prepared)
+            } else {
+                execute_prepared(cfg, prepared).await
             }
         }
         "list_pipelines" => {
@@ -515,7 +618,36 @@ async fn handle_tools_call(cfg: &AppConfig, params: &Value) -> Value {
                 "isError": false
             })
         }
-        "run_chain" => handle_run_chain(cfg, raw_args).await,
+        "job_status" => {
+            let job_id = raw_args.get("job_id").and_then(Value::as_str);
+            match JOBS.status(job_id) {
+                Ok(payload) => tool_ok(payload),
+                Err(msg) => tool_error(msg),
+            }
+        }
+        "job_result" => {
+            let Some(job_id) = raw_args.get("job_id").and_then(Value::as_str) else {
+                return tool_error("Parameter 'job_id' is required.".to_string());
+            };
+            let wait_sec = raw_args.get("wait_sec").and_then(Value::as_u64).unwrap_or(0);
+            match JOBS.result(job_id, wait_sec).await {
+                Ok((snapshot, Some(mut response))) => {
+                    response["_meta"]["job"] = snapshot;
+                    response
+                }
+                Ok((snapshot, None)) => tool_ok(snapshot),
+                Err(msg) => tool_error(msg),
+            }
+        }
+        "cancel_job" => {
+            let Some(job_id) = raw_args.get("job_id").and_then(Value::as_str) else {
+                return tool_error("Parameter 'job_id' is required.".to_string());
+            };
+            match JOBS.cancel(job_id) {
+                Ok(payload) => tool_ok(payload),
+                Err(msg) => tool_error(msg),
+            }
+        }
         other => tool_error(format!("Unknown tool: {other}")),
     }
 }
@@ -534,19 +666,19 @@ struct RunChainArgs {
     stop_on_error: Option<bool>,
     #[serde(default)]
     worktree: bool,
+    #[serde(default)]
+    verify: Option<String>,
 }
 
-async fn handle_run_chain(cfg: &AppConfig, raw_args: Value) -> Value {
-    let args: RunChainArgs = match serde_json::from_value(raw_args) {
-        Ok(a) => a,
-        Err(e) => return tool_error(format!("Invalid arguments for run_chain: {e}")),
-    };
+fn prepare_chain(cfg: &AppConfig, raw_args: Value) -> Result<PipelineRequest, String> {
+    let args: RunChainArgs = serde_json::from_value(raw_args)
+        .map_err(|e| format!("Invalid arguments for run_chain: {e}"))?;
     if args.prompt.trim().is_empty() {
-        return tool_error("Parameter 'prompt' must not be empty.".to_string());
+        return Err("Parameter 'prompt' must not be empty.".to_string());
     }
     let cwd_path = PathBuf::from(&args.cwd);
     if !cwd_path.is_dir() {
-        return tool_error(format!(
+        return Err(format!(
             "Working directory does not exist or is not a directory: {}",
             args.cwd
         ));
@@ -561,43 +693,40 @@ async fn handle_run_chain(cfg: &AppConfig, raw_args: Value) -> Value {
                 } else {
                     format!("Pipeline '{name}' not found. Configured: {}", known.join(", "))
                 };
-                return tool_error(msg);
+                return Err(msg);
             };
             (Some(name), pipe.steps.clone(), pipe.stop_on_error)
         }
-        (None, Some(Value::String(spec))) => match parse_chain_spec(cfg, &spec) {
-            Ok(s) => (Some(spec), s, true),
-            Err(e) => return tool_error(e),
-        },
+        (None, Some(Value::String(spec))) => {
+            let parsed = parse_chain_spec(cfg, &spec)?;
+            (Some(spec), parsed, true)
+        }
         (None, Some(Value::Array(arr))) => {
             let mut out = Vec::with_capacity(arr.len());
             for item in arr {
                 match item {
-                    Value::String(s) => match parse_step_spec(cfg, &s) {
-                        Ok(step) => out.push(step),
-                        Err(e) => return tool_error(e),
-                    },
+                    Value::String(s) => out.push(parse_step_spec(cfg, &s)?),
                     other @ Value::Object(_) => match serde_json::from_value::<PipelineStepConfig>(other) {
                         Ok(step) => out.push(step),
-                        Err(e) => return tool_error(format!("Invalid pipeline step object: {e}")),
+                        Err(e) => return Err(format!("Invalid pipeline step object: {e}")),
                     },
-                    _ => return tool_error("Each item in 'steps' must be a string spec or step object.".to_string()),
+                    _ => return Err("Each item in 'steps' must be a string spec or step object.".to_string()),
                 }
             }
             if out.is_empty() {
-                return tool_error("Parameter 'steps' must contain at least one step.".to_string());
+                return Err("Parameter 'steps' must contain at least one step.".to_string());
             }
             (None, out, true)
         }
         (None, Some(_)) => {
-            return tool_error("Parameter 'steps' must be a string shorthand or an array.".to_string());
+            return Err("Parameter 'steps' must be a string shorthand or an array.".to_string());
         }
         (None, None) => {
-            return tool_error("Either 'pipeline' or 'steps' must be provided.".to_string());
+            return Err("Either 'pipeline' or 'steps' must be provided.".to_string());
         }
     };
 
-    let req = PipelineRequest {
+    Ok(PipelineRequest {
         pipeline_name,
         steps: resolved_steps,
         initial_prompt: args.prompt,
@@ -605,23 +734,186 @@ async fn handle_run_chain(cfg: &AppConfig, raw_args: Value) -> Value {
         files: args.files,
         stop_on_error: args.stop_on_error.unwrap_or(default_stop),
         default_worktree: args.worktree,
+        default_verify: args.verify,
         events: None,
         cancel: None,
-    };
+    })
+}
 
-    match execute_pipeline(cfg, req).await {
-        Ok(res) => {
-            let is_err = res.status != "success";
-            let structured = serde_json::to_value(&res).unwrap_or_else(|_| json!({}));
-            let text = serde_json::to_string_pretty(&structured).unwrap_or_default();
-            json!({
-                "content": [{ "type": "text", "text": text }],
-                "structuredContent": structured,
-                "isError": is_err
-            })
-        }
-        Err(e) => tool_error(format!("Chain execution failed: {e}")),
+/// Fields copied from the top level of `run_parallel` into every task that omits them.
+const PARALLEL_SHARED_FIELDS: &[&str] = &[
+    "prompt",
+    "cwd",
+    "permission",
+    "files",
+    "timeout_sec",
+    "isolate_state",
+    "fallback",
+    "worktree",
+    "verify",
+];
+
+#[derive(Debug, Deserialize)]
+struct RunParallelArgs {
+    #[serde(default)]
+    tasks: Vec<Value>,
+    #[serde(default)]
+    backends: Vec<BackendKind>,
+    #[serde(default)]
+    max_concurrency: Option<usize>,
+}
+
+fn prepare_parallel(cfg: &AppConfig, raw_args: Value) -> Result<ParallelRequest, String> {
+    let args: RunParallelArgs = serde_json::from_value(raw_args.clone())
+        .map_err(|e| format!("Invalid arguments for run_parallel: {e}"))?;
+
+    let mut task_values = args.tasks;
+    task_values.extend(args.backends.iter().map(|b| json!({ "backend": b })));
+    if task_values.is_empty() {
+        return Err("Provide 'tasks' and/or 'backends' for run_parallel.".to_string());
     }
+    if task_values.len() > MAX_PARALLEL_TASKS {
+        return Err(format!(
+            "run_parallel accepts at most {MAX_PARALLEL_TASKS} tasks (got {}).",
+            task_values.len()
+        ));
+    }
+
+    let mut tasks = Vec::with_capacity(task_values.len());
+    for (idx, mut task) in task_values.into_iter().enumerate() {
+        let Some(obj) = task.as_object_mut() else {
+            return Err(format!("Task {} must be an object.", idx + 1));
+        };
+        for field in PARALLEL_SHARED_FIELDS {
+            if !obj.contains_key(*field)
+                && let Some(shared) = raw_args.get(*field)
+            {
+                obj.insert((*field).to_string(), shared.clone());
+            }
+        }
+        let explicit_label = obj.get("label").and_then(Value::as_str).map(str::to_string);
+        let run_args: RunAgentArgs = serde_json::from_value(task)
+            .map_err(|e| format!("Invalid task {}: {e}", idx + 1))?;
+        let request =
+            resolve_run_request(cfg, run_args).map_err(|e| format!("Task {}: {e}", idx + 1))?;
+        let label = explicit_label.unwrap_or_else(|| match &request.agent_name {
+            Some(agent) => format!("{}:{agent}", idx + 1),
+            None => format!("{}:{}", idx + 1, request.backend),
+        });
+        tasks.push(ParallelTask { label, request });
+    }
+
+    let max_concurrency = args
+        .max_concurrency
+        .unwrap_or(DEFAULT_MAX_CONCURRENCY)
+        .min(tasks.len());
+    Ok(ParallelRequest {
+        tasks,
+        max_concurrency,
+        cancel: None,
+    })
+}
+
+/// A validated run tool call, ready to execute in the foreground or as a background job.
+enum PreparedRun {
+    Agent(Box<RunRequest>),
+    Chain(Box<PipelineRequest>),
+    Parallel(ParallelRequest),
+}
+
+impl PreparedRun {
+    fn label(&self) -> String {
+        match self {
+            PreparedRun::Agent(req) => req
+                .agent_name
+                .clone()
+                .unwrap_or_else(|| req.backend.to_string()),
+            PreparedRun::Chain(req) => req
+                .pipeline_name
+                .clone()
+                .unwrap_or_else(|| format!("{} steps", req.steps.len())),
+            PreparedRun::Parallel(req) => format!("{} tasks", req.tasks.len()),
+        }
+    }
+
+    fn set_cancel(&mut self, cancel: watch::Receiver<bool>) {
+        match self {
+            PreparedRun::Agent(req) => req.cancel = Some(cancel),
+            PreparedRun::Chain(req) => req.cancel = Some(cancel),
+            PreparedRun::Parallel(req) => req.cancel = Some(cancel),
+        }
+    }
+}
+
+fn prepare_run(cfg: &AppConfig, tool: &str, raw_args: Value) -> Result<PreparedRun, String> {
+    match tool {
+        "run_agent" => {
+            let parsed: RunAgentArgs = serde_json::from_value(raw_args)
+                .map_err(|e| format!("Invalid arguments for run_agent: {e}"))?;
+            Ok(PreparedRun::Agent(Box::new(resolve_run_request(cfg, parsed)?)))
+        }
+        "run_chain" => Ok(PreparedRun::Chain(Box::new(prepare_chain(cfg, raw_args)?))),
+        "run_parallel" => Ok(PreparedRun::Parallel(prepare_parallel(cfg, raw_args)?)),
+        other => Err(format!("Unknown run tool: {other}")),
+    }
+}
+
+async fn execute_prepared(cfg: &AppConfig, prepared: PreparedRun) -> Value {
+    match prepared {
+        PreparedRun::Agent(req) => match execute_backend(*req).await {
+            Ok(res) => {
+                let session_id = res.session_id.clone();
+                let mut response = tool_result(&res, res.status != "success");
+                if let Some(sid) = session_id {
+                    response["_meta"] = json!({ "session_id": sid });
+                }
+                response
+            }
+            Err(e) => tool_error(format!("Execution failed: {e}")),
+        },
+        PreparedRun::Chain(req) => match execute_pipeline(cfg, *req).await {
+            Ok(res) => tool_result(&res, res.status != "success"),
+            Err(e) => tool_error(format!("Chain execution failed: {e}")),
+        },
+        PreparedRun::Parallel(req) => {
+            let res = execute_parallel(req).await;
+            tool_result(&res, res.status != "success")
+        }
+    }
+}
+
+fn start_background_job(cfg: &AppConfig, tool: &str, mut prepared: PreparedRun) -> Value {
+    let cfg = Arc::new(cfg.clone());
+    let label = prepared.label();
+    let started = JOBS.start(tool, label.clone(), move |cancel| {
+        prepared.set_cancel(cancel);
+        async move { execute_prepared(&cfg, prepared).await }
+    });
+    let job_id = match started {
+        Ok(id) => id,
+        Err(msg) => return tool_error(msg),
+    };
+    tool_ok(json!({
+        "job_id": job_id,
+        "tool": tool,
+        "label": label,
+        "status": "running",
+        "next": "Poll job_status / job_result (with wait_sec) using this job_id; cancel_job stops it."
+    }))
+}
+
+fn tool_result<T: serde::Serialize>(res: &T, is_error: bool) -> Value {
+    let structured = serde_json::to_value(res).unwrap_or_else(|_| json!({}));
+    let text = serde_json::to_string_pretty(&structured).unwrap_or_default();
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "structuredContent": structured,
+        "isError": is_error
+    })
+}
+
+fn tool_ok(payload: Value) -> Value {
+    tool_result(&payload, false)
 }
 
 fn tool_error(message: String) -> Value {
@@ -667,7 +959,7 @@ mod tests {
         .await
         .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 5);
+        assert_eq!(tools.len(), 9);
         assert!(tools.iter().any(|t| t["name"] == "list_pipelines"));
         assert!(tools.iter().any(|t| t["name"] == "run_chain"));
     }
@@ -752,5 +1044,128 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(missing_backend["result"]["isError"], true);
+    }
+
+    fn call(name: &str, arguments: Value) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        })
+    }
+
+    #[test]
+    fn verify_requires_worktree_and_falls_back_to_defaults() {
+        let mut cfg = AppConfig::default();
+        cfg.defaults.verify = Some("cargo test".to_string());
+        let cwd = std::env::current_dir().unwrap().to_string_lossy().into_owned();
+        let base = json!({ "backend": "opencode", "prompt": "hi", "cwd": cwd });
+
+        let mut no_wt = base.clone();
+        no_wt["verify"] = json!("cargo test");
+        let err = resolve_run_request(&cfg, serde_json::from_value(no_wt).unwrap()).unwrap_err();
+        assert!(err.contains("requires 'worktree"));
+
+        let plain = resolve_run_request(&cfg, serde_json::from_value(base.clone()).unwrap()).unwrap();
+        assert_eq!(plain.verify, None);
+
+        let mut wt = base.clone();
+        wt["worktree"] = json!(true);
+        let with_default = resolve_run_request(&cfg, serde_json::from_value(wt.clone()).unwrap()).unwrap();
+        assert_eq!(with_default.verify.as_deref(), Some("cargo test"));
+
+        wt["verify"] = json!("");
+        let disabled = resolve_run_request(&cfg, serde_json::from_value(wt).unwrap()).unwrap();
+        assert_eq!(disabled.verify, None);
+    }
+
+    #[tokio::test]
+    async fn run_parallel_expands_backends_and_validates() {
+        let cfg = AppConfig::default();
+        let cwd = std::env::current_dir().unwrap().to_string_lossy().into_owned();
+
+        let prepared = prepare_parallel(
+            &cfg,
+            json!({
+                "prompt": "review",
+                "cwd": cwd,
+                "permission": "read-only",
+                "backends": ["gemini", "codex"],
+                "tasks": [{ "backend": "claude", "prompt": "own prompt", "label": "lead" }]
+            }),
+        )
+        .unwrap();
+        assert_eq!(prepared.tasks.len(), 3);
+        assert_eq!(prepared.tasks[0].label, "lead");
+        assert_eq!(prepared.tasks[0].request.prompt, "own prompt");
+        assert_eq!(prepared.tasks[1].request.backend, BackendKind::Gemini);
+        assert_eq!(prepared.tasks[1].request.prompt, "review");
+        assert_eq!(prepared.max_concurrency, 3);
+
+        let empty = handle_jsonrpc_message(&cfg, call("run_parallel", json!({ "prompt": "x", "cwd": cwd })))
+            .await
+            .unwrap();
+        assert_eq!(empty["result"]["isError"], true);
+    }
+
+    #[tokio::test]
+    async fn background_run_returns_job_id_and_result_is_pollable() {
+        let cfg = AppConfig::default();
+        // A non-git directory makes the worktree step fail fast without spawning a real CLI.
+        let dir = tempfile::tempdir().unwrap();
+        let started = handle_jsonrpc_message(
+            &cfg,
+            call(
+                "run_agent",
+                json!({
+                    "backend": "opencode",
+                    "prompt": "hi",
+                    "cwd": dir.path().to_string_lossy(),
+                    "worktree": true,
+                    "background": true
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(started["result"]["isError"], false);
+        let job_id = started["result"]["structuredContent"]["job_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let finished = handle_jsonrpc_message(
+            &cfg,
+            call("job_result", json!({ "job_id": job_id, "wait_sec": 30 })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(finished["result"]["_meta"]["job"]["status"], "failed");
+        assert_eq!(finished["result"]["isError"], true);
+
+        let listed = handle_jsonrpc_message(&cfg, call("job_status", json!({}))).await.unwrap();
+        let jobs = listed["result"]["structuredContent"]["jobs"].as_array().unwrap();
+        assert!(jobs.iter().any(|j| j["job_id"] == job_id));
+
+        let missing = handle_jsonrpc_message(&cfg, call("job_result", json!({ "job_id": "job_nope" })))
+            .await
+            .unwrap();
+        assert_eq!(missing["result"]["isError"], true);
+    }
+
+    #[test]
+    fn list_backends_description_mentions_quota() {
+        let tools = handle_tools_list();
+        let desc = tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "list_backends")
+            .unwrap()["description"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(desc.contains("quota.level"));
     }
 }

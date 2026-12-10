@@ -62,6 +62,9 @@ pub struct PipelineStepConfig {
     pub fallback: Vec<BackendKind>,
     #[serde(default)]
     pub worktree: bool,
+    /// Shell command run inside this step's worktree after it finishes (e.g. `cargo test`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify: Option<String>,
 }
 
 /// Global defaults applied when an agent role or request omits optional fields.
@@ -73,15 +76,19 @@ pub struct DefaultsConfig {
     pub isolate_state: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallback: Vec<BackendKind>,
+    /// Default shell command run inside every worktree run that produced a diff (e.g. `cargo test`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify: Option<String>,
 }
 
 impl Default for DefaultsConfig {
     fn default() -> Self {
         Self {
             permission: PermissionMode::ReadOnly,
-            timeout_sec: 180,
+            timeout_sec: 0,
             isolate_state: true,
             fallback: Vec::new(),
+            verify: None,
         }
     }
 }
@@ -271,5 +278,11 @@ prompt = "Fix: {{prev}}"
         assert_eq!(pipe.steps[0].backend, Some(BackendKind::Deepseek));
         assert!(pipe.steps[1].worktree);
         assert_eq!(pipe.steps[1].prompt.as_deref(), Some("Fix: {{prev}}"));
+    }
+
+    #[test]
+    fn default_config_disables_timeout() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.defaults.timeout_sec, 0);
     }
 }

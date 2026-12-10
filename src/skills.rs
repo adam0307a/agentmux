@@ -29,6 +29,8 @@ pub enum SkillTargetKind {
     Kilo,
     Cline,
     Deepseek,
+    Copilot,
+    Kiro,
 }
 
 impl SkillTargetKind {
@@ -44,6 +46,8 @@ impl SkillTargetKind {
             SkillTargetKind::Kilo,
             SkillTargetKind::Cline,
             SkillTargetKind::Deepseek,
+            SkillTargetKind::Copilot,
+            SkillTargetKind::Kiro,
         ]
     }
 
@@ -58,6 +62,8 @@ impl SkillTargetKind {
             SkillTargetKind::Kilo => "kilo",
             SkillTargetKind::Cline => "cline",
             SkillTargetKind::Deepseek => "deepseek",
+            SkillTargetKind::Copilot => "copilot",
+            SkillTargetKind::Kiro => "kiro",
         }
     }
 
@@ -72,6 +78,8 @@ impl SkillTargetKind {
             SkillTargetKind::Kilo => "Kilo CLI",
             SkillTargetKind::Cline => "Cline",
             SkillTargetKind::Deepseek => "DeepSeek Harness",
+            SkillTargetKind::Copilot => "GitHub Copilot CLI",
+            SkillTargetKind::Kiro => "Kiro CLI",
         }
     }
 
@@ -85,6 +93,10 @@ impl SkillTargetKind {
             BackendKind::Codex => SkillTargetKind::Codex,
             BackendKind::Cline => SkillTargetKind::Cline,
             BackendKind::Deepseek => SkillTargetKind::Deepseek,
+            BackendKind::Copilot => SkillTargetKind::Copilot,
+            // Devin already loads skills from the shared `~/.agents/skills` folder.
+            BackendKind::Devin => SkillTargetKind::SharedAgents,
+            BackendKind::Kiro => SkillTargetKind::Kiro,
         }
     }
 
@@ -100,6 +112,8 @@ impl SkillTargetKind {
             SkillTargetKind::Kilo => home.join(".config").join("kilo"),
             SkillTargetKind::Cline => home.join(".cline"),
             SkillTargetKind::Deepseek => home.join(".dsh"),
+            SkillTargetKind::Copilot => home.join(".copilot"),
+            SkillTargetKind::Kiro => home.join(".kiro"),
         }
         .join("skills")
         .join(SKILL_NAME)
@@ -125,6 +139,10 @@ impl SkillTargetKind {
             }
             SkillTargetKind::Cline => ready(BackendKind::Cline) || home.join(".cline").is_dir(),
             SkillTargetKind::Deepseek => ready(BackendKind::Deepseek) || home.join(".dsh").is_dir(),
+            SkillTargetKind::Copilot => {
+                ready(BackendKind::Copilot) || home.join(".copilot").is_dir()
+            }
+            SkillTargetKind::Kiro => ready(BackendKind::Kiro) || home.join(".kiro").is_dir(),
         }
     }
 }
@@ -143,6 +161,8 @@ impl FromStr for SkillTargetKind {
             "kilo" | "kilocode" | "kilo-cli" => Ok(SkillTargetKind::Kilo),
             "cline" | "cline-cli" => Ok(SkillTargetKind::Cline),
             "deepseek" | "dsh" | "deepseek-harness" => Ok(SkillTargetKind::Deepseek),
+            "copilot" | "copilot-cli" | "github-copilot" => Ok(SkillTargetKind::Copilot),
+            "kiro" | "kiro-cli" => Ok(SkillTargetKind::Kiro),
             other => {
                 let ids: Vec<&str> = Self::all().iter().map(|t| t.id()).collect();
                 Err(format!(
@@ -278,6 +298,7 @@ mod tests {
                 program: None,
                 prefix_args: Vec::new(),
                 resolution_kind: None,
+                quota: None,
             })
             .collect()
     }

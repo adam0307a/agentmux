@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -38,6 +38,7 @@ use super::text::{TextArea, TextInput};
 use super::theme::ThemeKind;
 
 const MAX_ACTIVITY_LINES: usize = 1000;
+const ESC_INTERRUPT_WINDOW: Duration = Duration::from_millis(1500);
 const PERMISSIONS: [PermissionMode; 3] = [
     PermissionMode::ReadOnly,
     PermissionMode::SafeEdit,
@@ -443,6 +444,13 @@ pub struct ActiveRun {
 pub enum RunEvent {
     Output(ProcessEvent),
     Finished(Result<RunResult, String>),
+    /// Background `Ctrl+G` session scan finished; `load_id` drops results of superseded scans.
+    SessionsLoaded {
+        load_id: u64,
+        sessions: Vec<IdeSession>,
+    },
+    /// A backend's quota changed (startup fetch, after a run, `r`, or a rate-limit mark).
+    QuotaUpdated(BackendKind, crate::quota::QuotaStatus),
 }
 
 /// Which Run-tab input owns the active `@` file picker popup.
@@ -547,11 +555,19 @@ pub struct SessionPicker {
     pub preview_scroll: usize,
     pub preview_cache_id: Option<String>,
     pub preview_text: String,
+    /// Set while a background disk scan for sessions is running (drives the loading spinner).
+    pub loading_since: Option<Instant>,
+    /// Id of the scan whose results this picker is waiting for.
+    pub load_id: u64,
 }
 
 impl SessionPicker {
-    pub fn open(filter: Option<IdeKind>) -> Self {
-        Self::from_sessions(filter, discover_sessions(None, 250))
+    /// Empty picker shown immediately while the session scan runs in the background.
+    pub fn loading(filter: Option<IdeKind>, load_id: u64) -> Self {
+        let mut picker = Self::from_sessions(filter, Vec::new());
+        picker.loading_since = Some(Instant::now());
+        picker.load_id = load_id;
+        picker
     }
 
     pub fn from_sessions(filter: Option<IdeKind>, all_sessions: Vec<IdeSession>) -> Self {
@@ -567,9 +583,15 @@ impl SessionPicker {
             preview_scroll: 0,
             preview_cache_id: None,
             preview_text: String::new(),
+            loading_since: None,
+            load_id: 0,
         };
         picker.rebuild_filtered();
         picker
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.loading_since.is_some()
     }
 
     pub fn toggle_mode(&mut self) {
@@ -579,8 +601,10 @@ impl SessionPicker {
         self.refresh_preview();
     }
 
-    pub fn refresh(&mut self) {
-        self.all_sessions = discover_sessions(None, 250);
+    /// Replace the session list with freshly scanned results.
+    pub fn apply_sessions(&mut self, sessions: Vec<IdeSession>) {
+        self.all_sessions = sessions;
+        self.loading_since = None;
         self.preview_cache_id = None;
         self.rebuild_filtered();
     }
@@ -881,6 +905,9 @@ pub struct App {
     partial_err: String,
     run_tx: mpsc::UnboundedSender<RunEvent>,
     cancel_tx: Option<watch::Sender<bool>>,
+    esc_interrupt_at: Option<Instant>,
+    /// Monotonic id of the latest background `Ctrl+G` session scan.
+    session_load_seq: u64,
 
     pub history: Vec<HistoryEntry>,
     pub history_sel: usize,
@@ -970,6 +997,8 @@ impl App {
             partial_err: String::new(),
             run_tx,
             cancel_tx: None,
+            esc_interrupt_at: None,
+            session_load_seq: 0,
             history: Vec::new(),
             history_sel: 0,
             history_detail_focus: false,
@@ -1185,6 +1214,58 @@ impl App {
 
     pub fn on_tick(&mut self) {
         self.tick = self.tick.wrapping_add(1);
+        if self
+            .esc_interrupt_at
+            .is_some_and(|t| t.elapsed() > ESC_INTERRUPT_WINDOW)
+        {
+            self.esc_interrupt_at = None;
+        }
+    }
+
+    /// True while a second `Esc` press within the confirmation window will interrupt the active run.
+    pub fn is_esc_interrupt_armed(&self) -> bool {
+        self.active.is_some()
+            && self
+                .esc_interrupt_at
+                .is_some_and(|t| t.elapsed() <= ESC_INTERRUPT_WINDOW)
+    }
+
+    fn has_local_esc_target(&self) -> bool {
+        match self.tab {
+            Tab::Run => self.file_picker.is_some(),
+            Tab::Roles => {
+                self.role_draft.is_some()
+                    || self.template_picker.is_some()
+                    || self.import_modal.is_some()
+                    || self.confirm_delete.is_some()
+            }
+            Tab::Backends | Tab::History => false,
+        }
+    }
+
+    fn handle_active_run_esc(&mut self) {
+        let Some(active) = self.active.as_ref() else {
+            self.esc_interrupt_at = None;
+            return;
+        };
+        if active.cancel_requested {
+            self.esc_interrupt_at = None;
+            self.set_status("Already cancelling run…", MsgKind::Warn);
+            return;
+        }
+        if self
+            .esc_interrupt_at
+            .is_some_and(|t| t.elapsed() <= ESC_INTERRUPT_WINDOW)
+        {
+            self.esc_interrupt_at = None;
+            self.request_cancel();
+        } else {
+            self.esc_interrupt_at = Some(Instant::now());
+            self.set_status(
+                "Press Esc again to interrupt run (or Ctrl+X)",
+                MsgKind::Warn,
+            );
+        }
     }
 
     /// Open the live-preview theme picker (does not persist until `Enter`).
@@ -1386,6 +1467,9 @@ impl App {
 
     pub fn handle_key(&mut self, key: KeyEvent) {
         self.selection = None;
+        if key.code != KeyCode::Esc {
+            self.esc_interrupt_at = None;
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         // On Windows international/Turkish keyboards, AltGr sends CONTROL | ALT
@@ -1490,6 +1574,11 @@ impl App {
 
         if self.session_picker.is_some() {
             self.handle_session_picker_key(key);
+            return;
+        }
+
+        if !ctrl && !alt && key.code == KeyCode::Esc && self.active.is_some() && !self.has_local_esc_target() {
+            self.handle_active_run_esc();
             return;
         }
 
@@ -1608,8 +1697,10 @@ impl App {
                 }
             }
             KeyCode::Char('r') => {
+                crate::quota::STORE.clear_marks();
                 self.refresh_backends();
-                self.set_status("Backends re-detected.", MsgKind::Info);
+                self.start_quota_refresh();
+                self.set_status("Backends re-detected; refreshing quota…", MsgKind::Info);
             }
             KeyCode::Char('s') => self.open_skill_modal(),
             KeyCode::Enter => self.use_selected_backend(),
@@ -2473,7 +2564,26 @@ impl App {
 
     fn open_session_picker(&mut self) {
         self.file_picker = None;
-        self.session_picker = Some(SessionPicker::open(None));
+        // `start_session_scan` assigns the real load id.
+        self.session_picker = Some(SessionPicker::loading(None, 0));
+        self.start_session_scan();
+    }
+
+    /// Scan local IDE session folders on a worker thread so the UI keeps drawing (and the
+    /// spinner keeps turning) while hundreds of transcripts are read from disk.
+    fn start_session_scan(&mut self) {
+        let Some(picker) = self.session_picker.as_mut() else {
+            return;
+        };
+        self.session_load_seq += 1;
+        let load_id = self.session_load_seq;
+        picker.load_id = load_id;
+        picker.loading_since = Some(Instant::now());
+        let tx = self.run_tx.clone();
+        std::thread::spawn(move || {
+            let sessions = discover_sessions(None, 250);
+            let _ = tx.send(RunEvent::SessionsLoaded { load_id, sessions });
+        });
     }
 
     fn handle_session_picker_key(&mut self, key: KeyEvent) {
@@ -2485,6 +2595,7 @@ impl App {
         let mut action = Action::None;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let mut rescan = false;
 
         if let Some(picker) = self.session_picker.as_mut() {
             match key.code {
@@ -2504,7 +2615,7 @@ impl App {
                 KeyCode::Char('o' | 'O') if ctrl => picker.toggle_mode(),
                 KeyCode::Left if alt => picker.cycle_filter(-1),
                 KeyCode::Right if alt => picker.cycle_filter(1),
-                KeyCode::Char('r' | 'R') if ctrl => picker.refresh(),
+                KeyCode::Char('r' | 'R') if ctrl => rescan = !picker.is_loading(),
                 KeyCode::Enter => action = Action::Attach,
                 _ if picker.preview_focus => match key.code {
                     KeyCode::Up | KeyCode::Char('k') => {
@@ -2534,6 +2645,10 @@ impl App {
                     }
                 }
             }
+        }
+
+        if rescan {
+            self.start_session_scan();
         }
 
         match action {
@@ -2829,6 +2944,24 @@ impl App {
     }
 
     // ----- actions ----------------------------------------------------------
+
+    pub fn apply_quota(&mut self, backend: BackendKind, status: crate::quota::QuotaStatus) {
+        if let Some(info) = self.backends.iter_mut().find(|b| b.backend == backend) {
+            info.quota = Some(status);
+        }
+    }
+
+    /// Fetch quota for every installed backend in the background.
+    pub fn start_quota_refresh(&self) {
+        if cfg!(test) {
+            return;
+        }
+        let ready: Vec<BackendKind> =
+            self.backends.iter().filter(|b| b.available).map(|b| b.backend).collect();
+        tokio::spawn(async move {
+            crate::quota::refresh_many(&ready).await;
+        });
+    }
 
     pub fn refresh_backends(&mut self) {
         self.backends = detect_all_backends();
@@ -3623,7 +3756,10 @@ impl App {
     /// Validate the form and spawn the selected backend as a background task.
     pub fn start_run(&mut self) {
         if self.active.is_some() {
-            self.set_status("A run is already active (Ctrl+X to cancel).", MsgKind::Warn);
+            self.set_status(
+                "A run is already active (Esc×2 or Ctrl+X to interrupt).",
+                MsgKind::Warn,
+            );
             return;
         }
 
@@ -3720,6 +3856,7 @@ impl App {
                 files,
                 stop_on_error: pipe_cfg.stop_on_error,
                 default_worktree: self.worktree_enabled,
+                default_verify: None,
                 events: Some(event_tx),
                 cancel: Some(cancel_rx),
             };
@@ -3768,6 +3905,7 @@ impl App {
             isolate_state: None,
             fallback: Vec::new(),
             worktree: self.worktree_enabled,
+            verify: None,
         };
 
         let mut req = match resolve_run_request(&self.cfg, args) {
@@ -3826,6 +3964,7 @@ impl App {
         self.last_worktree_path = None;
         self.prompt.clear();
         self.file_picker = None;
+        self.esc_interrupt_at = None;
         self.cancel_tx = Some(cancel_tx);
         self.active = Some(ActiveRun {
             label: label.clone(),
@@ -3864,6 +4003,7 @@ impl App {
         if active.cancel_requested {
             return;
         }
+        self.esc_interrupt_at = None;
         active.cancel_requested = true;
         if let Some(tx) = &self.cancel_tx {
             let _ = tx.send(true);
@@ -3878,6 +4018,14 @@ impl App {
             RunEvent::Output(ProcessEvent::Stdout(chunk)) => self.ingest_stdout(&chunk),
             RunEvent::Output(ProcessEvent::Stderr(chunk)) => self.ingest_stderr(&chunk),
             RunEvent::Finished(result) => self.finish_run(result),
+            RunEvent::QuotaUpdated(backend, status) => self.apply_quota(backend, status),
+            RunEvent::SessionsLoaded { load_id, sessions } => {
+                if let Some(picker) = self.session_picker.as_mut()
+                    && picker.load_id == load_id
+                {
+                    picker.apply_sessions(sessions);
+                }
+            }
         }
     }
 
@@ -3944,6 +4092,7 @@ impl App {
             .map(|a| a.label.clone())
             .unwrap_or_else(|| "run".to_string());
         self.cancel_tx = None;
+        self.esc_interrupt_at = None;
         self.flush_partials();
 
         let (
@@ -4227,6 +4376,15 @@ fn sanitize_label(label: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_event_updates_backend_row() {
+        let mut app = test_app();
+        let status = crate::quota::QuotaStatus::unknown("local", None, None);
+        app.handle_run_event(RunEvent::QuotaUpdated(BackendKind::Codex, status.clone()));
+        let row = app.backends.iter().find(|b| b.backend == BackendKind::Codex).unwrap();
+        assert_eq!(row.quota.as_ref(), Some(&status));
+    }
 
     fn test_app() -> App {
         let cfg = AppConfig::default();
@@ -4966,6 +5124,59 @@ mod tests {
         assert_eq!(parse_attached_files(&app.files.value()), vec!["demo.png"]);
     }
 
+    fn fake_session(id: &str) -> IdeSession {
+        IdeSession {
+            ide: IdeKind::Claude,
+            id: id.into(),
+            short_id: id.into(),
+            title: format!("Session {id}"),
+            cwd: None,
+            source_path: PathBuf::from(format!("C:/tmp/{id}.jsonl")),
+            modified_unix: 1,
+            size_bytes: 10,
+        }
+    }
+
+    #[test]
+    fn session_picker_opens_loading_and_applies_only_latest_scan() {
+        let mut app = test_app();
+        app.open_session_picker();
+        let picker = app.session_picker.as_ref().unwrap();
+        assert!(picker.is_loading(), "picker must open instantly in loading state");
+        let first_id = picker.load_id;
+        assert!(first_id > 0);
+
+        // A rescan supersedes the first one; its late result must be ignored.
+        app.start_session_scan();
+        let second_id = app.session_picker.as_ref().unwrap().load_id;
+        assert!(second_id > first_id);
+
+        app.handle_run_event(RunEvent::SessionsLoaded {
+            load_id: first_id,
+            sessions: vec![fake_session("stale")],
+        });
+        let picker = app.session_picker.as_ref().unwrap();
+        assert!(picker.is_loading());
+        assert!(picker.all_sessions.is_empty());
+
+        app.handle_run_event(RunEvent::SessionsLoaded {
+            load_id: second_id,
+            sessions: vec![fake_session("fresh1"), fake_session("fresh2")],
+        });
+        let picker = app.session_picker.as_ref().unwrap();
+        assert!(!picker.is_loading());
+        assert_eq!(picker.filtered.len(), 2);
+        assert_eq!(picker.selected_session().unwrap().id, "fresh1");
+
+        // Results arriving after the picker closed are dropped without panicking.
+        app.session_picker = None;
+        app.handle_run_event(RunEvent::SessionsLoaded {
+            load_id: second_id,
+            sessions: Vec::new(),
+        });
+        assert!(app.session_picker.is_none());
+    }
+
     #[test]
     fn session_picker_searches_and_attaches_to_ide_context_without_touching_files() {
         let dir = tempfile::tempdir().unwrap();
@@ -5020,6 +5231,108 @@ mod tests {
         let ctx = app.ide_context.as_ref().expect("ide_context should be set");
         assert_eq!(ctx.short_id, "bbbb2222");
         assert!(ctx.context_path.is_file());
+    }
+
+    #[test]
+    fn double_esc_interrupts_active_run_from_prompt_and_activity() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(AppConfig::default(), tx);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        app.begin_active_run(
+            "opencode".to_string(),
+            BackendKind::Opencode,
+            "do work".to_string(),
+            cancel_tx,
+            "banner".to_string(),
+        );
+        app.run_focus = RunFocus::Field(FieldId::Prompt);
+
+        // First Esc arms interrupt without cancelling or quitting.
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.is_esc_interrupt_armed());
+        assert!(!app.should_quit);
+        assert!(!app.active.as_ref().unwrap().cancel_requested);
+        assert!(!*cancel_rx.borrow());
+
+        // Second Esc within window triggers cancel.
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.is_esc_interrupt_armed());
+        assert!(!app.should_quit);
+        assert!(app.active.as_ref().unwrap().cancel_requested);
+        assert!(*cancel_rx.borrow());
+
+        // From Activity pane while active, Esc must NOT quit the app.
+        let (cancel_tx2, cancel_rx2) = watch::channel(false);
+        app.begin_active_run(
+            "opencode".to_string(),
+            BackendKind::Opencode,
+            "more work".to_string(),
+            cancel_tx2,
+            "banner".to_string(),
+        );
+        app.run_focus = RunFocus::Activity;
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.is_esc_interrupt_armed());
+        assert!(!app.should_quit);
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.should_quit);
+        assert!(app.active.as_ref().unwrap().cancel_requested);
+        assert!(*cancel_rx2.borrow());
+    }
+
+    #[test]
+    fn non_esc_key_clears_double_esc_arm() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(AppConfig::default(), tx);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        app.begin_active_run(
+            "opencode".to_string(),
+            BackendKind::Opencode,
+            "do work".to_string(),
+            cancel_tx,
+            "banner".to_string(),
+        );
+        app.run_focus = RunFocus::Field(FieldId::Prompt);
+
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.is_esc_interrupt_armed());
+
+        // Typing another key disarms the double-Esc window.
+        app.handle_key(key(KeyCode::Char('a')));
+        assert!(!app.is_esc_interrupt_armed());
+
+        // Next Esc re-arms instead of cancelling immediately.
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.is_esc_interrupt_armed());
+        assert!(!app.active.as_ref().unwrap().cancel_requested);
+        assert!(!*cancel_rx.borrow());
+    }
+
+    #[test]
+    fn esc_closes_file_picker_without_interrupting_active_run() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.md"), "# Notes\n").unwrap();
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(AppConfig::default(), tx);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        app.begin_active_run(
+            "opencode".to_string(),
+            BackendKind::Opencode,
+            "do work".to_string(),
+            cancel_tx,
+            "banner".to_string(),
+        );
+        app.cwd.set_value(&dir.path().to_string_lossy());
+        app.run_focus = RunFocus::Field(FieldId::Prompt);
+        app.handle_key(key(KeyCode::Char('@')));
+        assert!(app.file_picker.is_some());
+
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.file_picker.is_none());
+        assert!(!app.is_esc_interrupt_armed());
+        assert!(!app.active.as_ref().unwrap().cancel_requested);
+        assert!(!*cancel_rx.borrow());
     }
 }
 

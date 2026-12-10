@@ -1,31 +1,46 @@
 ---
 name: agentmux
-description: Orchestrate external coding CLI subagents and sequential output->input pipelines via agentmux to save premium IDE credits. Use whenever delegating code exploration, second-opinion reviews, tests, docs, isolated git worktree edits, or multi-agent chains across OpenCode, Kilo, Gemini CLI, Claude Code, Codex, Cline, and DeepSeek Harness, or checking installed backends, roles, and pipelines.
+description: Delegate work to external coding CLI subagents (OpenCode, Kilo, Gemini CLI, Claude Code, Codex, Cline, DeepSeek Harness, GitHub Copilot CLI, Devin CLI, Kiro CLI), run them in parallel or in the background, and chain output->input pipelines via agentmux. Use for a second opinion or review from one or several other model families, parallel or isolated git worktree edits checked by a test command, codebase exploration, tests, docs, multi-agent chains (investigate -> implement -> review), offloading well-scoped work to free or cheaper models, or checking which backends, roles and pipelines are installed.
 ---
 
 # agentmux — Multi-Agent Orchestration & Shared Memory
 
-`agentmux` is the orchestration and shared-memory control plane above coding CLIs — not another coding agent. Keep your primary IDE session focused on architecture, tough debugging, and final synthesis while offloading well-scoped tasks or chained workflows to free and low-cost CLI workers.
+`agentmux` is the orchestration and shared-memory control plane above coding CLIs — not another coding agent. Keep your primary session focused on architecture, tough debugging, and final synthesis while offloading well-scoped tasks or chained workflows to other CLI workers.
 
 ## When to Delegate via `agentmux`
 
-Delegate when a task is self-contained, parallelizable, repetitive, or well-suited to a specialized/cheaper model:
-- Codebase investigation, dependency tracing, or root-cause scans (`permission: "read-only"`)
+Delegate when a task is self-contained, parallelizable, repetitive, or better served by a different model family:
 - Independent code reviews, security audits, or second opinions from another model family
-- Writing tests, docstrings, migrations, or scoped refactors inside isolated `git worktree` sandboxes (`worktree: true` / `--worktree`)
-- Multi-step output→input pipelines where one agent plans/investigates, another implements, and a third reviews (`run_chain` / `agentmux chain`)
+- Scoped edits, tests, docstrings, migrations, or refactors inside isolated `git worktree` sandboxes (`worktree: true` / `--worktree`), several in parallel if they touch different files
+- The same question to several model families at once, or independent edits side by side (`run_parallel` / `agentmux parallel`)
+- Codebase investigation, dependency tracing, or root-cause scans (`permission: "read-only"`)
+- Multi-step output→input pipelines where one agent investigates, another implements, and a third reviews (`run_chain` / `agentmux chain`)
+- Bulk or repetitive work where a free or cheaper backend is good enough
 
 Do **not** delegate tiny 1-file checks that take less time to read directly than to spawn a subprocess.
 
 ## 1. Discovery (Run First)
 
-If you have the `agentmux` MCP server connected, prefer MCP tools first; otherwise use the `agentmux` CLI:
+If the `agentmux` MCP server is connected, prefer MCP tools; otherwise use the `agentmux` CLI:
 
 - **Available CLIs:** MCP `list_backends` or `agentmux doctor --json`
 - **Configured roles (`[agents.*]`):** MCP `list_agents` or `agentmux list --json`
 - **Configured pipelines (`[pipelines.*]`):** MCP `list_pipelines` or `agentmux chain --list --json`
 
-Always pick a backend whose status is `ready`. Leave `model` empty to use that CLI's configured default unless a specific model is needed.
+Only pick a backend with `"available": true` in the JSON (plain `agentmux doctor` shows it as `ready`; `missing` means not installed). Leave `model` empty to use that CLI's configured default unless a specific model is needed. Prefer a configured role (`agent`) over a raw `backend` when one fits the task.
+
+### Choosing a backend
+
+Rough guidance only — the user's own accounts, plans and `agentmux.toml` roles take precedence:
+
+| Need | Good first pick | Why |
+|------|-----------------|-----|
+| Bulk exploration, cheap first pass | `opencode`, `kilo`, `cline`, `deepseek`, `copilot`, `devin`, `kiro` | Often run on free or low-cost models (`copilot`, `devin` and `kiro` use the signed-in account's plan; `devin` is fast for small tasks); pair with `fallback` |
+| Large-context reading across many files | `gemini` | Long context window |
+| Careful implementation or final review | `claude`, `codex` | Stronger reasoning, usually paid |
+| Second opinion on your own work | Any backend from a *different* model family than yours | Catches blind spots you share with yourself |
+
+Free tiers rate-limit: give cheap backends a `fallback` list. Long or uncertain jobs: set `timeout` (seconds; `0` = none).
 
 ## 2. Single-Agent Delegation (`run_agent` / `agentmux run`)
 
@@ -35,13 +50,18 @@ Always pick a backend whose status is `ready`. Leave `model` empty to use that C
   agentmux run --backend opencode --permission read-only --cwd . "Trace how auth tokens are refreshed"
   agentmux run --agent reviewer --fallback kilo,deepseek --cwd . "Audit src/auth.rs for edge cases"
   agentmux run --backend opencode --permission safe-edit --worktree "Fix null check in src/parser.rs"
+  agentmux run --backend gemini --json --timeout 600 "Summarize the module layout of src/"
+  agentmux run --backend opencode --permission safe-edit --worktree --verify "cargo test" "Fix the off-by-one in src/range.rs"
   ```
 
 ### Key Options
-- `permission`: Start with `"read-only"` for analysis/review; use `"safe-edit"` or `"yolo"` only for edits (prefer `worktree: true` when editing cleanly without touching the user's working copy).
-- `fallback`: Ordered backup backends (e.g. `["kilo", "cline", "deepseek"]`) tried automatically if a free tier rate-limits or errors.
-- `files`: Attach relevant file/image paths so workers start grounded instead of searching blindly.
-- `session_id`: Pass the returned `session_id` on follow-ups to continue the worker's own conversation.
+- `permission`: `read-only` for analysis/review; `safe-edit` or `yolo` only for edits, and then prefer `worktree: true`.
+- `worktree`: runs in a temporary detached git worktree and returns a unified diff; the user's working copy is not touched.
+- `verify`: shell command (e.g. `"cargo test"`, `"pnpm lint"`) run inside the worktree after the worker finishes, only if it changed files. Requires `worktree`. The outcome is in `worktree.verify` (`passed`, `exit_code`, `output_tail`), and a failing check turns the status into `verify_failed`. The worktree is a fresh checkout without ignored files such as `node_modules`; include install steps in the command when needed. `[defaults] verify` in `agentmux.toml` applies it to every worktree run; pass `""` to skip it. It runs only after a successful worker run and gets its own `timeout_sec`. In a chain, `verify_failed` stops the chain unless `stop_on_error: false`; then the next step sees the failing output and can fix it.
+- `background`: return a `job_id` at once instead of waiting (see section 4). Use it for anything that may take longer than about a minute.
+- `fallback`: ordered backup backends (e.g. `["kilo", "cline", "deepseek"]`) tried automatically on rate limits or errors.
+- `files`: attach relevant file/image paths so workers start grounded instead of searching blindly.
+- `session_id`: MCP responses return it in `_meta.session_id`; pass it back to continue the same worker conversation.
 
 ## 3. Output → Input Agent Pipelines (`run_chain` / `agentmux chain`)
 
@@ -79,23 +99,49 @@ Use pipelines when Step 1's findings or diff should feed directly into Step 2 (a
 - `{{prev_diff}}`: Previous step's unified `git worktree` diff (if any)
 - `{{step.N}}` / `{{steps.<name>}}`: Output from a specific earlier step (1-based index or step name)
 
-When no custom `prompt` is given on step `N > 1`, `agentmux` automatically injects both `{{input}}`, `{{prev}}`, and `{{prev_diff}}` as a structured handoff.
+When no custom `prompt` is given on step `N > 1`, `agentmux` automatically injects `{{input}}`, `{{prev}}`, and `{{prev_diff}}` as a structured handoff.
 
-## 4. Dual Memory & Zero-Credit IDE Session Bridge
+## 4. Parallel Runs & Background Jobs
 
-- `agentmux attach <antigravity|claude|codex> [id|latest]` exports a secret-redacted IDE session snapshot from local disk (zero LLM calls) and launches the TUI (`Ctrl+G` inside the TUI attaches on the fly).
-- Project-shared notes live in `.agentmux/memory.md` and persistent cross-CLI threads live in `~/.agentmux/threads/`.
+**Parallel (`run_parallel` / `agentmux parallel`):** independent tasks run at the same time (default 4 at once, max 16 tasks), results come back in task order with an overall `success` / `partial` / `error`.
 
-## 5. Installing or Updating This Skill (`agentmux skill`)
+- **Same prompt, several model families** (second opinions, consensus):
+  ```json
+  { "backends": ["gemini", "codex", "opencode"], "prompt": "Review this diff for bugs: ...", "cwd": ".", "permission": "read-only" }
+  ```
+- **Different tasks, each in its own worktree:** top-level `prompt`/`cwd`/`permission`/`files`/`timeout_sec`/`fallback`/`worktree`/`verify` are inherited by tasks that omit them.
+  ```json
+  { "cwd": ".", "permission": "safe-edit", "worktree": true, "verify": "cargo test",
+    "tasks": [ { "backend": "opencode", "label": "parser", "prompt": "Add tests for src/parser.rs" },
+               { "backend": "kilo", "label": "docs", "prompt": "Document the public API in src/lib.rs" } ] }
+  ```
+- CLI: `agentmux parallel -b gemini,codex -a reviewer --permission read-only "Review src/auth.rs"`
 
-- Check status across all CLIs/IDEs: `agentmux skill status`
-- Install/update for every detected CLI & IDE: `agentmux skill install --all`
-- Install for a single target (`agents`, `antigravity`, `claude`, `codex`, `gemini`, `opencode`, `kilo`, `cline`, `deepseek`): `agentmux skill install opencode claude`
-- Install project-locally (`.agents/skills/agentmux/SKILL.md`): `agentmux skill install --project .`
-- In the TUI (`agentmux tui`): go to **`F1 Backends`** and press **`s`** to manage/preview/install interactively.
+Only run tasks in parallel when they touch different files; otherwise their diffs will conflict when applied.
+
+**Background jobs (MCP only):** add `"background": true` to `run_agent`, `run_chain` or `run_parallel`. The call returns `{ "job_id": ... }` immediately; then:
+- `job_result { job_id, wait_sec }` waits up to `wait_sec` (max 300) and returns the original tool result once finished (`_meta.job.status`: `running` / `completed` / `failed` / `cancelled`). Keep `wait_sec` under your host's tool timeout (around 50 is safe) and call again while it is `running`.
+- `job_status { job_id? }` gives a quick snapshot (all jobs when `job_id` is omitted). `cancel_job { job_id }` stops a job and its CLI processes.
+- Jobs live in memory only while the `agentmux` MCP server runs; do other work while a job runs instead of polling in a tight loop.
+
+## 5. Using the Results
+
+A worker's output is a **report, not proof**. Before telling the user something is done or true:
+
+1. **Read findings critically.** Spot-check cited files and lines yourself; workers on cheap models can hallucinate paths or APIs.
+2. **Review every diff.** With `worktree`, the change comes back as a unified diff and is *not* applied. Check `worktree.verify` first: a `verify_failed` diff needs fixing (send the `output_tail` back to the worker via `session_id`, or fix it yourself). Then apply what you accept (e.g. save it and run `git apply`, or make the edits yourself), and run the project's tests in the real working copy.
+3. **Without `worktree`,** edits land directly in `cwd`: inspect `git diff` before continuing.
+4. **On failure,** check which backend actually ran (fallbacks may have kicked in) and whether it timed out, before retrying with a different backend or a narrower prompt.
+
+## 6. Platform Notes
+
+- **Windows:** `verify` commands run through `cmd /D /S /C` (on macOS/Linux `sh -c`). `agentmux` resolves npm `.cmd` shims and Node script wrappers to the real executable itself, so backends work from PowerShell, Git Bash or cmd without extra setup. If a backend is `missing`, run `agentmux doctor` to see how it was resolved.
+- **Shared memory:** project notes live in `.agentmux/memory.md`; cross-CLI threads in `~/.agentmux/threads/`. Read them for context; write to them only when the user asks.
+- Human-facing features (`agentmux tui`, `agentmux attach`, `agentmux skill install`) are documented in the README; you rarely need to call them.
 
 ## Safety Rules
 
 1. Never pass API keys, tokens, or secrets inside prompts or `--files`.
 2. Default to `read-only` unless file modifications are explicitly requested.
 3. For unattended multi-file edits, prefer `--worktree` / `worktree: true` so changes can be reviewed before touching the working tree.
+4. Never apply a worker's diff or report a worker's result as done without verifying it yourself.

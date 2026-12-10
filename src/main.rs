@@ -2,8 +2,10 @@ mod backends;
 mod config;
 mod mcp;
 mod memory;
+mod parallel;
 mod pipeline;
 mod process;
+mod quota;
 mod resolver;
 mod roles;
 mod sessions;
@@ -23,6 +25,9 @@ use tracing_subscriber::EnvFilter;
 use crate::backends::{BackendKind, PermissionMode, detect_all_backends, execute_backend};
 use crate::config::AppConfig;
 use crate::mcp::server::{RunAgentArgs, resolve_run_request, serve_stdio};
+use crate::parallel::{
+    DEFAULT_MAX_CONCURRENCY, MAX_PARALLEL_TASKS, ParallelRequest, ParallelTask, execute_parallel,
+};
 use crate::pipeline::{PipelineRequest, execute_pipeline, parse_chain_spec, parse_step_spec};
 use crate::process::ProcessEvent;
 use crate::sessions::{
@@ -60,6 +65,9 @@ enum Commands {
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
+        /// Skip quota lookups (no network calls)
+        #[arg(long)]
+        no_quota: bool,
     },
     /// List configured agent roles
     List {
@@ -92,6 +100,7 @@ enum Commands {
         files: Vec<String>,
         #[arg(long)]
         session: Option<String>,
+        /// Optional execution timeout in seconds (0 = no timeout, default)
         #[arg(long)]
         timeout: Option<u64>,
         #[arg(long)]
@@ -102,6 +111,9 @@ enum Commands {
         /// Run in an isolated temporary git worktree and print the unified diff without touching cwd
         #[arg(long)]
         worktree: bool,
+        /// Shell command run inside the worktree after the worker finishes (e.g. "cargo test"); requires --worktree
+        #[arg(long, requires = "worktree")]
+        verify: Option<String>,
         #[arg(long)]
         json: bool,
         #[arg(required = true)]
@@ -127,6 +139,9 @@ enum Commands {
         /// Run steps in isolated git worktrees
         #[arg(long)]
         worktree: bool,
+        /// Shell command run inside each worktree step after it finishes (e.g. "cargo test")
+        #[arg(long)]
+        verify: Option<String>,
         /// Continue executing later steps even if an earlier step fails
         #[arg(long)]
         continue_on_error: bool,
@@ -136,6 +151,39 @@ enum Commands {
         #[arg(long)]
         json: bool,
         #[arg(required = false)]
+        prompt: Vec<String>,
+    },
+    /// Run the same prompt on several backends/roles at once and print every result
+    Parallel {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Backends to fan out to (comma-separated or repeatable)
+        #[arg(short = 'b', long = "backend", value_delimiter = ',')]
+        backends: Vec<BackendKind>,
+        /// Configured agent roles to fan out to (comma-separated or repeatable)
+        #[arg(short = 'a', long = "agent", value_delimiter = ',')]
+        agents: Vec<String>,
+        #[arg(long)]
+        permission: Option<PermissionMode>,
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(short = 'f', long = "file")]
+        files: Vec<String>,
+        /// Optional per-task timeout in seconds (0 = no timeout, default)
+        #[arg(long)]
+        timeout: Option<u64>,
+        /// Run every task in its own isolated git worktree
+        #[arg(long)]
+        worktree: bool,
+        /// Shell command run inside each task's worktree after it finishes; requires --worktree
+        #[arg(long, requires = "worktree")]
+        verify: Option<String>,
+        /// How many tasks run at once (default 4, max 16)
+        #[arg(long)]
+        max_concurrency: Option<usize>,
+        #[arg(long)]
+        json: bool,
+        #[arg(required = true)]
         prompt: Vec<String>,
     },
     /// Launch the interactive terminal UI
@@ -211,7 +259,7 @@ enum SkillAction {
     },
     /// Install or update `SKILL.md` for detected CLIs/IDEs or explicit targets
     Install {
-        /// Optional target IDs (agents, antigravity, claude, codex, gemini, opencode, kilo, cline, deepseek)
+        /// Optional target IDs (agents, antigravity, claude, codex, gemini, opencode, kilo, cline, deepseek, copilot, kiro)
         targets: Vec<String>,
         /// Install/update into all detected CLI & IDE skill directories
         #[arg(long)]
@@ -248,17 +296,28 @@ async fn main() -> Result<()> {
             let cfg = AppConfig::load(config.as_deref())?;
             serve_stdio(cfg).await?;
         }
-        Some(Commands::Doctor { json: as_json }) => {
-            let backends = detect_all_backends();
+        Some(Commands::Doctor { json: as_json, no_quota }) => {
+            let mut backends = detect_all_backends();
+            if !no_quota {
+                let ready: Vec<BackendKind> =
+                    backends.iter().filter(|b| b.available).map(|b| b.backend).collect();
+                crate::quota::refresh_many(&ready).await;
+                let now = crate::quota::now_unix();
+                for b in &mut backends {
+                    b.quota = crate::quota::STORE.current(b.backend, now);
+                }
+            }
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&json!({ "backends": backends }))?);
             } else {
+                let now = crate::quota::now_unix();
                 println!(
-                    "{:<10} {:<10} {:<24} COMMAND",
-                    "BACKEND", "STATUS", "RESOLUTION"
+                    "{:<10} {:<10} {:<22} {:<24} COMMAND",
+                    "BACKEND", "STATUS", "QUOTA", "RESOLUTION"
                 );
                 for b in backends {
                     let status = if b.available { "ready" } else { "missing" };
+                    let quota = crate::quota::display::doctor_cell(b.quota.as_ref(), now);
                     let res = b
                         .resolution_kind
                         .map(|r| format!("{r:?}"))
@@ -268,7 +327,7 @@ async fn main() -> Result<()> {
                         (Some(p), false) => format!("{p} {}", b.prefix_args.join(" ")),
                         (None, _) => "-".to_string(),
                     };
-                    println!("{:<10} {:<10} {:<24} {}", b.backend, status, res, cmd);
+                    println!("{:<10} {:<10} {:<22} {:<24} {}", b.backend.to_string(), status, quota, res, cmd);
                 }
             }
         }
@@ -309,6 +368,7 @@ async fn main() -> Result<()> {
             no_isolate,
             fallback,
             worktree,
+            verify,
             json: as_json,
             prompt,
         }) => {
@@ -334,6 +394,7 @@ async fn main() -> Result<()> {
                     isolate_state: if no_isolate { Some(false) } else { None },
                     fallback,
                     worktree,
+                    verify,
                 },
             )
             .map_err(anyhow::Error::msg)?;
@@ -351,6 +412,17 @@ async fn main() -> Result<()> {
                     if !wt.stat.is_empty() {
                         eprintln!("{}", wt.stat);
                     }
+                    if let Some(v) = &wt.verify {
+                        eprintln!(
+                            "[agentmux verify] `{}` {} ({} ms)",
+                            v.command,
+                            if v.passed { "passed" } else { "FAILED" },
+                            v.elapsed_ms
+                        );
+                        if !v.passed {
+                            eprintln!("{}", v.output_tail);
+                        }
+                    }
                 }
                 if let Some(orig) = result.fallback_from {
                     eprintln!("[agentmux] fallback: {} -> {}", orig, result.backend);
@@ -360,7 +432,118 @@ async fn main() -> Result<()> {
                 }
             }
             if result.status != "success" {
-                std::process::exit(result.exit_code.unwrap_or(1));
+                // A non-success status (e.g. `verify_failed`) can carry a worker exit code of 0.
+                std::process::exit(result.exit_code.filter(|c| *c != 0).unwrap_or(1));
+            }
+        }
+        Some(Commands::Parallel {
+            config,
+            backends,
+            agents,
+            permission,
+            cwd,
+            files,
+            timeout,
+            worktree,
+            verify,
+            max_concurrency,
+            json: as_json,
+            prompt,
+        }) => {
+            let cfg = AppConfig::load(config.as_deref())?;
+            let resolved_cwd = match cwd {
+                Some(p) => p,
+                None => std::env::current_dir()?,
+            };
+            let targets: Vec<(Option<String>, Option<BackendKind>)> = agents
+                .into_iter()
+                .map(|a| (Some(a), None))
+                .chain(backends.into_iter().map(|b| (None, Some(b))))
+                .collect();
+            if targets.is_empty() {
+                anyhow::bail!("Specify at least one --backend or --agent.");
+            }
+            if targets.len() > MAX_PARALLEL_TASKS {
+                anyhow::bail!("At most {MAX_PARALLEL_TASKS} parallel tasks are supported.");
+            }
+
+            let prompt = prompt.join(" ");
+            let mut tasks = Vec::with_capacity(targets.len());
+            for (idx, (agent, backend)) in targets.into_iter().enumerate() {
+                let label = agent
+                    .clone()
+                    .or_else(|| backend.map(|b| b.to_string()))
+                    .unwrap_or_default();
+                let request = resolve_run_request(
+                    &cfg,
+                    RunAgentArgs {
+                        agent,
+                        backend,
+                        prompt: prompt.clone(),
+                        cwd: resolved_cwd.to_string_lossy().into_owned(),
+                        model: None,
+                        cli_agent: None,
+                        variant: None,
+                        permission,
+                        files: files.clone(),
+                        session_id: None,
+                        timeout_sec: timeout,
+                        isolate_state: None,
+                        fallback: Vec::new(),
+                        worktree,
+                        verify: verify.clone(),
+                    },
+                )
+                .map_err(anyhow::Error::msg)?;
+                tasks.push(ParallelTask {
+                    label: format!("{}:{label}", idx + 1),
+                    request,
+                });
+            }
+
+            let max_concurrency = max_concurrency
+                .unwrap_or(DEFAULT_MAX_CONCURRENCY)
+                .min(tasks.len());
+            let res = execute_parallel(ParallelRequest {
+                tasks,
+                max_concurrency,
+                cancel: None,
+            })
+            .await;
+
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                for task in &res.results {
+                    println!("===== [{}] {} =====", task.label, task.status);
+                    if let Some(run) = &task.run {
+                        println!("{}", run.result);
+                        if let Some(wt) = &run.worktree {
+                            eprintln!(
+                                "[agentmux worktree] {} file(s) changed (+{} -{}) at {}",
+                                wt.files_changed, wt.insertions, wt.deletions, wt.worktree_path
+                            );
+                            if let Some(v) = &wt.verify {
+                                eprintln!(
+                                    "[agentmux verify] `{}` {}",
+                                    v.command,
+                                    if v.passed { "passed" } else { "FAILED" }
+                                );
+                            }
+                        }
+                    }
+                    if let Some(err) = &task.error {
+                        println!("{err}");
+                    }
+                    println!();
+                }
+                eprintln!(
+                    "[agentmux parallel] status={} succeeded={} failed={} elapsed_ms={}",
+                    res.status, res.succeeded, res.failed, res.total_elapsed_ms
+                );
+            }
+            if res.status != "success" {
+                std::process::exit(1);
             }
         }
         Some(Commands::Tui {
@@ -480,6 +663,7 @@ async fn main() -> Result<()> {
             cwd,
             files,
             worktree,
+            verify,
             continue_on_error,
             list,
             json: as_json,
@@ -569,6 +753,7 @@ async fn main() -> Result<()> {
                     files,
                     stop_on_error,
                     default_worktree: worktree,
+                    default_verify: verify,
                     events: if as_json { None } else { Some(event_tx) },
                     cancel: None,
                 },
