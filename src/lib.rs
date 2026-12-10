@@ -194,7 +194,8 @@ enum Commands {
         /// Path to freemux.toml / agents.toml
         #[arg(long)]
         config: Option<PathBuf>,
-        /// Optional IDE whose session context to attach on startup (antigravity|claude|codex)
+        /// Optional source whose session context to attach on startup (antigravity|claude|codex|
+        /// freemux|opencode|kilo|cline|copilot|devin|kiro|deepseek)
         #[arg(long)]
         attach: Option<IdeKind>,
         /// Optional session ID or prefix when using --attach (defaults to latest)
@@ -210,7 +211,7 @@ enum Commands {
         #[arg(long)]
         raw: bool,
     },
-    /// Attach a local IDE session (Antigravity, Claude Code, Codex) and open the TUI on Run
+    /// Attach a local IDE or agent CLI session and open the TUI on Run
     Attach {
         /// Source IDE (antigravity | claude | codex)
         ide: IdeKind,
@@ -235,7 +236,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// List recent local IDE sessions (Antigravity, Claude Code, Codex)
+    /// List recent local IDE and agent CLI sessions
     Sessions {
         /// Optional IDE filter (antigravity | claude | codex)
         ide: Option<IdeKind>,
@@ -932,7 +933,7 @@ fn print_sessions(items: &[crate::sessions::IdeSession], as_json: bool) -> Resul
         return Ok(());
     }
     if items.is_empty() {
-        println!("No local IDE sessions found (checked Antigravity, Claude Code, Codex).");
+        println!("No local sessions found (checked IDE, freemux and agent CLI session stores).");
         return Ok(());
     }
     println!(

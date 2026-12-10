@@ -8,7 +8,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap};
 
-use crate::backends::is_image_path;
+use crate::backends::{BackendKind, PermissionMode, is_image_path};
+use super::mascot;
 use crate::sessions::{
     ContextMode, IdeKind, format_approx_tokens, format_relative_age, format_size_kb,
 };
@@ -39,6 +40,7 @@ const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 pub fn draw(frame: &mut Frame, app: &mut App) {
     set_active_theme(app.theme);
     app.hits.selectable_panes.clear();
+    app.mascot.hide();
     let area = frame.area();
     // Fill entire canvas with cohesive theme background.
     frame.render_widget(
@@ -88,6 +90,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_footer(frame, rows[3], app);
 
     capture_screen_buffer(frame.buffer_mut(), &mut app.screen);
+    // Drawn after the capture so it never ends up in copied text. `place` only
+    // ran if the Run tab drew its Activity panel; popups take precedence.
+    if app.question.is_none() && app.hits.file_picker.is_none() {
+        let working = app.active.is_some();
+        app.mascot
+            .render(frame.buffer_mut(), rows[2], working, mascot_palette());
+    }
     if let Some(sel) = app.selection
         && sel.dragging
     {
@@ -352,12 +361,14 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                             ("Ctrl+X", "cancel"),
                             ("↑↓/wheel", "scroll"),
                             ("F8", "thinking"),
+                            ("F9", "mascot"),
                         ]
                     } else {
                         &[
                             ("Esc×2 / Ctrl+X", "interrupt"),
                             ("↑↓/wheel", "scroll"),
                             ("F8", "thinking"),
+                            ("F9", "mascot"),
                             ("F7", "theme"),
                         ]
                     }
@@ -387,6 +398,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                         ("Ctrl+G", "session"),
                         ("Ctrl+N", "new thread"),
                         ("F8", "thinking"),
+                        ("F9", "mascot"),
                         ("F7", "theme"),
                     ]
                 } else {
@@ -465,7 +477,7 @@ fn draw_diff_modal(frame: &mut Frame, area: Rect, app: &mut App) {
                 Span::styled(
                     format!("{} file(s) ", modal.diff.files_changed),
                     Style::default()
-                        .fg(Color::White)
+                        .fg(th().text)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
@@ -484,7 +496,7 @@ fn draw_diff_modal(frame: &mut Frame, area: Rect, app: &mut App) {
                 Span::styled(
                     " [a / Enter] Apply patch ",
                     Style::default()
-                        .fg(Color::Black)
+                        .fg(th().ink_dark)
                         .bg(th().ok)
                         .add_modifier(Modifier::BOLD),
                 ),
@@ -492,7 +504,7 @@ fn draw_diff_modal(frame: &mut Frame, area: Rect, app: &mut App) {
                 Span::styled(
                     " [x] Discard ",
                     Style::default()
-                        .fg(Color::White)
+                        .fg(th().ink_dark)
                         .bg(th().err)
                         .add_modifier(Modifier::BOLD),
                 ),
@@ -500,7 +512,7 @@ fn draw_diff_modal(frame: &mut Frame, area: Rect, app: &mut App) {
                 Span::styled(
                     " [c] Copy path ",
                     Style::default()
-                        .fg(Color::Black)
+                        .fg(th().ink_dark)
                         .bg(th().accent)
                         .add_modifier(Modifier::BOLD),
                 ),
@@ -536,7 +548,7 @@ fn draw_diff_modal(frame: &mut Frame, area: Rect, app: &mut App) {
         } else if line.starts_with('-') {
             Style::default().fg(th().err)
         } else {
-            Style::default().fg(Color::White)
+            Style::default().fg(th().text)
         };
         diff_lines.push(Line::from(Span::styled(line.to_string(), style)));
     }
@@ -573,14 +585,14 @@ fn session_scan_placeholder(spinner: &str, secs: f32, tick: usize, width: usize)
         Line::from(""),
         Line::from(vec![
             Span::styled(format!(" {spinner} "), Style::default().fg(th().accent).add_modifier(Modifier::BOLD)),
-            Span::styled("Scanning local IDE sessions… ", Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+            Span::styled("Scanning local IDE sessions… ", Style::default().fg(th().text).add_modifier(Modifier::BOLD)),
             Span::styled(format!("{secs:.1}s"), Style::default().fg(th().dim)),
         ]),
         Line::from(""),
         Line::from(Span::styled(format!("   {bar}"), Style::default().fg(th().accent_cyan))),
         Line::from(""),
         Line::from(Span::styled(
-            "   Antigravity · Claude Code · Codex · freemux",
+            "   IDE, freemux and agent CLI sessions on this machine",
             Style::default().fg(th().dim),
         )),
         Line::from(Span::styled(
@@ -588,6 +600,24 @@ fn session_scan_placeholder(spinner: &str, secs: f32, tick: usize, width: usize)
             Style::default().fg(th().dim),
         )),
     ]
+}
+
+/// First and one-past-last filter pill to draw so that `active` fits in `room` columns.
+fn pill_window(widths: &[usize], active: usize, room: usize) -> (usize, usize) {
+    if widths.iter().sum::<usize>() <= room {
+        return (0, widths.len());
+    }
+    // Leave room for the `‹` and `›` markers.
+    let room = room.saturating_sub(4);
+    let mut start = 0;
+    while start < active && widths[start..=active].iter().sum::<usize>() > room {
+        start += 1;
+    }
+    let mut end = active + 1;
+    while end < widths.len() && widths[start..=end].iter().sum::<usize>() <= room {
+        end += 1;
+    }
+    (start, end)
 }
 
 fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -599,9 +629,9 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
         .loading_since
         .map(|since| since.elapsed().as_secs_f32());
 
-    let rows = Layout::vertical([Constraint::Length(4), Constraint::Min(6)]).split(area);
+    let rows = Layout::vertical([Constraint::Length(5), Constraint::Min(6)]).split(area);
 
-    // Top bar: IDE filter pills + live search input
+    // Top bar: source filter pills, extraction mode, live search input
     let filter_block = panel_block(
         " Attach IDE Session Context (0 IDE credits · local parse & secret redaction) ",
         true,
@@ -609,22 +639,34 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
     let filter_inner = filter_block.inner(rows[0]);
     frame.render_widget(filter_block, rows[0]);
 
-    let top_rows =
-        Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(filter_inner);
+    let top_rows = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .split(filter_inner);
 
-    let options: [(Option<IdeKind>, &str); 5] = [
-        (None, " All "),
-        (Some(IdeKind::Antigravity), " Antigravity "),
-        (Some(IdeKind::Claude), " Claude Code "),
-        (Some(IdeKind::Codex), " Codex "),
-        (Some(IdeKind::Freemux), " freemux "),
-    ];
-    let mut filter_spans = vec![Span::styled(" Filter (F2 / Alt+←→): ", Style::default().fg(th().dim))];
-    for (opt, label) in options {
-        let active = picker.filter == opt;
+    let options = picker.filter_options();
+    let labels: Vec<String> = options
+        .iter()
+        .map(|opt| format!(" {} ", opt.map_or("All", |kind| kind.label())))
+        .collect();
+    // Each pill is followed by one space.
+    let widths: Vec<usize> = labels.iter().map(|l| l.chars().count() + 1).collect();
+    let prefix = " Filter (F2 / Alt+←→): ";
+    let current = options.iter().position(|o| *o == picker.filter).unwrap_or(0);
+    let room = (top_rows[0].width as usize).saturating_sub(prefix.chars().count());
+    let (start, end) = pill_window(&widths, current, room);
+
+    let mut filter_spans = vec![Span::styled(prefix, Style::default().fg(th().dim))];
+    if start > 0 {
+        filter_spans.push(Span::styled("‹ ", Style::default().fg(th().accent)));
+    }
+    for (opt, label) in options.iter().zip(labels).take(end).skip(start) {
+        let active = picker.filter == *opt;
         let style = if active {
             Style::default()
-                .fg(Color::Black)
+                .fg(th().ink_dark)
                 .bg(th().accent)
                 .add_modifier(Modifier::BOLD)
         } else {
@@ -633,37 +675,42 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
         filter_spans.push(Span::styled(label, style));
         filter_spans.push(Span::raw(" "));
     }
-    filter_spans.push(Span::styled("  Mode (F3): ", Style::default().fg(th().dim)));
+    if end < options.len() {
+        filter_spans.push(Span::styled("›", Style::default().fg(th().accent)));
+    }
+    frame.render_widget(Paragraph::new(Line::from(filter_spans)), top_rows[0]);
+
+    let mut mode_spans = vec![Span::styled(" Mode (F3): ", Style::default().fg(th().dim))];
     for mode in [ContextMode::ChatOnly, ContextMode::FullTrace] {
         let active = picker.mode == mode;
         let style = if active {
             Style::default()
-                .fg(Color::Black)
+                .fg(th().ink_dark)
                 .bg(th().ok)
                 .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(th().dim)
         };
-        filter_spans.push(Span::styled(format!(" {} ", mode.label()), style));
-        filter_spans.push(Span::raw(" "));
+        mode_spans.push(Span::styled(format!(" {} ", mode.label()), style));
+        mode_spans.push(Span::raw(" "));
     }
     if loading_secs.is_some() {
-        filter_spans.push(Span::styled(
+        mode_spans.push(Span::styled(
             format!(" {spinner} scanning…"),
             Style::default().fg(th().warn).add_modifier(Modifier::BOLD),
         ));
     } else {
-        filter_spans.push(Span::styled(
+        mode_spans.push(Span::styled(
             format!(" ({}/{})", picker.filtered.len(), picker.all_sessions.len()),
             Style::default().fg(th().dim),
         ));
     }
-    frame.render_widget(Paragraph::new(Line::from(filter_spans)), top_rows[0]);
+    frame.render_widget(Paragraph::new(Line::from(mode_spans)), top_rows[1]);
 
     // Live search bar
     render_text_row(
         frame,
-        top_rows[1],
+        top_rows[2],
         " Search",
         &picker.search,
         !picker.preview_focus,
@@ -710,12 +757,7 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
                     let prefix = if selected { "▸ " } else { "  " };
                     let age = format_relative_age(s.modified_unix);
                     let raw_kb = format_size_kb(s.size_bytes);
-                    let tag = match s.ide {
-                        IdeKind::Antigravity => "AGY",
-                        IdeKind::Claude => "CLD",
-                        IdeKind::Codex => "CDX",
-                        IdeKind::Freemux => "MUX",
-                    };
+                    let tag = s.ide.tag();
                     let meta = format!("{prefix}[{tag}] {} {:>7} {:>8}  ", s.short_id, age, raw_kb);
                     let title_w = width.saturating_sub(meta.chars().count());
                     let title = truncate_end(&s.title, title_w);
@@ -729,19 +771,20 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
                         IdeKind::Claude => th().warn,
                         IdeKind::Codex => th().ok,
                         IdeKind::Freemux => th().accent_alt,
+                        _ => th().accent,
                     };
                     Some(Line::from(vec![
                         Span::styled(prefix, row_bg.fg(th().accent)),
                         Span::styled(format!("[{tag}] "), row_bg.fg(tag_fg).add_modifier(Modifier::BOLD)),
-                        Span::styled(format!("{} ", s.short_id), row_bg.fg(Color::White)),
+                        Span::styled(format!("{} ", s.short_id), row_bg.fg(th().text)),
                         Span::styled(format!("{age:>7} "), row_bg.fg(th().dim)),
                         Span::styled(format!("{raw_kb:>8}  "), row_bg.fg(th().accent_cyan)),
                         Span::styled(
                             title,
                             if selected {
-                                row_bg.fg(Color::White).add_modifier(Modifier::BOLD)
+                                row_bg.fg(th().text).add_modifier(Modifier::BOLD)
                             } else {
-                                row_bg.fg(Color::Gray)
+                                row_bg.fg(th().text_muted)
                             },
                         ),
                     ]))
@@ -764,11 +807,11 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
             } else if l.starts_with("## ") && (l.ends_with(". Tool") || l.ends_with(". Tool Output")) {
                 Style::default().fg(th().warn).add_modifier(Modifier::BOLD)
             } else if l.starts_with("# ") {
-                Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+                Style::default().fg(th().text).add_modifier(Modifier::BOLD)
             } else if l.starts_with("- ") || l == "---" || l.starts_with("_(") {
                 Style::default().fg(th().dim)
             } else {
-                Style::default().fg(Color::Gray)
+                Style::default().fg(th().text_muted)
             };
             Line::from(Span::styled(l.to_string(), style))
         })
@@ -919,6 +962,10 @@ fn draw_backends(frame: &mut Frame, area: Rect, app: &mut App) {
 
 fn draw_logo_hero(frame: &mut Frame, area: Rect, app: &App) {
     let mut lines = render_freemux_logo(th().bg_canvas);
+    // Sit the octopus left of the centred logo when there is room.
+    let logo_w = lines.first().map_or(0, |l| l.width()) as u16;
+    let margin = area.width.saturating_sub(logo_w) / 2;
+    let portrait_x = (margin >= mascot::WIDTH + 3).then(|| area.x + margin - mascot::WIDTH - 3);
     let ready = app.backends.iter().filter(|b| b.available).count();
     let total = app.backends.len();
     lines.push(Line::from(""));
@@ -959,6 +1006,9 @@ fn draw_logo_hero(frame: &mut Frame, area: Rect, app: &App) {
             .style(Style::default().bg(th().bg_canvas)),
         area,
     );
+    if let Some(x) = portrait_x {
+        mascot::draw_portrait(frame.buffer_mut(), x, area.y, mascot_palette());
+    }
 }
 
 fn backend_detail_lines(app: &App) -> Vec<Line<'static>> {
@@ -1753,7 +1803,7 @@ fn draw_role_editor(frame: &mut Frame, area: Rect, app: &mut App) {
     let width = prompt_inner.width as usize;
     let (wrapped, cur_y, cur_x) = draft.system_prompt.wrapped_view(width, height);
     let text_style = if selected_all {
-        Style::default().bg(th().accent).fg(Color::Black)
+        Style::default().bg(th().accent).fg(th().ink_dark)
     } else {
         Style::default()
     };
@@ -2150,7 +2200,7 @@ fn draw_file_picker(frame: &mut Frame, area: Rect, app: &mut App) {
                 } else if is_image_path(path) {
                     Style::default().fg(th().warn)
                 } else {
-                    Style::default().fg(Color::White)
+                    Style::default().fg(th().text)
                 };
                 Line::from(Span::styled(text, style))
             })
@@ -2184,6 +2234,9 @@ fn draw_form(frame: &mut Frame, area: Rect, app: &mut App) {
         if field.is_selector() {
             let value = selector_value(app, *field);
             render_selector_row(frame, row, field.label(), &value, focused);
+            if *field == FieldId::Permission {
+                render_permission_hint(frame, row, app, &value, focused);
+            }
         } else if *field == FieldId::IdeContext {
             render_ide_context_row(frame, row, field.label(), app.ide_context.as_ref(), focused);
         } else {
@@ -2331,6 +2384,48 @@ fn selector_value(app: &App, field: FieldId) -> String {
     }
 }
 
+/// What the effective permission lets the selected backend do.
+fn permission_hint(backend: Option<BackendKind>, mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::ReadOnly => "reads only · try safe-edit",
+        PermissionMode::SafeEdit => match backend {
+            Some(
+                BackendKind::Opencode
+                | BackendKind::Kilo
+                | BackendKind::Codex
+                | BackendKind::Cline
+                | BackendKind::Deepseek,
+            ) => "edits + commands",
+            _ => "edits · commands may need yolo",
+        },
+        PermissionMode::Yolo => "no limits · careful",
+    }
+}
+
+/// Dim explanation in the free space to the right of the Permission value.
+fn render_permission_hint(frame: &mut Frame, row: Rect, app: &App, value: &str, focused: bool) {
+    let arrows = if focused { 4 } else { 0 };
+    let used = LABEL_W + value.chars().count() + arrows + 2;
+    let width = (row.width as usize).saturating_sub(used);
+    if width < 10 {
+        return;
+    }
+    let hint = permission_hint(app.effective_backend(), app.effective_permission());
+    let area = Rect {
+        x: row.x + used as u16,
+        width: width as u16,
+        ..row
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            truncate_end(hint, width),
+            Style::default().fg(th().dim),
+        ))
+        .style(row_style(focused)),
+        area,
+    );
+}
+
 fn render_selector_row(frame: &mut Frame, row: Rect, label: &str, value: &str, focused: bool) {
     let width = (row.width as usize).saturating_sub(LABEL_W);
     let arrow = if focused { " ◂ ▸" } else { "" };
@@ -2358,7 +2453,7 @@ fn render_text_row(
         (truncate_end(ph, width), Style::default().fg(th().dim))
     } else {
         let style = if focused && input.is_all_selected() {
-            Style::default().bg(th().accent).fg(Color::Black)
+            Style::default().bg(th().accent).fg(th().ink_dark)
         } else {
             value_style(focused)
         };
@@ -2523,6 +2618,86 @@ fn render_prompt(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 }
 
+/// Shown one per run under the activity log. Keep each short enough for two narrow lines.
+pub(super) const TIPS: &[&str] = &[
+    "Worktree: on isolates edits until you press F6",
+    "Type @ in Prompt or Files to attach files",
+    "Alt+↑ recalls your last prompt",
+    "Ctrl+G attaches your IDE chat, no IDE credits",
+    "Chain deepseek->claude passes output along",
+    "F8 shows or hides agent thinking",
+    "F7 opens the theme picker",
+    "Esc twice or Ctrl+X interrupts a run",
+];
+
+/// Splits the tip off the bottom of the activity panel while a run is active.
+fn draw_tip(frame: &mut Frame, inner: Rect, app: &App) -> Rect {
+    if app.active.is_none() || inner.height < 5 {
+        return inner;
+    }
+    let tip = TIPS[app.tip_idx % TIPS.len()];
+    let text = format!("Tip: {tip}");
+    let rows = if text.chars().count() > inner.width as usize { 2 } else { 1 };
+    let [log, tip_area] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(rows)]).areas(inner);
+    frame.render_widget(
+        Paragraph::new(Span::styled(text, Style::default().fg(th().dim)))
+            .wrap(Wrap { trim: true }),
+        tip_area,
+    );
+    log
+}
+
+fn mascot_palette() -> mascot::Palette {
+    mascot::Palette {
+        body: th().logo_mux,
+        ok: th().ok,
+        err: th().err,
+        canvas: th().bg_canvas,
+        bubble: th().accent,
+        text: th().text,
+        wand: mascot_accent(th()),
+    }
+}
+
+/// The colour of the wand and the book cover: whichever theme colour stands
+/// out most from both the octopus and the white of the pages.
+fn mascot_accent(theme: Theme) -> Color {
+    let rgb = |c: Color| match c {
+        Color::Rgb(r, g, b) => [r, g, b],
+        _ => [0; 3],
+    };
+    let distance = |a: Color, b: Color| -> u32 {
+        let (a, b) = (rgb(a), rgb(b));
+        (0..3).map(|i| u32::from(a[i].abs_diff(b[i])).pow(2)).sum()
+    };
+    [theme.warn, theme.err, theme.accent_cyan, theme.accent]
+        .into_iter()
+        .max_by_key(|&c| distance(c, theme.logo_mux).min(distance(c, theme.text)))
+        .unwrap_or(theme.warn)
+}
+
+/// Most screen rows one log entry may take; the Result panel has the full text.
+const ACTIVITY_MAX_ROWS: usize = 3;
+
+/// Wrap a log entry, indenting continuation rows so entries stay apart.
+fn activity_rows(text: &str, width: usize) -> Vec<String> {
+    if text.chars().count() <= width {
+        return vec![text.to_string()];
+    }
+    let mut rows = wrap_words(text, width.saturating_sub(2));
+    let cut = rows.len() > ACTIVITY_MAX_ROWS;
+    rows.truncate(ACTIVITY_MAX_ROWS);
+    for row in rows.iter_mut().skip(1) {
+        row.insert_str(0, "  ");
+    }
+    if cut && let Some(last) = rows.last_mut() {
+        let kept: String = last.chars().take(width.saturating_sub(1)).collect();
+        *last = format!("{kept}…");
+    }
+    rows
+}
+
 fn draw_activity(frame: &mut Frame, area: Rect, app: &mut App) {
     let focused = app.run_focus == RunFocus::Activity;
     app.hits.activity = Some(area);
@@ -2530,6 +2705,14 @@ fn draw_activity(frame: &mut Frame, area: Rect, app: &mut App) {
     let block = panel_block(" Activity ", focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    let mut inner = draw_tip(frame, inner, app);
+    // Give the mascot its own lane so it never sits on log text.
+    if let Some(lane_h) = app.mascot.fit(inner.width, inner.height) {
+        let [log, lane] =
+            Layout::vertical([Constraint::Min(1), Constraint::Length(lane_h)]).areas(inner);
+        app.mascot.place(Some(lane));
+        inner = log;
+    }
 
     let height = inner.height as usize;
     let width = inner.width as usize;
@@ -2539,26 +2722,32 @@ fn draw_activity(frame: &mut Frame, area: Rect, app: &mut App) {
 
     let show_thinking = app.show_thinking;
     let is_visible = |k: ActivityKind| show_thinking || k != ActivityKind::Thinking;
-    let total = app.activity.iter().filter(|l| is_visible(l.kind)).count();
-    let max_back = total.saturating_sub(height);
-    if app.activity_back > max_back {
-        app.activity_back = max_back;
+    // Newest first, wrapping only as many entries as the scroll position needs.
+    let needed = height.saturating_add(app.activity_back);
+    let mut rows: Vec<Line> = Vec::new();
+    for entry in app.activity.iter().rev().filter(|l| is_visible(l.kind)) {
+        if rows.len() >= needed {
+            break;
+        }
+        let text = if entry.kind == ActivityKind::Thinking {
+            format!("∴ {}", entry.text)
+        } else {
+            entry.text.clone()
+        };
+        rows.extend(
+            activity_rows(&text, width)
+                .into_iter()
+                .rev()
+                .map(|row| Line::from(Span::styled(row, kind_style(entry.kind)))),
+        );
     }
-    let start = total.saturating_sub(height + app.activity_back);
-    let lines: Vec<Line> = app
-        .activity
-        .iter()
-        .filter(|l| is_visible(l.kind))
-        .skip(start)
-        .map(|l| {
-            let text = if l.kind == ActivityKind::Thinking {
-                format!("∴ {}", l.text)
-            } else {
-                l.text.clone()
-            };
-            Line::from(Span::styled(truncate_end(&text, width), kind_style(l.kind)))
-        })
+    app.activity_back = app.activity_back.min(rows.len().saturating_sub(height));
+    let mut lines: Vec<Line> = rows
+        .into_iter()
+        .skip(app.activity_back)
+        .take(height)
         .collect();
+    lines.reverse();
     frame.render_widget(Paragraph::new(lines), inner);
     register_selectable(app, inner);
 }
@@ -2597,7 +2786,7 @@ fn draw_result(frame: &mut Frame, area: Rect, app: &mut App) {
                 Span::styled("● ", Style::default().fg(th().accent_alt)),
                 Span::styled("Enter  ", Style::default().fg(th().text).add_modifier(Modifier::BOLD)),
                 Span::styled(
-                    "Run prompt on 7 CLIs · Shift+Enter newline",
+                    format!("Run prompt on {} CLIs · Shift+Enter newline", BackendKind::all().len()),
                     Style::default().fg(th().text_muted),
                 ),
             ]));
@@ -2654,7 +2843,7 @@ fn result_lines(app: &App) -> Vec<Line<'static>> {
                 for line in app.result_prompt.lines().take(8) {
                     lines.push(Line::from(Span::styled(
                         line.to_string(),
-                        Style::default().fg(Color::White),
+                        Style::default().fg(th().text),
                     )));
                 }
             }
@@ -3124,6 +3313,16 @@ fn kind_style(kind: ActivityKind) -> Style {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn long_activity_entry_wraps_to_at_most_three_rows() {
+        assert_eq!(activity_rows("kısa  satır", 20), vec!["kısa  satır"]);
+        assert_eq!(activity_rows("aaaa bbbb cccc", 10), vec!["aaaa", "  bbbb", "  cccc"]);
+        let rows = activity_rows(&"uzun ".repeat(40), 12);
+        assert_eq!(rows.len(), ACTIVITY_MAX_ROWS);
+        assert!(rows[2].ends_with('…'), "{rows:?}");
+        assert!(rows.iter().all(|r| r.chars().count() <= 12), "{rows:?}");
+    }
+
     use super::*;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -3201,6 +3400,68 @@ mod tests {
         assert!(screen.contains("3. Type your own answer"));
         assert!(screen.contains("enter confirm"));
         assert!(screen.contains("esc dismiss"));
+    }
+
+    #[test]
+    fn run_form_explains_the_selected_permission() {
+        let mut app = test_app();
+        app.tab = Tab::Run;
+        app.backend_idx = 1; // opencode
+        let screen = rows(&render(&mut app, 120, 36), 120).join("\n");
+        assert!(screen.contains("reads only"), "{screen}");
+
+        app.perm_idx = 2; // safe-edit
+        let screen = rows(&render(&mut app, 120, 36), 120).join("\n");
+        assert!(screen.contains("edits + commands"), "{screen}");
+    }
+
+    fn running_app(tip_idx: usize) -> App {
+        let mut app = test_app();
+        app.tab = Tab::Run;
+        app.tip_idx = tip_idx;
+        app.active = Some(crate::tui::app::ActiveRun {
+            label: "opencode".to_string(),
+            backend: BackendKind::Opencode,
+            prompt: "do it".to_string(),
+            started: std::time::Instant::now(),
+            cancel_requested: false,
+        });
+        app
+    }
+
+    #[test]
+    fn activity_shows_the_picked_tip() {
+        for i in [0, 1, TIPS.len() - 1] {
+            let screen = render(&mut running_app(i), 120, 36);
+            assert!(screen.contains(&format!("Tip: {}", TIPS[i])));
+        }
+    }
+
+    #[test]
+    fn tips_stay_readable_on_a_narrow_terminal() {
+        for (i, tip) in TIPS.iter().enumerate() {
+            let screen = render(&mut running_app(i), 80, 24);
+            let last_word = tip.split_whitespace().last().unwrap();
+            assert!(screen.contains("Tip: "), "{tip}");
+            assert!(screen.contains(last_word), "cut off: {tip}");
+        }
+    }
+
+    #[test]
+    fn no_tip_when_idle_or_when_the_panel_is_too_short() {
+        let mut idle = test_app();
+        idle.tab = Tab::Run;
+        assert!(!render(&mut idle, 120, 36).contains("Tip: "));
+        assert!(!render(&mut running_app(1), 80, 12).contains("Tip: "));
+    }
+
+    #[test]
+    fn welcome_screen_states_the_real_cli_count() {
+        let mut app = test_app();
+        app.tab = Tab::Run;
+        let screen = render(&mut app, 140, 40);
+        let expected = format!("on {} CLIs", BackendKind::all().len());
+        assert!(screen.contains(&expected), "{screen}");
     }
 
     #[test]
@@ -3446,6 +3707,52 @@ mod tests {
         assert!(done.contains("No local IDE sessions found"));
     }
 
+    fn picker_session(ide: IdeKind, id: &str) -> crate::sessions::IdeSession {
+        crate::sessions::IdeSession {
+            ide,
+            id: id.to_string(),
+            short_id: id.to_string(),
+            title: format!("title {id}"),
+            cwd: None,
+            source_path: std::path::PathBuf::from("C:/tmp/none.jsonl"),
+            modified_unix: u64::MAX / 2,
+            size_bytes: 10,
+        }
+    }
+
+    #[test]
+    fn session_picker_filter_row_shows_only_sources_with_sessions() {
+        let mut app = test_app();
+        app.session_picker = Some(super::super::app::SessionPicker::from_sessions(
+            None,
+            vec![picker_session(IdeKind::Opencode, "aa11"), picker_session(IdeKind::Kilo, "bb22")],
+        ));
+        let text = render(&mut app, 150, 40);
+        let filter = text.lines().find(|l| l.contains("Filter (F2")).unwrap();
+        assert!(filter.contains("All") && filter.contains("OpenCode") && filter.contains("Kilo"), "{filter}");
+        assert!(!filter.contains("Antigravity") && !filter.contains("Cline"), "{filter}");
+        assert!(text.contains("[OPC]") && text.contains("[KLO]"), "{text}");
+        assert!(text.contains("Mode (F3)") && text.contains("(2/2)"), "{text}");
+    }
+
+    #[test]
+    fn session_picker_scrolls_the_filter_row_to_the_active_source() {
+        let mut app = test_app();
+        let all = IdeKind::all()
+            .iter()
+            .enumerate()
+            .map(|(i, &ide)| picker_session(ide, &format!("s{i}")))
+            .collect();
+        app.session_picker = Some(super::super::app::SessionPicker::from_sessions(
+            Some(IdeKind::Deepseek),
+            all,
+        ));
+        let text = render(&mut app, 100, 40);
+        let filter = text.lines().find(|l| l.contains("Filter (F2")).unwrap();
+        assert!(filter.contains("DeepSeek"), "active source scrolled out of view: {filter}");
+        assert!(filter.contains('‹'), "no marker for the hidden sources: {filter}");
+    }
+
     #[test]
     fn session_picker_and_ide_ctx_show_kb_and_token_sizes() {
         let dir = tempfile::tempdir().unwrap();
@@ -3540,7 +3847,7 @@ mod tests {
         let mut app = test_app();
         app.open_theme_modal();
         let text = render(&mut app, 130, 40);
-        assert!(text.contains("Theme Picker (12 themes)"));
+        assert!(text.contains("Theme Picker (22 themes)"));
         assert!(text.contains("Tokyo Night"));
         assert!(text.contains("Dracula Vivid"));
         assert!(text.contains("Matrix Phosphor"));

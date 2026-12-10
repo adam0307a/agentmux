@@ -12,13 +12,15 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 use serde_json::Value;
 
+mod cli;
+
 use crate::config::home_dir;
 
-/// Supported manager IDEs whose local session logs `freemux` can attach.
+/// Manager IDEs and agent CLIs whose local session logs `freemux` can attach.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum IdeKind {
@@ -26,6 +28,13 @@ pub enum IdeKind {
     Claude,
     Codex,
     Freemux,
+    Opencode,
+    Kilo,
+    Cline,
+    Copilot,
+    Devin,
+    Kiro,
+    Deepseek,
 }
 
 impl IdeKind {
@@ -35,6 +44,13 @@ impl IdeKind {
             IdeKind::Claude,
             IdeKind::Codex,
             IdeKind::Freemux,
+            IdeKind::Opencode,
+            IdeKind::Kilo,
+            IdeKind::Cline,
+            IdeKind::Copilot,
+            IdeKind::Devin,
+            IdeKind::Kiro,
+            IdeKind::Deepseek,
         ]
     }
 
@@ -44,7 +60,39 @@ impl IdeKind {
             IdeKind::Claude => "Claude Code",
             IdeKind::Codex => "Codex",
             IdeKind::Freemux => "freemux",
+            IdeKind::Opencode => "OpenCode",
+            IdeKind::Kilo => "Kilo",
+            IdeKind::Cline => "Cline",
+            IdeKind::Copilot => "Copilot",
+            IdeKind::Devin => "Devin",
+            IdeKind::Kiro => "Kiro",
+            IdeKind::Deepseek => "DeepSeek",
         }
+    }
+
+    /// Three-letter badge shown in the session list.
+    pub const fn tag(self) -> &'static str {
+        match self {
+            IdeKind::Antigravity => "AGY",
+            IdeKind::Claude => "CLD",
+            IdeKind::Codex => "CDX",
+            IdeKind::Freemux => "MUX",
+            IdeKind::Opencode => "OPC",
+            IdeKind::Kilo => "KLO",
+            IdeKind::Cline => "CLN",
+            IdeKind::Copilot => "COP",
+            IdeKind::Devin => "DVN",
+            IdeKind::Kiro => "KRO",
+            IdeKind::Deepseek => "DSK",
+        }
+    }
+
+    /// Worker CLIs are read by the `cli` submodule instead of the IDE log parsers.
+    const fn is_worker_cli(self) -> bool {
+        !matches!(
+            self,
+            IdeKind::Antigravity | IdeKind::Claude | IdeKind::Codex | IdeKind::Freemux
+        )
     }
 
     pub const fn slug(self) -> &'static str {
@@ -53,6 +101,13 @@ impl IdeKind {
             IdeKind::Claude => "claude",
             IdeKind::Codex => "codex",
             IdeKind::Freemux => "freemux",
+            IdeKind::Opencode => "opencode",
+            IdeKind::Kilo => "kilo",
+            IdeKind::Cline => "cline",
+            IdeKind::Copilot => "copilot",
+            IdeKind::Devin => "devin",
+            IdeKind::Kiro => "kiro",
+            IdeKind::Deepseek => "deepseek",
         }
     }
 }
@@ -72,8 +127,16 @@ impl FromStr for IdeKind {
             "claude" | "claude-code" | "claudecode" | "cc" => Ok(IdeKind::Claude),
             "codex" | "cx" => Ok(IdeKind::Codex),
             "freemux" | "mux" => Ok(IdeKind::Freemux),
+            "opencode" | "oc" => Ok(IdeKind::Opencode),
+            "kilo" | "kilo-code" | "kilocode" => Ok(IdeKind::Kilo),
+            "cline" => Ok(IdeKind::Cline),
+            "copilot" => Ok(IdeKind::Copilot),
+            "devin" => Ok(IdeKind::Devin),
+            "kiro" | "kiro-cli" => Ok(IdeKind::Kiro),
+            "deepseek" | "dsh" => Ok(IdeKind::Deepseek),
             other => Err(anyhow!(
-                "Unknown IDE '{other}'. Expected one of: antigravity, claude, codex, freemux"
+                "Unknown source '{other}'. Expected one of: {}",
+                IdeKind::all().iter().map(|k| k.slug()).collect::<Vec<_>>().join(", ")
             )),
         }
     }
@@ -146,39 +209,55 @@ pub const DEFAULT_CONTEXT_MAX_CHARS: usize = 96_000;
 /// Character budget for `Full trace` Markdown context (messages + tool calls/outputs).
 pub const FULL_TRACE_MAX_CHARS: usize = 180_000;
 
-/// Discover recent local IDE sessions sorted newest-first.
+/// Discover recent local sessions sorted newest-first, at most `limit` in total (`0` = no cap).
 pub fn discover_sessions(filter: Option<IdeKind>, limit: usize) -> Vec<IdeSession> {
+    let per_source = if limit == 0 { 200 } else { limit.max(60) };
+    let mut sessions = discover_per_source(filter, per_source);
+    if limit > 0 {
+        sessions.truncate(limit);
+    }
+    sessions
+}
+
+/// Up to `per_source` sessions from every source, newest first. The cap is per source, so a
+/// busy IDE never pushes the sessions of a rarely used CLI out of the list.
+pub fn discover_per_source(filter: Option<IdeKind>, per_source: usize) -> Vec<IdeSession> {
     let Some(home) = home_dir() else {
         return Vec::new();
     };
-    let mut sessions = Vec::new();
-    let kinds: &[IdeKind] = match filter {
-        Some(IdeKind::Antigravity) => &[IdeKind::Antigravity],
-        Some(IdeKind::Claude) => &[IdeKind::Claude],
-        Some(IdeKind::Codex) => &[IdeKind::Codex],
-        Some(IdeKind::Freemux) => &[IdeKind::Freemux],
+    let kinds = match &filter {
+        Some(kind) => std::slice::from_ref(kind),
         None => IdeKind::all(),
     };
+    scan_sources(&cli::Roots::from_env(home), kinds, per_source)
+}
 
-    let per_ide = if limit == 0 { 200 } else { limit.max(60) };
-    for &kind in kinds {
-        match kind {
-            IdeKind::Antigravity => sessions.extend(scan_antigravity_sessions(&home, per_ide)),
-            IdeKind::Claude => sessions.extend(scan_claude_sessions(&home, per_ide)),
-            IdeKind::Codex => sessions.extend(scan_codex_sessions(&home, per_ide)),
-            IdeKind::Freemux => sessions.extend(scan_freemux_sessions(per_ide)),
-        }
-    }
-
+/// Scan the given sources side by side, one thread each.
+fn scan_sources(roots: &cli::Roots, kinds: &[IdeKind], per_source: usize) -> Vec<IdeSession> {
+    let mut sessions: Vec<IdeSession> = std::thread::scope(|scope| {
+        let workers: Vec<_> = kinds
+            .iter()
+            .map(|&kind| scope.spawn(move || scan_source(roots, kind, per_source)))
+            .collect();
+        // A reader that panics loses its own source, never the whole list.
+        workers.into_iter().flat_map(|w| w.join().unwrap_or_default()).collect()
+    });
     sessions.sort_by(|a, b| {
         b.modified_unix
             .cmp(&a.modified_unix)
             .then_with(|| a.id.cmp(&b.id))
     });
-    if limit > 0 && sessions.len() > limit {
-        sessions.truncate(limit);
-    }
     sessions
+}
+
+fn scan_source(roots: &cli::Roots, kind: IdeKind, max: usize) -> Vec<IdeSession> {
+    match kind {
+        IdeKind::Antigravity => scan_antigravity_sessions(&roots.home, max),
+        IdeKind::Claude => scan_claude_sessions(&roots.home, max),
+        IdeKind::Codex => scan_codex_sessions(&roots.home, max),
+        IdeKind::Freemux => scan_freemux_sessions(max),
+        _ => cli::scan(kind, roots, max),
+    }
 }
 
 /// Find a specific IDE session by ID, ID prefix, substring, or `"latest"` (default when omitted).
@@ -239,6 +318,16 @@ pub fn export_session_context(
     raw: bool,
 ) -> Result<PathBuf> {
     if raw {
+        // Databases hold every session in one file, and DeepSeek logs are compressed.
+        if matches!(
+            session.ide,
+            IdeKind::Opencode | IdeKind::Kilo | IdeKind::Devin | IdeKind::Deepseek
+        ) {
+            bail!(
+                "--raw is not available for {}: it has no per-session text log. Omit --raw.",
+                session.ide.label()
+            );
+        }
         return Ok(session.source_path.clone());
     }
     let md = extract_clean_markdown(session, mode, mode.default_max_chars())?;
@@ -270,6 +359,10 @@ pub fn extract_clean_markdown(
         .unwrap_or_else(|| {
             format!("# freemux Thread ({})\n\n_(empty thread)_\n", session.short_id)
         }));
+    }
+    if session.ide.is_worker_cli() {
+        let turns = cli::turns(session, mode)?;
+        return Ok(format_turns_markdown(session, mode, &turns, max_chars));
     }
     let content = fs::read_to_string(&session.source_path).with_context(|| {
         format!(
@@ -328,12 +421,13 @@ pub fn format_approx_tokens(bytes: u64) -> String {
 // ----- directory scanners ---------------------------------------------------
 
 fn scan_antigravity_sessions(home: &Path, max_real: usize) -> Vec<IdeSession> {
-    let brain = home.join(".gemini").join("antigravity").join("brain");
-    let Ok(rd) = fs::read_dir(&brain) else {
-        return Vec::new();
-    };
     let mut candidates: Vec<(u64, u64, String, PathBuf)> = Vec::new();
-    for entry in rd.flatten() {
+    // The `agy` CLI writes the same transcripts as the IDE, in a folder of its own.
+    let entries = ["antigravity", "antigravity-cli"]
+        .iter()
+        .filter_map(|app| fs::read_dir(home.join(".gemini").join(app).join("brain")).ok())
+        .flatten();
+    for entry in entries.flatten() {
         let dir = entry.path();
         if !dir.is_dir() {
             continue;
@@ -621,6 +715,7 @@ fn peek_session_summary(ide: IdeKind, path: &Path) -> Option<(String, Option<Str
             IdeKind::Freemux => {
                 trimmed.contains("\"type\":\"thread\"") || trimmed.contains("\"type\":\"turn\"")
             }
+            _ => false,
         };
         if !relevant {
             continue;
@@ -833,12 +928,13 @@ fn parse_full_trace_turns(ide: IdeKind, v: &Value, out: &mut Vec<Turn>) {
                 }
             }
         }
+        // Worker CLI records are parsed by the `cli` submodule.
+        _ => {}
     }
 }
 
 fn extract_cwd_from_record(ide: IdeKind, v: &Value) -> Option<String> {
     match ide {
-        IdeKind::Antigravity => None,
         IdeKind::Claude | IdeKind::Freemux => v
             .get("cwd")
             .and_then(Value::as_str)
@@ -857,6 +953,7 @@ fn extract_cwd_from_record(ide: IdeKind, v: &Value) -> Option<String> {
                 None
             }
         }
+        _ => None,
     }
 }
 
@@ -878,6 +975,7 @@ fn parse_single_turn(ide: IdeKind, v: &Value) -> Option<Turn> {
                 None
             }
         }
+        _ => None,
     }
 }
 
@@ -1175,6 +1273,94 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_lines(path: PathBuf, lines: &str) -> PathBuf {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, lines).unwrap();
+        path
+    }
+
+    fn copilot_session(home: &Path, id: &str) -> PathBuf {
+        write_lines(
+            home.join(".copilot").join("session-state").join(id).join("events.jsonl"),
+            "{\"type\":\"user.message\",\"data\":{\"content\":\"hello from copilot\"}}
+",
+        )
+    }
+
+    #[test]
+    fn markdown_of_a_worker_cli_session_comes_from_its_store() {
+        let home = tempfile::tempdir().unwrap();
+        copilot_session(home.path(), "c1");
+        let found = scan_sources(&cli::Roots::under(home.path()), &[IdeKind::Copilot], 10);
+        let md = extract_clean_markdown(&found[0], ContextMode::ChatOnly, 10_000).unwrap();
+        assert!(md.contains("Source IDE: copilot"), "{md}");
+        assert!(md.contains("## 1. User
+hello from copilot"), "{md}");
+    }
+
+    #[test]
+    fn raw_export_is_refused_when_there_is_no_text_log() {
+        let session = |ide| IdeSession {
+            ide,
+            id: "s".into(),
+            short_id: "s".into(),
+            title: "t".into(),
+            cwd: None,
+            source_path: PathBuf::from("C:/tmp/store"),
+            modified_unix: 0,
+            size_bytes: 0,
+        };
+        for ide in [IdeKind::Opencode, IdeKind::Kilo, IdeKind::Devin, IdeKind::Deepseek] {
+            let err = export_session_context(&session(ide), ContextMode::ChatOnly, true).unwrap_err();
+            assert!(err.to_string().contains("--raw"), "{err}");
+        }
+        let plain = export_session_context(&session(IdeKind::Copilot), ContextMode::ChatOnly, true);
+        assert_eq!(plain.unwrap(), PathBuf::from("C:/tmp/store"));
+    }
+
+    #[test]
+    fn antigravity_cli_sessions_are_listed_with_the_ide_ones() {
+        let home = tempfile::tempdir().unwrap();
+        for (app, id) in [("antigravity", "from-ide"), ("antigravity-cli", "from-cli")] {
+            write_lines(
+                home.path()
+                    .join(".gemini")
+                    .join(app)
+                    .join("brain")
+                    .join(id)
+                    .join(".system_generated")
+                    .join("logs")
+                    .join("transcript.jsonl"),
+                "{\"type\":\"USER_INPUT\",\"content\":\"hi\"}
+",
+            );
+        }
+        let found = scan_sources(&cli::Roots::under(home.path()), &[IdeKind::Antigravity], 10);
+        let mut ids: Vec<&str> = found.iter().map(|s| s.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["from-cli", "from-ide"]);
+    }
+
+    #[test]
+    fn the_limit_is_per_source_so_quiet_sources_stay_listed() {
+        let home = tempfile::tempdir().unwrap();
+        copilot_session(home.path(), "c1");
+        copilot_session(home.path(), "c2");
+        write_lines(
+            home.path().join(".claude").join("projects").join("p").join("abc.jsonl"),
+            "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}
+",
+        );
+        let found = scan_sources(
+            &cli::Roots::under(home.path()),
+            &[IdeKind::Claude, IdeKind::Copilot],
+            1,
+        );
+        let mut kinds: Vec<&str> = found.iter().map(|s| s.ide.slug()).collect();
+        kinds.sort_unstable();
+        assert_eq!(kinds, ["claude", "copilot"]);
+    }
 
     #[test]
     fn parses_antigravity_turns_and_redacts_api_keys() {

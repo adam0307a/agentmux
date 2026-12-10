@@ -2,6 +2,7 @@
 
 mod activity;
 mod app;
+mod mascot;
 mod question;
 mod text;
 mod theme;

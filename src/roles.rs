@@ -482,7 +482,7 @@ fn unquote(s: &str) -> String {
     }
 }
 
-fn parse_permission(raw: &str) -> Option<PermissionMode> {
+pub(crate) fn parse_permission(raw: &str) -> Option<PermissionMode> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "read-only" | "readonly" | "plan" => Some(PermissionMode::ReadOnly),
         "safe-edit" | "safeedit" | "edit" | "auto_edit" => Some(PermissionMode::SafeEdit),

@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use super::mascot::{Mascot, Reaction, Size};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -18,11 +19,12 @@ use crate::config::{AgentRoleConfig, AppConfig};
 use crate::mcp::server::{RunAgentArgs, resolve_run_request};
 use crate::memory::{self, FreemuxThread, ImportedSessionSnapshot, MemoryMode};
 use crate::process::ProcessEvent;
+use crate::roles::parse_permission;
 use crate::roles::{
     ImportedRole, RoleTemplate, builtin_templates, load_roles_from_path, unique_role_name,
 };
 use crate::sessions::{
-    ContextMode, IdeKind, IdeSession, discover_sessions, export_session_context,
+    ContextMode, IdeKind, IdeSession, discover_per_source, export_session_context,
     extract_clean_markdown, format_approx_tokens, format_size_kb,
 };
 use crate::skills::{
@@ -432,6 +434,11 @@ pub struct HistoryEntry {
     pub result: String,
 }
 
+/// Good enough for picking a tip; a v4 UUID spares a dependency on `rand`.
+fn random_number() -> usize {
+    uuid::Uuid::new_v4().as_u128() as usize
+}
+
 #[derive(Debug)]
 pub struct ActiveRun {
     pub label: String,
@@ -545,7 +552,7 @@ pub struct AttachedIdeContext {
     pub size_bytes: u64,
 }
 
-/// Interactive `Ctrl+G` modal for searching & picking a local Antigravity / Claude Code / Codex session.
+/// Interactive `Ctrl+G` modal for searching & picking a local IDE, freemux or agent CLI session.
 #[derive(Debug, Clone)]
 pub struct SessionPicker {
     pub filter: Option<IdeKind>,
@@ -613,17 +620,25 @@ impl SessionPicker {
         self.rebuild_filtered();
     }
 
+    /// `All` plus every source that has a session here (and the active one, even if empty).
+    pub fn filter_options(&self) -> Vec<Option<IdeKind>> {
+        std::iter::once(None)
+            .chain(
+                IdeKind::all()
+                    .iter()
+                    .filter(|&&kind| {
+                        self.filter == Some(kind) || self.all_sessions.iter().any(|s| s.ide == kind)
+                    })
+                    .map(|&kind| Some(kind)),
+            )
+            .collect()
+    }
+
     pub fn cycle_filter(&mut self, delta: isize) {
-        const OPTIONS: [Option<IdeKind>; 5] = [
-            None,
-            Some(IdeKind::Antigravity),
-            Some(IdeKind::Claude),
-            Some(IdeKind::Codex),
-            Some(IdeKind::Freemux),
-        ];
-        let cur = OPTIONS.iter().position(|o| *o == self.filter).unwrap_or(0);
-        let next = (cur as isize + delta).rem_euclid(OPTIONS.len() as isize) as usize;
-        self.filter = OPTIONS[next];
+        let options = self.filter_options();
+        let cur = options.iter().position(|o| *o == self.filter).unwrap_or(0);
+        let next = (cur as isize + delta).rem_euclid(options.len() as isize) as usize;
+        self.filter = options[next];
         self.rebuild_filtered();
     }
 
@@ -860,6 +875,10 @@ pub struct App {
     pub show_thinking: bool,
     pub should_quit: bool,
     pub tick: usize,
+    /// The octopus in the Activity panel.
+    pub(super) mascot: Mascot,
+    /// Tip shown under the activity log; picked at random for each run.
+    pub tip_idx: usize,
 
     pub backends: Vec<BackendInfo>,
     pub backend_sel: usize,
@@ -885,6 +904,10 @@ pub struct App {
     pub role_idx: usize,
     pub backend_idx: usize,
     pub perm_idx: usize,
+    /// Where the Run form's permission choice is remembered (`None` in tests).
+    permission_path: Option<PathBuf>,
+    /// The remembered choice; it applies only while no role is selected.
+    remembered_perm_idx: usize,
     pub worktree_enabled: bool,
     pub chain: TextInput,
     pub model: TextInput,
@@ -951,7 +974,7 @@ impl App {
             .map(|p| p.display().to_string())
             .unwrap_or_default();
 
-        Self {
+        let mut app = Self {
             cfg,
             tab: Tab::Backends,
             theme: if cfg!(test) {
@@ -962,6 +985,17 @@ impl App {
             show_thinking: true,
             should_quit: false,
             tick: 0,
+            mascot: {
+                let mut mascot = Mascot::default();
+                if !cfg!(test)
+                    && let Some(size) = super::theme::load_saved_mascot_size()
+                        .and_then(|name| Size::from_name(&name))
+                {
+                    mascot.set_size(size);
+                }
+                mascot
+            },
+            tip_idx: random_number() % super::ui::TIPS.len(),
             backends,
             backend_sel: 0,
             deepseek_default_model: crate::backends::deepseek::detect_active_model_label(),
@@ -981,6 +1015,8 @@ impl App {
             role_idx: 0,
             backend_idx,
             perm_idx: 0,
+            permission_path: None,
+            remembered_perm_idx: 0,
             worktree_enabled: false,
             chain: TextInput::default(),
             model: TextInput::default(),
@@ -1018,7 +1054,52 @@ impl App {
             screen: ScreenBuffer::default(),
             selection: None,
             last_copied_text: None,
+        };
+        if !cfg!(test)
+            && let Some(path) = super::theme::permission_file_path()
+        {
+            app.restore_permission(path);
         }
+        app
+    }
+
+    /// Load the remembered permission choice and keep saving later changes there.
+    pub fn restore_permission(&mut self, path: PathBuf) {
+        self.remembered_perm_idx = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| parse_permission(&raw))
+            .and_then(|p| PERMISSIONS.iter().position(|x| *x == p))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        self.perm_idx = self.remembered_perm_idx;
+        self.permission_path = Some(path);
+    }
+
+    /// Save the choice the user just made; errors are ignored like for the theme.
+    fn remember_permission(&mut self) {
+        self.remembered_perm_idx = self.perm_idx;
+        if let Some(path) = &self.permission_path {
+            let value = self
+                .permission_choice()
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "default".to_string());
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(path, format!("{value}\n"));
+        }
+    }
+
+    /// Permission a run would get: the explicit choice, else the role's, else the config default.
+    pub fn effective_permission(&self) -> PermissionMode {
+        self.permission_choice()
+            .or_else(|| {
+                self.role_idx
+                    .checked_sub(1)
+                    .and_then(|i| self.roles.get(i))
+                    .and_then(|(_, role)| role.permission)
+            })
+            .unwrap_or(self.cfg.defaults.permission)
     }
 
     /// Apply IDE session context or Cwd override supplied via CLI `freemux attach`.
@@ -1172,9 +1253,20 @@ impl App {
 
     fn set_selector_index(&mut self, field: FieldId, idx: usize) {
         match field {
-            FieldId::Role => self.role_idx = idx,
+            FieldId::Role => {
+                self.role_idx = idx;
+                // A role brings its own permission; the remembered one must not widen it.
+                if self.perm_idx == self.remembered_perm_idx || idx == 0 {
+                    self.perm_idx = if idx == 0 { self.remembered_perm_idx } else { 0 };
+                }
+            }
             FieldId::Backend => self.backend_idx = idx,
-            FieldId::Permission => self.perm_idx = idx,
+            FieldId::Permission => {
+                self.perm_idx = idx;
+                if self.role_idx == 0 {
+                    self.remember_permission();
+                }
+            }
             FieldId::Worktree => self.worktree_enabled = idx != 0,
             FieldId::Memory => self.memory_mode = MemoryMode::from_index(idx),
             _ => {}
@@ -1222,8 +1314,23 @@ impl App {
         }
     }
 
+    /// Remember the new mascot size and say what happened.
+    fn mascot_size_changed(&mut self) {
+        let name = self.mascot.size().name();
+        if !cfg!(test) {
+            super::theme::save_mascot_size(name);
+        }
+        let note = if self.mascot.size_fits() {
+            ""
+        } else {
+            " (needs a taller terminal)"
+        };
+        self.set_status(format!("Mascot: {name}{note}"), MsgKind::Info);
+    }
+
     pub fn on_tick(&mut self) {
         self.tick = self.tick.wrapping_add(1);
+        self.mascot.on_tick();
         if self
             .esc_interrupt_at
             .is_some_and(|t| t.elapsed() > ESC_INTERRUPT_WINDOW)
@@ -1631,6 +1738,11 @@ impl App {
             }
         }
 
+        if !ctrl && !alt && key.code == KeyCode::F(9) {
+            self.mascot.cycle_size();
+            self.mascot_size_changed();
+            return;
+        }
         if !ctrl && !alt && key.code == KeyCode::F(8) {
             self.show_thinking = !self.show_thinking;
             self.activity_back = 0;
@@ -2336,6 +2448,33 @@ impl App {
             .unwrap_or(false)
         };
 
+        match mouse.kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                if self.mascot.contains(mouse.column, mouse.row) =>
+            {
+                let before = self.mascot.size();
+                self.mascot
+                    .step_size(mouse.kind == MouseEventKind::ScrollUp);
+                if self.mascot.size() != before {
+                    self.mascot_size_changed();
+                }
+                return;
+            }
+            MouseEventKind::Down(MouseButton::Left)
+                if self.mascot.grab(mouse.column, mouse.row) =>
+            {
+                self.selection = None;
+                return;
+            }
+            MouseEventKind::Drag(MouseButton::Left)
+                if self.mascot.drag_to(mouse.column, mouse.row) =>
+            {
+                return;
+            }
+            MouseEventKind::Up(MouseButton::Left) if self.mascot.release() => return,
+            _ => {}
+        }
+
         if let MouseEventKind::Drag(MouseButton::Left) = mouse.kind {
             if let Some(sel) = self.selection.as_mut()
                 && sel.active
@@ -2674,7 +2813,7 @@ impl App {
         picker.loading_since = Some(Instant::now());
         let tx = self.run_tx.clone();
         std::thread::spawn(move || {
-            let sessions = discover_sessions(None, 250);
+            let sessions = discover_per_source(None, 250);
             let _ = tx.send(RunEvent::SessionsLoaded { load_id, sessions });
         });
     }
@@ -3243,7 +3382,7 @@ impl App {
             );
             return;
         };
-        self.role_idx = self.role_sel + 1;
+        self.set_selector_index(FieldId::Role, self.role_sel + 1);
         self.backend_idx = 0;
         self.tab = Tab::Run;
         self.run_focus = RunFocus::Field(FieldId::Prompt);
@@ -3759,7 +3898,7 @@ impl App {
             .collect();
         self.role_sel = self.role_sel.min(self.roles.len().saturating_sub(1));
         if self.role_idx > self.roles.len() {
-            self.role_idx = 0;
+            self.set_selector_index(FieldId::Role, 0);
         }
         self.roles_detail_scroll = 0;
     }
@@ -3789,12 +3928,13 @@ impl App {
         };
 
         self.session.set_value(&session_id);
-        self.role_idx = self
+        let role_idx = self
             .roles
             .iter()
             .position(|(name, _)| *name == label)
             .map(|i| i + 1)
             .unwrap_or(0);
+        self.set_selector_index(FieldId::Role, role_idx);
         if self.role_idx == 0 {
             self.backend_idx = BackendKind::all()
                 .iter()
@@ -4061,6 +4201,9 @@ impl App {
         self.file_picker = None;
         self.esc_interrupt_at = None;
         self.cancel_tx = Some(cancel_tx);
+        // Step 1..len ahead, so any tip but the one just shown.
+        let tips = super::ui::TIPS.len();
+        self.tip_idx = (self.tip_idx + 1 + random_number() % (tips - 1)) % tips;
         self.active = Some(ActiveRun {
             label: label.clone(),
             backend,
@@ -4306,6 +4449,12 @@ impl App {
                 None,
             ),
         };
+
+        match status.as_str() {
+            "success" => self.mascot.react(Reaction::Happy),
+            "cancelled" => {}
+            _ => self.mascot.react(Reaction::Hurt),
+        }
 
         let kind = match status.as_str() {
             "success" => ActivityKind::Info,
@@ -4565,6 +4714,77 @@ mod tests {
     }
 
     #[test]
+    fn permission_choice_is_remembered_across_launches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("permission");
+
+        let mut app = test_app();
+        app.restore_permission(path.clone());
+        assert_eq!(app.permission_choice(), None);
+        app.cycle_selector(FieldId::Permission, 2);
+        assert_eq!(app.permission_choice(), Some(PermissionMode::SafeEdit));
+
+        let mut next = test_app();
+        next.restore_permission(path.clone());
+        assert_eq!(next.permission_choice(), Some(PermissionMode::SafeEdit));
+
+        next.cycle_selector(FieldId::Permission, -2);
+        let mut third = test_app();
+        third.restore_permission(path);
+        assert_eq!(third.permission_choice(), None);
+    }
+
+    #[test]
+    fn remembered_permission_does_not_override_a_role() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("permission");
+        std::fs::write(&path, "yolo\n").unwrap();
+        let cfg: AppConfig = toml::from_str(
+            "[agents.reviewer]\nbackend = \"opencode\"\npermission = \"read-only\"\n",
+        )
+        .unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(cfg, tx);
+        app.restore_permission(path);
+
+        app.cycle_selector(FieldId::Role, 1);
+        assert_eq!(app.permission_choice(), None);
+        assert_eq!(app.effective_permission(), PermissionMode::ReadOnly);
+
+        app.cycle_selector(FieldId::Role, -1);
+        assert_eq!(app.permission_choice(), Some(PermissionMode::Yolo));
+
+        // Picking the role from the Roles tab behaves the same way.
+        app.role_sel = 0;
+        app.use_selected_role();
+        assert_eq!(app.permission_choice(), None);
+    }
+
+    #[test]
+    fn each_run_picks_a_random_tip_other_than_the_last_one() {
+        let tips = super::super::ui::TIPS.len();
+        let mut app = test_app();
+        let mut seen = std::collections::HashSet::new();
+        let mut jumped = false;
+        for _ in 0..300 {
+            let previous = app.tip_idx;
+            app.begin_active_run(
+                "opencode".to_string(),
+                BackendKind::Opencode,
+                "do it".to_string(),
+                watch::channel(false).0,
+                "banner".to_string(),
+            );
+            assert!(app.tip_idx < tips);
+            assert_ne!(app.tip_idx, previous);
+            jumped |= app.tip_idx != (previous + 1) % tips;
+            seen.insert(app.tip_idx);
+        }
+        assert!(jumped, "tips must not simply go in order");
+        assert_eq!(seen.len(), tips);
+    }
+
+    #[test]
     fn selector_cycles_and_wraps() {
         let mut app = test_app();
         app.backend_idx = 1;
@@ -4754,14 +4974,14 @@ mod tests {
         assert!(app.theme_modal.is_none());
         assert_eq!(app.theme, ThemeKind::TokyoNight);
 
-        // Ctrl+T opens picker -> preview Matrix Phosphor via Up -> Enter saves & closes.
+        // Ctrl+T opens picker -> preview Catppuccin Latte via Up -> Enter saves & closes.
         app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
-        app.handle_key(key(KeyCode::Up)); // wraps to MonokaiPro
-        app.handle_key(key(KeyCode::Up)); // MatrixPhosphor
-        assert_eq!(app.theme, ThemeKind::MatrixPhosphor);
+        app.handle_key(key(KeyCode::Up)); // wraps to GruvboxLight
+        app.handle_key(key(KeyCode::Up)); // CatppuccinLatte
+        assert_eq!(app.theme, ThemeKind::CatppuccinLatte);
         app.handle_key(key(KeyCode::Enter));
         assert!(app.theme_modal.is_none());
-        assert_eq!(app.theme, ThemeKind::MatrixPhosphor);
+        assert_eq!(app.theme, ThemeKind::CatppuccinLatte);
         assert!(app.status.as_ref().unwrap().text.contains("Theme saved"));
     }
 
@@ -5573,6 +5793,37 @@ mod tests {
         let ctx = app.ide_context.as_ref().expect("ide_context should be set");
         assert_eq!(ctx.short_id, "bbbb2222");
         assert!(ctx.context_path.is_file());
+    }
+
+    #[test]
+    fn session_filter_cycles_only_through_sources_that_have_sessions() {
+        let session = |ide| IdeSession {
+            ide,
+            id: "s".into(),
+            short_id: "s".into(),
+            title: "t".into(),
+            cwd: None,
+            source_path: PathBuf::from("C:/tmp/none"),
+            modified_unix: 1,
+            size_bytes: 1,
+        };
+        let mut picker = SessionPicker::from_sessions(
+            None,
+            vec![session(IdeKind::Kilo), session(IdeKind::Claude), session(IdeKind::Kilo)],
+        );
+        assert_eq!(
+            picker.filter_options(),
+            [None, Some(IdeKind::Claude), Some(IdeKind::Kilo)]
+        );
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            picker.cycle_filter(1);
+            seen.push(picker.filter);
+        }
+        assert_eq!(seen, [Some(IdeKind::Claude), Some(IdeKind::Kilo), None]);
+        picker.cycle_filter(-1);
+        assert_eq!(picker.filter, Some(IdeKind::Kilo));
+        assert_eq!(picker.filtered.len(), 2);
     }
 
     #[test]
