@@ -39,12 +39,29 @@ pub fn cell(status: &QuotaStatus, now: i64) -> String {
         return format_balance(b);
     }
     if let Some(u) = &status.usage {
-        return format!("{} msgs {}", u.total, u.period);
+        // Past usage, not a limit: "used" keeps it from reading as messages left.
+        return format!("used {} msgs/{}", u.total, u.period);
     }
     if status.runs_today > 0 {
         return format!("{} runs today", status.runs_today);
     }
     "?".to_string()
+}
+
+/// `big-pickle 2 · deepseek 1` on one line, so the Detail panel keeps its last rows. The
+/// `provider/` prefix is dropped only when every listed model shares it.
+fn models_line(models: &[(String, u64)]) -> String {
+    let provider = |m: &str| m.split_once('/').map(|(p, _)| p.to_string());
+    let first = models.first().and_then(|(m, _)| provider(m));
+    let shared = first.is_some() && models.iter().all(|(m, _)| provider(m) == first);
+    models
+        .iter()
+        .map(|(m, n)| {
+            let name = if shared { m.split_once('/').map_or(m.as_str(), |(_, rest)| rest) } else { m };
+            format!("{name} {n}")
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// Doctor column: `-` when quota was skipped (`--no-quota`) or the backend is missing.
@@ -54,7 +71,14 @@ pub fn doctor_cell(status: Option<&QuotaStatus>, now: i64) -> String {
 
 /// Key/value rows for the TUI Detail panel.
 pub fn detail(status: &QuotaStatus, now: i64) -> Vec<(String, String)> {
-    let mut out = vec![("quota".to_string(), format!("{:?}", super::effective_level(status, now)).to_lowercase())];
+    let level = super::effective_level(status, now);
+    // A backend that reports only usage has no quota to know: say so instead of "unknown".
+    let quota = if level == super::QuotaLevel::Unknown && status.usage.is_some() && status.error.is_none() {
+        "no quota (usage only)".to_string()
+    } else {
+        format!("{level:?}").to_lowercase()
+    };
+    let mut out = vec![("quota".to_string(), quota)];
     for w in &status.windows {
         let pct = w.used_percent.map(|p| format!("{p:.0}% used")).unwrap_or_else(|| "-".to_string());
         let reset = w
@@ -67,9 +91,9 @@ pub fn detail(status: &QuotaStatus, now: i64) -> Vec<(String, String)> {
         out.push(("  balance".to_string(), format_balance(b)));
     }
     if let Some(u) = &status.usage {
-        out.push((format!("  msgs {}", u.period), u.total.to_string()));
-        for (model, n) in &u.by_model {
-            out.push((String::new(), format!("{n:>4}  {model}")));
+        out.push((format!("  used {}", u.period), format!("{} msgs", u.total)));
+        if !u.by_model.is_empty() {
+            out.push(("  models".to_string(), models_line(&u.by_model)));
         }
     }
     out.push(("  runs today".to_string(), status.runs_today.to_string()));
@@ -101,7 +125,7 @@ mod tests {
         s.runs_today = 12;
         assert_eq!(cell(&s, 1_000), "12 runs today");
         s.usage = Some(MessageUsage { period: "7d".into(), total: 6, by_model: vec![] });
-        assert_eq!(cell(&s, 1_000), "6 msgs 7d");
+        assert_eq!(cell(&s, 1_000), "used 6 msgs/7d");
         s.balance = Some(Balance { amount: 4.2, currency: "USD".into() });
         assert_eq!(cell(&s, 1_000), "$4.20");
         s.windows = vec![
@@ -112,18 +136,27 @@ mod tests {
     }
 
     #[test]
-    fn detail_lists_message_counts_per_model() {
+    fn detail_shows_usage_as_no_quota_with_models_on_one_line() {
         let mut s = status();
         s.usage = Some(MessageUsage {
             period: "7d".into(),
-            total: 6,
-            by_model: vec![("opencode/big-pickle".into(), 2), ("evren/glm-5.3".into(), 1)],
+            total: 3,
+            by_model: vec![("opencode/big-pickle".into(), 2), ("opencode/deepseek-v4.1-flash-free".into(), 1)],
         });
         let rows = detail(&s, 1_000);
-        let at = rows.iter().position(|(k, _)| k == "  msgs 7d").unwrap();
-        assert_eq!(rows[at].1, "6");
-        assert_eq!(rows[at + 1], (String::new(), "   2  opencode/big-pickle".into()));
-        assert_eq!(rows[at + 2], (String::new(), "   1  evren/glm-5.3".into()));
+        assert_eq!(rows[0], ("quota".into(), "no quota (usage only)".into()));
+        assert!(rows.contains(&("  used 7d".into(), "3 msgs".into())));
+        assert!(rows.contains(&("  models".into(), "big-pickle 2 · deepseek-v4.1-flash-free 1".into())));
+
+        s.usage.as_mut().unwrap().by_model.push(("evren/glm-5.3".into(), 1));
+        let rows = detail(&s, 1_000);
+        assert!(rows.contains(&(
+            "  models".into(),
+            "opencode/big-pickle 2 · opencode/deepseek-v4.1-flash-free 1 · evren/glm-5.3 1".into()
+        )));
+
+        s.error = Some("format changed".into());
+        assert_eq!(detail(&s, 1_000)[0], ("quota".into(), "unknown".into()));
     }
 
     #[test]
