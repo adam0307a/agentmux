@@ -90,6 +90,9 @@ Top-tier AI IDEs like **Antigravity**, **Claude Desktop**, **Claude Code**, **Co
 - **Built-in `freemux` Skill Installer (`freemux skill` / `F1` → `s`):** Ships an embedded [skills/freemux/SKILL.md](skills/freemux/SKILL.md) teaching any host agent (Antigravity, Claude Code, Codex, OpenCode, Kilo, Cline, DeepSeek) when and how to orchestrate workers and pipelines — installable in one keypress inside the TUI or via `freemux skill install --all`.
 - **10 CLI backends in one ~9 MB Rust binary:** Route tasks to `opencode`, `kilo`, `claude`, `codex`, `cline`, `deepseek` (`dsh`), `copilot` (GitHub Copilot CLI), `devin` (Devin CLI), `kiro` (Kiro CLI, `kiro-cli`), or `agy` (Antigravity CLI). Google sunset Gemini CLI, so `gemini` is accepted as an alias for `agy` in configs, `--backend` and MCP calls; Devin, Kiro and Antigravity are also found in their default install folders under `%LOCALAPPDATA%` when not on `PATH` with zero Node/Python wrapper overhead.
 - **Pure-Rust `ratatui` TUI (~3 MB RAM idle, ~15 MB while running; agent CLI processes not included):** Backends status, built-in role templates (`qa`, `reviewer`, `investigator`, `implementer`, `security-auditor`, `test-writer`, `architect`, `refactorer`, `doc-writer`), `.md` role import, live JSON activity stream, and session history — works over SSH on Windows, macOS, and Linux.
+- <img width="1281" height="304" alt="image" src="https://github.com/user-attachments/assets/edca20f5-9de0-42cf-9246-fb32c9343489" />
+- <img width="1237" height="216" alt="image" src="https://github.com/user-attachments/assets/2df7288f-d96d-412c-9b31-e1075a488a5c" />
+
 - **Windows-first reliability:** Unwraps npm/Desktop `.cmd` shims directly to native executables or `node.exe <script>` without spawning `cmd.exe`, closes `stdin = null` to prevent pipe deadlocks, kills full process trees on timeout/cancel, and isolates OpenCode state per run to avoid desktop DB locks.
 
 ## Terminal UI
