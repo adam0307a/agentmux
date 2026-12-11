@@ -5,6 +5,7 @@
 //! calls, zero credits), and redacts common API keys/tokens before attaching
 //! the resulting Markdown context file to an `freemux` worker run.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
@@ -484,14 +485,17 @@ fn scan_antigravity_sessions(home: &Path, max_real: usize) -> Vec<IdeSession> {
     }
     candidates.sort_by(|a, b| b.0.cmp(&a.0));
 
+    let mut workspaces = antigravity_workspaces(home);
     let mut out = Vec::new();
     for (modified_unix, size_bytes, id, source_path) in candidates {
         if out.len() >= max_real {
             break;
         }
-        let Some((title, cwd)) = peek_session_summary(IdeKind::Antigravity, &source_path) else {
+        let Some((title, _)) = peek_session_summary(IdeKind::Antigravity, &source_path) else {
             continue;
         };
+        // The transcript does not say which folder it ran in.
+        let cwd = workspaces.remove(&id);
         let short_id = short_id_of(&id);
         out.push(IdeSession {
             ide: IdeKind::Antigravity,
@@ -505,6 +509,68 @@ fn scan_antigravity_sessions(home: &Path, max_real: usize) -> Vec<IdeSession> {
         });
     }
     out
+}
+
+/// Conversation id to workspace folder, from the summary databases next to the transcripts.
+/// A missing or unreadable database only means those sessions have no folder.
+fn antigravity_workspaces(home: &Path) -> HashMap<String, String> {
+    let mut workspaces = HashMap::new();
+    for app in ["antigravity", "antigravity-cli"] {
+        let db = home.join(".gemini").join(app).join("conversation_summaries.db");
+        if !db.is_file() {
+            continue;
+        }
+        let mut read = || -> Result<()> {
+            let conn = cli::open_db(&db)?;
+            let mut query = conn
+                .prepare("SELECT conversation_id, workspace_uris FROM conversation_summaries")?;
+            let rows = query.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for (id, uris) in rows.flatten() {
+                let first = serde_json::from_str::<Vec<String>>(&uris)
+                    .ok()
+                    .and_then(|uris| uris.into_iter().next());
+                if let Some(folder) = first.as_deref().and_then(file_uri_to_path) {
+                    workspaces.insert(id, folder);
+                }
+            }
+            Ok(())
+        };
+        let _ = read();
+    }
+    workspaces
+}
+
+/// `file:///c%3A%5Crepo` or `file:///home/me/repo` as a plain path.
+fn file_uri_to_path(uri: &str) -> Option<String> {
+    let encoded = uri.strip_prefix("file://")?.as_bytes();
+    let mut bytes = Vec::with_capacity(encoded.len());
+    let mut at = 0;
+    while at < encoded.len() {
+        let escaped = (encoded[at] == b'%')
+            .then(|| encoded.get(at + 1..at + 3))
+            .flatten()
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match escaped {
+            Some(byte) => {
+                bytes.push(byte);
+                at += 3;
+            }
+            None => {
+                bytes.push(encoded[at]);
+                at += 1;
+            }
+        }
+    }
+    let path = String::from_utf8(bytes).ok()?;
+    // `/C:/repo` is a Windows path with a URI slash in front.
+    let path = match path.as_bytes() {
+        [b'/', _, b':', ..] => path[1..].to_string(),
+        _ => path,
+    };
+    (!path.is_empty()).then_some(path)
 }
 
 fn scan_claude_sessions(home: &Path, max_real: usize) -> Vec<IdeSession> {
@@ -1377,6 +1443,37 @@ hello from copilot"), "{md}");
         let mut ids: Vec<&str> = found.iter().map(|s| s.id.as_str()).collect();
         ids.sort_unstable();
         assert_eq!(ids, ["from-cli", "from-ide"]);
+    }
+
+    #[test]
+    fn antigravity_sessions_take_their_folder_from_the_summary_database() {
+        let home = tempfile::tempdir().unwrap();
+        let app = home.path().join(".gemini").join("antigravity");
+        for id in ["windows", "unix", "unknown"] {
+            write_lines(
+                app.join("brain")
+                    .join(id)
+                    .join(".system_generated")
+                    .join("logs")
+                    .join("transcript.jsonl"),
+                "{\"type\":\"USER_INPUT\",\"content\":\"hi\"}\n",
+            );
+        }
+        let db = rusqlite::Connection::open(app.join("conversation_summaries.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE conversation_summaries (conversation_id text, workspace_uris text);
+             INSERT INTO conversation_summaries VALUES
+               ('windows', '[\"file:///c%3A%5CUsers%5Cme%5Cmy%20repo\"]'),
+               ('unix', '[\"file:///home/me/%C3%BCr%C3%BCn\"]'),
+               ('unknown', '');",
+        )
+        .unwrap();
+        drop(db);
+        let found = scan_sources(&cli::Roots::under(home.path()), &[IdeKind::Antigravity], 10);
+        let cwd = |id: &str| found.iter().find(|s| s.id == id).unwrap().cwd.clone();
+        assert_eq!(cwd("windows").as_deref(), Some("c:\\Users\\me\\my repo"));
+        assert_eq!(cwd("unix").as_deref(), Some("/home/me/ürün"));
+        assert_eq!(cwd("unknown"), None);
     }
 
     #[test]

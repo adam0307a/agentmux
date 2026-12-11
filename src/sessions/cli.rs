@@ -277,7 +277,7 @@ fn parse_lines(bytes: &[u8]) -> impl Iterator<Item = Value> {
 
 // ----- OpenCode & Kilo (SQLite) ----------------------------------------------
 
-fn open_db(path: &Path) -> Result<Connection> {
+pub(super) fn open_db(path: &Path) -> Result<Connection> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,

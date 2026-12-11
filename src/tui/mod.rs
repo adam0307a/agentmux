@@ -3,9 +3,11 @@
 mod activity;
 mod app;
 mod mascot;
+mod project;
 mod question;
 mod text;
 mod theme;
+mod transparency;
 mod ui;
 
 use std::io;

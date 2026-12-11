@@ -16,8 +16,9 @@ use crate::sessions::{
 use crate::skills::{EMBEDDED_SKILL_MD, SkillInstallStatus, SkillTargetKind};
 use super::activity::ActivityKind;
 use super::app::{
-    App, FieldId, ImportFocus, MsgKind, PickerTarget, RoleField, RunFocus, Tab,
+    App, FieldId, ImportFocus, ListRow, MsgKind, PickerTarget, RoleField, RunFocus, Tab,
 };
+use super::project::project_of;
 use super::text::TextInput;
 use super::theme::{Theme, ThemeKind};
 
@@ -97,6 +98,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         app.mascot
             .render(frame.buffer_mut(), rows[2], working, mascot_palette());
     }
+    if app.transparency > 0 {
+        let buf = frame.buffer_mut();
+        super::transparency::clear_background(buf, area, th().bg_canvas);
+        // Only the bars: popups also use the surface colour and stay solid.
+        super::transparency::clear_background(buf, rows[0], th().bg_surface);
+        super::transparency::clear_background(buf, rows[3], th().bg_surface);
+    }
     if let Some(sel) = app.selection
         && sel.dragging
     {
@@ -132,6 +140,18 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         ),
         Span::styled(
             "  ·  external subagent orchestrator",
+            Style::default().fg(th().text_muted).bg(th().bg_surface),
+        ),
+        Span::styled("  ·  ", Style::default().fg(th().dim).bg(th().bg_surface)),
+        Span::styled(
+            "F10",
+            Style::default()
+                .fg(th().accent_alt)
+                .bg(th().bg_surface)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" transparency {}%", app.transparency),
             Style::default().fg(th().text_muted).bg(th().bg_surface),
         ),
     ]);
@@ -288,6 +308,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             ("↑↓", "select"),
             ("F2", "IDE filter"),
             ("F3", "Chat/Full"),
+            ("F4", "project/time"),
             ("Enter", "attach"),
             ("Tab", "preview"),
             ("Esc", "close"),
@@ -620,6 +641,21 @@ fn pill_window(widths: &[usize], active: usize, room: usize) -> (usize, usize) {
     (start, end)
 }
 
+/// `name ───── 12` line above the sessions of one project.
+fn project_heading(label: &str, count: usize, width: usize) -> Line<'static> {
+    let tail = format!(" {count} ");
+    let label = truncate_end(label, width.saturating_sub(tail.chars().count() + 4));
+    let rule = width.saturating_sub(label.chars().count() + tail.chars().count() + 2);
+    Line::from(vec![
+        Span::styled(
+            format!(" {label} "),
+            Style::default().fg(th().accent_alt).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("─".repeat(rule), Style::default().fg(th().dim)),
+        Span::styled(tail, Style::default().fg(th().dim)),
+    ])
+}
+
 fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
     let spinner = SPINNER[app.tick % SPINNER.len()];
     let Some(picker) = app.session_picker.as_mut() else {
@@ -694,6 +730,19 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
         mode_spans.push(Span::styled(format!(" {} ", mode.label()), style));
         mode_spans.push(Span::raw(" "));
     }
+    mode_spans.push(Span::styled(" View (F4): ", Style::default().fg(th().dim)));
+    for (grouped, label) in [(true, " By project "), (false, " By time ")] {
+        let style = if picker.grouped == grouped {
+            Style::default()
+                .fg(th().ink_dark)
+                .bg(th().ok)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(th().dim)
+        };
+        mode_spans.push(Span::styled(label, style));
+        mode_spans.push(Span::raw(" "));
+    }
     // Sources arrive one by one, so the count and the spinner can both show.
     if loading_secs.is_none() || !picker.all_sessions.is_empty() {
         mode_spans.push(Span::styled(
@@ -723,10 +772,16 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
     let cols = Layout::horizontal([Constraint::Percentage(48), Constraint::Percentage(52)])
         .split(rows[1]);
 
-    let list_title = match loading_secs {
-        Some(_) => format!(" Recent Sessions {spinner} "),
-        None => " Recent Sessions ".to_string(),
-    };
+    let mut list_title = " Recent Sessions ".to_string();
+    // Names the project even when its heading has scrolled out of view.
+    if picker.grouped
+        && let Some(sess) = picker.selected_session()
+    {
+        list_title.push_str(&format!("· {} ", project_of(sess.cwd.as_deref()).name));
+    }
+    if loading_secs.is_some() {
+        list_title.push_str(&format!("{spinner} "));
+    }
     let list_block = panel_block(&list_title, !picker.preview_focus);
     let list_inner = list_block.inner(cols[0]);
     frame.render_widget(list_block, cols[0]);
@@ -747,20 +802,47 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
                 Style::default().fg(th().dim),
             ))]
         } else {
+            // Without headings each row names its project, in a column as wide as the longest.
+            let names: Vec<String> = if picker.grouped {
+                Vec::new()
+            } else {
+                picker
+                    .filtered
+                    .iter()
+                    .map(|&i| {
+                        let project = project_of(picker.all_sessions[i].cwd.as_deref());
+                        if project.key.is_empty() { "-".to_string() } else { project.name }
+                    })
+                    .collect()
+            };
+            let name_w = names.iter().map(|n| n.chars().count()).max().unwrap_or(0).min(14);
             picker
-                .filtered
+                .list_rows()
                 .iter()
-                .enumerate()
                 .skip(picker.list_scroll)
                 .take(visible)
-                .filter_map(|(row_i, &sess_idx)| {
-                    let s = picker.all_sessions.get(sess_idx)?;
+                .filter_map(|row| {
+                    let row_i = match row {
+                        ListRow::Project { label, count } => {
+                            return Some(project_heading(label, *count, width));
+                        }
+                        ListRow::Session(row_i) => *row_i,
+                    };
+                    let s = picker.all_sessions.get(*picker.filtered.get(row_i)?)?;
                     let selected = row_i == picker.selected;
                     let prefix = if selected { "▸ " } else { "  " };
                     let age = format_relative_age(s.modified_unix);
                     let raw_kb = format_size_kb(s.size_bytes);
                     let tag = s.ide.tag();
-                    let meta = format!("{prefix}[{tag}] {} {:>7} {:>8}  ", s.short_id, age, raw_kb);
+                    // The project column takes the place of the session id.
+                    let (who, who_fg) = match names.get(row_i) {
+                        Some(name) => (
+                            format!("{:<name_w$}", truncate_end(name, name_w)),
+                            th().accent_alt,
+                        ),
+                        None => (s.short_id.clone(), th().text),
+                    };
+                    let meta = format!("{prefix}[{tag}] {who} {:>7} {:>8}  ", age, raw_kb);
                     let title_w = width.saturating_sub(meta.chars().count());
                     let title = truncate_end(&s.title, title_w);
                     let row_bg = if selected {
@@ -778,7 +860,7 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
                     Some(Line::from(vec![
                         Span::styled(prefix, row_bg.fg(th().accent)),
                         Span::styled(format!("[{tag}] "), row_bg.fg(tag_fg).add_modifier(Modifier::BOLD)),
-                        Span::styled(format!("{} ", s.short_id), row_bg.fg(th().text)),
+                        Span::styled(format!("{who} "), row_bg.fg(who_fg)),
                         Span::styled(format!("{age:>7} "), row_bg.fg(th().dim)),
                         Span::styled(format!("{raw_kb:>8}  "), row_bg.fg(th().accent_cyan)),
                         Span::styled(
@@ -2629,6 +2711,7 @@ pub(super) const TIPS: &[&str] = &[
     "Chain deepseek->claude passes output along",
     "F8 shows or hides agent thinking",
     "F7 opens the theme picker",
+    "F10 makes the background see-through",
     "Esc twice or Ctrl+X interrupts a run",
 ];
 
@@ -3742,6 +3825,71 @@ mod tests {
         }
     }
 
+    fn project_picker_app() -> App {
+        let in_folder = |id: &str, cwd: Option<&str>| crate::sessions::IdeSession {
+            cwd: cwd.map(str::to_string),
+            ..picker_session(IdeKind::Claude, id)
+        };
+        let mut app = test_app();
+        app.session_picker = Some(super::super::app::SessionPicker::from_sessions(
+            None,
+            vec![
+                in_folder("aa11", Some("E:/work/shop")),
+                in_folder("bb22", Some("E:/work/agentmux")),
+                in_folder("cc33", None),
+            ],
+        ));
+        app
+    }
+
+    #[test]
+    fn session_picker_heads_each_project_and_the_time_view_names_it_on_the_row() {
+        let mut app = project_picker_app();
+        let text = render(&mut app, 150, 40);
+        for name in ["shop", "agentmux", "No project"] {
+            assert!(
+                text.lines().any(|l| l.contains(&format!(" {name} ─"))),
+                "no heading for {name}: {text}"
+            );
+        }
+        assert!(text.contains("View (F4)") && text.contains("Recent Sessions · shop"), "{text}");
+
+        app.session_picker.as_mut().unwrap().toggle_grouping();
+        let text = render(&mut app, 150, 40);
+        assert!(!text.contains(" shop ─"), "{text}");
+        for (title, name) in [("title aa11", "shop"), ("title bb22", "agentmux")] {
+            // The left half of the line is the list; the right half is the preview.
+            let row = text.lines().find(|l| l.contains(title)).unwrap();
+            assert!(row.contains("[CLD]") && row.contains(name), "{row}");
+        }
+    }
+
+    #[test]
+    fn clicking_a_project_heading_keeps_the_selection_and_a_row_below_it_selects() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let mut app = project_picker_app();
+        render(&mut app, 150, 40);
+        let rect = app.hits.session_list.expect("session list hit box");
+        let click = |app: &mut App, line: u16| {
+            app.handle_mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: rect.x + 2,
+                row: rect.y + line,
+                modifiers: KeyModifiers::NONE,
+            });
+        };
+        let selected = |app: &App| {
+            app.session_picker.as_ref().unwrap().selected_session().unwrap().id.clone()
+        };
+        // Lines: shop, aa11, agentmux, bb22, No project, cc33.
+        click(&mut app, 3);
+        assert_eq!(selected(&app), "bb22");
+        click(&mut app, 4);
+        assert_eq!(selected(&app), "bb22");
+        click(&mut app, 1);
+        assert_eq!(selected(&app), "aa11");
+    }
+
     #[test]
     fn session_picker_filter_row_shows_only_sources_with_sessions() {
         let mut app = test_app();
@@ -3862,6 +4010,38 @@ mod tests {
         // Any keypress clears the active highlight cleanly.
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.selection.is_none());
+    }
+
+    #[test]
+    fn transparency_unpaints_the_background_only() {
+        let mut app = App::new(AppConfig::default(), tokio::sync::mpsc::unbounded_channel().0);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        let mut corners = |app: &mut App| {
+            terminal.draw(|frame| draw(frame, app)).unwrap();
+            let buf = terminal.backend().buffer();
+            [buf[(119, 0)].bg, buf[(0, 1)].bg, buf[(119, 39)].bg]
+        };
+
+        assert!(!corners(&mut app).contains(&Color::Reset));
+        app.handle_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::F(10)));
+        assert_eq!(app.transparency, 10);
+        assert_eq!(corners(&mut app), [Color::Reset; 3]);
+    }
+
+    #[test]
+    fn header_advertises_the_transparency_key_with_its_level() {
+        let mut app = App::new(AppConfig::default(), tokio::sync::mpsc::unbounded_channel().0);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 40)).unwrap();
+        app.transparency = 30;
+        for tab in Tab::all() {
+            app.tab = *tab;
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let buf = terminal.backend().buffer();
+            let header: String = (0..140).map(|x| buf[(x, 0)].symbol()).collect();
+            assert!(header.contains("F10 transparency 30%"), "{header}");
+        }
     }
 
     #[test]

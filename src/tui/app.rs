@@ -1,10 +1,11 @@
 //! TUI application state, key handling and subagent run orchestration.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::mascot::{Mascot, Reaction, Size};
+use super::project::{Project, project_of};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -557,6 +558,15 @@ pub struct AttachedIdeContext {
     pub size_bytes: u64,
 }
 
+/// One line of the picker's session list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListRow {
+    /// Heading above the sessions of one project.
+    Project { label: String, count: usize },
+    /// Position in [`SessionPicker::filtered`].
+    Session(usize),
+}
+
 /// Interactive `Ctrl+G` modal for searching & picking a local IDE, freemux or agent CLI session.
 #[derive(Debug, Clone)]
 pub struct SessionPicker {
@@ -567,6 +577,8 @@ pub struct SessionPicker {
     pub filtered: Vec<usize>,
     pub selected: usize,
     pub list_scroll: usize,
+    /// Sessions are listed under their project (`F4`); otherwise strictly newest first.
+    pub grouped: bool,
     pub preview_focus: bool,
     pub preview_scroll: usize,
     pub preview_cache_id: Option<String>,
@@ -597,6 +609,7 @@ impl SessionPicker {
             filtered: Vec::new(),
             selected: 0,
             list_scroll: 0,
+            grouped: true,
             preview_focus: false,
             preview_scroll: 0,
             preview_cache_id: None,
@@ -611,6 +624,61 @@ impl SessionPicker {
 
     pub fn is_loading(&self) -> bool {
         self.loading_since.is_some()
+    }
+
+    /// Row of a session in `filtered`.
+    fn row_of(&self, ide: IdeKind, id: &str) -> Option<usize> {
+        self.filtered.iter().position(|&i| {
+            let s = &self.all_sessions[i];
+            s.ide == ide && s.id == id
+        })
+    }
+
+    /// The session list as drawn: the matches, with a heading per project when grouped.
+    pub fn list_rows(&self) -> Vec<ListRow> {
+        if !self.grouped {
+            return (0..self.filtered.len()).map(ListRow::Session).collect();
+        }
+        let projects: Vec<Project> = self
+            .filtered
+            .iter()
+            .map(|&i| project_of(self.all_sessions[i].cwd.as_deref()))
+            .collect();
+        let mut folders: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for p in &projects {
+            folders.entry(&p.name).or_default().insert(&p.key);
+        }
+        let mut rows = Vec::new();
+        let mut start = 0;
+        for chunk in projects.chunk_by(|a, b| a.key == b.key) {
+            let project = &chunk[0];
+            let label = if folders[project.name.as_str()].len() > 1 {
+                project.qualified_name()
+            } else {
+                project.name.clone()
+            };
+            rows.push(ListRow::Project { label, count: chunk.len() });
+            rows.extend((start..start + chunk.len()).map(ListRow::Session));
+            start += chunk.len();
+        }
+        rows
+    }
+
+    /// Line of the selected session in [`Self::list_rows`].
+    fn selected_line(&self) -> usize {
+        self.list_rows()
+            .iter()
+            .position(|row| *row == ListRow::Session(self.selected))
+            .unwrap_or(0)
+    }
+
+    /// Switch between project and time order, keeping the same session selected.
+    pub fn toggle_grouping(&mut self) {
+        let held = self.selected_session().map(|s| (s.ide, s.id.clone()));
+        self.grouped = !self.grouped;
+        self.filtered = self.matching_rows();
+        self.selected = held.and_then(|(ide, id)| self.row_of(ide, &id)).unwrap_or(0);
+        self.list_scroll = 0;
     }
 
     pub fn toggle_mode(&mut self) {
@@ -629,19 +697,15 @@ impl SessionPicker {
             .selected_session()
             .filter(|_| engaged)
             .map(|s| (s.ide, s.id.clone()));
+        let held_line = self.selected_line();
         self.all_sessions.extend(sessions);
         sort_newest_first(&mut self.all_sessions);
         self.filtered = self.matching_rows();
-        let found = held.and_then(|(ide, id)| {
-            self.filtered.iter().position(|&i| {
-                let s = &self.all_sessions[i];
-                s.ide == ide && s.id == id
-            })
-        });
-        match found {
+        match held.and_then(|(ide, id)| self.row_of(ide, &id)) {
             Some(row) => {
-                self.list_scroll = (self.list_scroll + row).saturating_sub(self.selected);
                 self.selected = row;
+                self.list_scroll =
+                    (self.list_scroll + self.selected_line()).saturating_sub(held_line);
             }
             None => {
                 self.selected = 0;
@@ -704,7 +768,8 @@ impl SessionPicker {
     fn matching_rows(&self) -> Vec<usize> {
         let q = self.search.value().trim().to_lowercase();
         let terms: Vec<&str> = q.split_whitespace().collect();
-        self.all_sessions
+        let rows: Vec<usize> = self
+            .all_sessions
             .iter()
             .enumerate()
             .filter(|(_, s)| {
@@ -725,7 +790,22 @@ impl SessionPicker {
                 terms.iter().all(|t| hay.contains(t))
             })
             .map(|(i, _)| i)
-            .collect()
+            .collect();
+        if !self.grouped {
+            return rows;
+        }
+        // Projects keep the order of their newest session, and sessions stay newest first.
+        let mut order: HashMap<String, usize> = HashMap::new();
+        let mut ranked: Vec<(usize, usize)> = rows
+            .into_iter()
+            .map(|i| {
+                let key = project_of(self.all_sessions[i].cwd.as_deref()).key;
+                let next = order.len();
+                (*order.entry(key).or_insert(next), i)
+            })
+            .collect();
+        ranked.sort_by_key(|&(project, _)| project);
+        ranked.into_iter().map(|(_, i)| i).collect()
     }
 
     pub fn selected_session(&self) -> Option<&IdeSession> {
@@ -749,10 +829,18 @@ impl SessionPicker {
         if height == 0 {
             return;
         }
-        if self.selected < self.list_scroll {
-            self.list_scroll = self.selected;
-        } else if self.selected >= self.list_scroll + height {
-            self.list_scroll = self.selected + 1 - height;
+        let rows = self.list_rows();
+        let line = rows
+            .iter()
+            .position(|row| *row == ListRow::Session(self.selected))
+            .unwrap_or(0);
+        // The first session of a project brings its heading with it.
+        let heading = height > 1 && line > 0 && matches!(rows[line - 1], ListRow::Project { .. });
+        let top = line - usize::from(heading);
+        if top < self.list_scroll {
+            self.list_scroll = top;
+        } else if line >= self.list_scroll + height {
+            self.list_scroll = line + 1 - height;
         }
     }
 
@@ -924,6 +1012,8 @@ pub struct App {
     pub cfg: AppConfig,
     pub tab: Tab,
     pub theme: ThemeKind,
+    /// See-through background level, 0 (solid) to 100.
+    pub transparency: u8,
     pub show_thinking: bool,
     pub should_quit: bool,
     pub tick: usize,
@@ -1033,6 +1123,11 @@ impl App {
                 ThemeKind::default()
             } else {
                 super::theme::load_saved_theme()
+            },
+            transparency: if cfg!(test) {
+                0
+            } else {
+                super::transparency::load_saved()
             },
             show_thinking: true,
             should_quit: false,
@@ -1437,6 +1532,33 @@ impl App {
         }
     }
 
+    /// `F10` / `Shift+F10`: step the see-through level, save and apply it.
+    fn change_transparency(&mut self, forward: bool) {
+        use super::transparency::{self, Outcome};
+
+        self.transparency = transparency::step(self.transparency, forward);
+        let level = self.transparency;
+        // Tests never touch the user's files.
+        let outcome = if cfg!(test) {
+            Outcome::Manual
+        } else {
+            transparency::save(level);
+            transparency::apply(level)
+        };
+        let (text, kind) = match outcome {
+            Outcome::Applied => (format!("Transparency {level}%"), MsgKind::Ok),
+            Outcome::Manual => (
+                format!("Transparency {level}% — set the opacity in your terminal."),
+                MsgKind::Info,
+            ),
+            Outcome::Failed(err) => (
+                format!("Transparency {level}% — opacity not written: {err}"),
+                MsgKind::Warn,
+            ),
+        };
+        self.set_status(text, kind);
+    }
+
     /// Open the live-preview theme picker (does not persist until `Enter`).
     pub fn open_theme_modal(&mut self) {
         let selected = ThemeKind::ALL
@@ -1793,6 +1915,10 @@ impl App {
         if !ctrl && !alt && key.code == KeyCode::F(9) {
             self.mascot.cycle_size();
             self.mascot_size_changed();
+            return;
+        }
+        if !ctrl && !alt && key.code == KeyCode::F(10) {
+            self.change_transparency(!key.modifiers.contains(KeyModifiers::SHIFT));
             return;
         }
         if !ctrl && !alt && key.code == KeyCode::F(8) {
@@ -2619,8 +2745,8 @@ impl App {
                 {
                     self.selection = None;
                     let row_offset = (mouse.row - rect.y) as usize;
-                    let idx = picker.list_scroll + row_offset;
-                    if idx < picker.filtered.len() {
+                    let line = picker.list_scroll + row_offset;
+                    if let Some(&ListRow::Session(idx)) = picker.list_rows().get(line) {
                         picker.preview_focus = false;
                         picker.preview_scroll = 0;
                         picker.select(idx);
@@ -2900,6 +3026,7 @@ impl App {
                 }
                 KeyCode::F(2) => picker.cycle_filter(1),
                 KeyCode::F(3) => picker.toggle_mode(),
+                KeyCode::F(4) => picker.toggle_grouping(),
                 KeyCode::Char('o' | 'O') if ctrl => picker.toggle_mode(),
                 KeyCode::Left if alt => picker.cycle_filter(-1),
                 KeyCode::Right if alt => picker.cycle_filter(1),
@@ -5835,6 +5962,105 @@ mod tests {
 
         app.handle_run_event(RunEvent::SessionScanDone { load_id: 7 });
         assert!(!app.session_picker.as_ref().unwrap().is_loading());
+    }
+
+    fn project_session(id: &str, cwd: &str, modified_unix: u64) -> IdeSession {
+        IdeSession { cwd: Some(cwd.into()), modified_unix, ..fake_session(id) }
+    }
+
+    fn listed_ids(picker: &SessionPicker) -> Vec<&str> {
+        picker.filtered.iter().map(|&i| picker.all_sessions[i].id.as_str()).collect()
+    }
+
+    fn heading(label: &str, count: usize) -> ListRow {
+        ListRow::Project { label: label.into(), count }
+    }
+
+    /// Two projects whose sessions alternate in time, newest first.
+    fn two_projects() -> Vec<IdeSession> {
+        vec![
+            project_session("a2", "E:/alpha", 40),
+            project_session("b2", "E:/beta", 30),
+            project_session("a1", "e:\\alpha\\.claude\\worktrees\\w1", 20),
+            project_session("b1", "E:/beta/", 10),
+        ]
+    }
+
+    #[test]
+    fn session_picker_groups_sessions_by_project_newest_project_first() {
+        let picker = SessionPicker::from_sessions(None, two_projects());
+        assert_eq!(listed_ids(&picker), ["a2", "a1", "b2", "b1"]);
+        assert_eq!(
+            picker.list_rows(),
+            [
+                heading("alpha", 2),
+                ListRow::Session(0),
+                ListRow::Session(1),
+                heading("beta", 2),
+                ListRow::Session(2),
+                ListRow::Session(3),
+            ]
+        );
+    }
+
+    #[test]
+    fn same_named_folders_get_their_parent_in_the_heading() {
+        let picker = SessionPicker::from_sessions(
+            None,
+            vec![project_session("x", "E:/one/web", 2), project_session("y", "E:/two/web", 1)],
+        );
+        let headings: Vec<ListRow> = picker.list_rows().into_iter().step_by(2).collect();
+        assert_eq!(headings, [heading("one/web", 1), heading("two/web", 1)]);
+    }
+
+    #[test]
+    fn f4_switches_between_project_and_time_order_keeping_the_selected_session() {
+        let mut app = test_app();
+        app.session_picker = Some(SessionPicker::from_sessions(None, two_projects()));
+        app.handle_key(key(KeyCode::Down));
+
+        app.handle_key(key(KeyCode::F(4)));
+        let picker = app.session_picker.as_ref().unwrap();
+        assert_eq!(listed_ids(picker), ["a2", "b2", "a1", "b1"]);
+        assert_eq!(picker.list_rows(), (0..4).map(ListRow::Session).collect::<Vec<_>>());
+        assert_eq!(picker.selected_session().unwrap().id, "a1");
+
+        app.handle_key(key(KeyCode::F(4)));
+        let picker = app.session_picker.as_ref().unwrap();
+        assert_eq!(listed_ids(picker), ["a2", "a1", "b2", "b1"]);
+        assert_eq!(picker.selected_session().unwrap().id, "a1");
+    }
+
+    #[test]
+    fn moving_up_to_the_first_session_of_a_project_shows_its_heading() {
+        let sessions = (0..10)
+            .map(|i| {
+                let cwd = if i < 5 { "E:/alpha" } else { "E:/beta" };
+                project_session(&format!("s{i}"), cwd, 100 - i)
+            })
+            .collect();
+        let mut picker = SessionPicker::from_sessions(None, sessions);
+        picker.move_selection(9);
+        picker.ensure_list_visible(4);
+        // Lines: alpha, s0..s4, beta, s5..s9.
+        assert_eq!(picker.list_scroll, 8);
+        picker.move_selection(-4);
+        picker.ensure_list_visible(4);
+        assert_eq!(picker.list_scroll, 6);
+    }
+
+    #[test]
+    fn a_picked_row_keeps_its_screen_line_when_a_project_arrives_above_it() {
+        let mut picker = SessionPicker::loading(None, 1);
+        picker.add_sessions(vec![
+            project_session("b2", "E:/beta", 30),
+            project_session("b1", "E:/beta", 10),
+        ]);
+        picker.move_selection(1);
+        picker.add_sessions(vec![project_session("a1", "E:/alpha", 40)]);
+        assert_eq!(picker.selected_session().unwrap().id, "b1");
+        // b1 moved from line 2 to line 4, so the list scrolls by those two lines.
+        assert_eq!(picker.list_scroll, 2);
     }
 
     #[test]

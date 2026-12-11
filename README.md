@@ -157,6 +157,7 @@ Anyone who can open this terminal can run commands as that user and use your ins
 - Leave runs `read-only` and raise the permission to `safe-edit` or `yolo` only when the task needs it.
 - The PC must stay powered on and awake: disable sleep, and let Tailscale and SSH start with Windows. None of these tools can wake a sleeping or switched-off PC, or survive a power cut.
 - A dropped connection ends the SSH session and the TUI/run inside it — there is no detached session waiting on the PC side. Keep the phone app in the foreground during a run, and start long jobs from the desk when you can.
+- **macOS/Linux hosts: use `tmux` or `screen`** to keep long chains and parallel runs alive through a dropped connection. Start `tmux new -s fmx`, run `fmx` (the TUI) or a one-shot `freemux run` / `chain` / `parallel` command inside it, and after reconnecting run `tmux attach -t fmx` (with `screen`: `screen -S fmx`, then `screen -r fmx`). Neither ships with native Windows, and neither survives the host sleeping or rebooting.
 
 ## Terminal UI
 
@@ -175,13 +176,14 @@ Anyone who can open this terminal can run commands as that user and use your ins
 | `Tab` / `Shift+Tab` / `↑` `↓` | Move between fields (inside multi-line `Prompt`, `↑` `↓` move the cursor) |
 | `←` `→` or `Space` | Cycle selector fields (`Role`, `Backend`, `Permission`) |
 | `@` (in `Files` or `Prompt`) | Open fuzzy file & image picker for `Cwd` (`[IMG]` badges, `↑` `↓` / mouse scroll, `Enter`/`Tab` attach) |
-| `Ctrl+G` | Open **Attach IDE Session** picker (IDE, `freemux` and agent CLI sessions; only sources found on this machine are listed) — `F2` filter source, `F3`/`Ctrl+O` toggle `Chat only` vs `Full trace`, `Enter` attach with 0 IDE credits |
+| `Ctrl+G` | Open **Attach IDE Session** picker (IDE, `freemux` and agent CLI sessions; only sources found on this machine are listed) — `F2` filter source, `F3`/`Ctrl+O` toggle `Chat only` vs `Full trace`, `F4` toggle grouping by project vs newest first, `Enter` attach with 0 IDE credits |
 | Drag & drop / `Alt+V` (`Ctrl+V`) | Drop files/images or paste a clipboard screenshot (`Win+Shift+S`) as a PNG attachment |
 | `Enter` (in `Prompt`) / `Ctrl+R` / `F5` | Start a run (auto-clears `Prompt`; use `Shift+Enter` or `Ctrl+J` for a newline, `Alt+↑` to recall last prompt) |
 | `F6` / `Ctrl+Y` | Open Worktree Diff Review (`a` Apply, `x` Discard, `c` copy path, `o` open folder) / copy worktree path |
 | `s` (on `F1 Backends`) | Open **Skill Manager** (`Enter`/`i` install, `a` install all detected, `x` remove `skills/freemux/SKILL.md`) |
 | `F8` | Show / hide agent **thinking** (dim italic `∴` lines in Activity — OpenCode/Kilo, Claude Code, Cline, Codex, DeepSeek) |
 | `F7` / `Ctrl+T` | Open **Theme Picker** across **22 themes** (`↑↓`/wheel live preview, `Enter` apply & save to `~/.freemux/theme`, `Esc` revert) |
+| `F10` / `Shift+F10` | **Transparency** in 10% steps (0–100%, saved to `~/.freemux/transparency`). The background is left unpainted; under Windows Terminal freemux also writes the profile's `opacity` to `settings.json` (backup: `settings.json.freemux-backup`, restored at 0%; other tabs of that profile change too). Elsewhere set the opacity in your terminal |
 | `Ctrl+X` | Cancel the active run (terminates the full process tree) |
 | Agent questions | When an **OpenCode / Kilo** agent calls its `question` tool, a panel opens over the TUI: `Tab`/`←→` switch questions, `↑↓` or `1-9` pick, `Enter` confirm (the last option types your own answer), `Esc` dismiss. Waiting for your answer does not count toward the run timeout. |
 | `Ctrl+A` / `Ctrl+D` / `Ctrl+Backspace` | Select all / clear field / delete word backwards |
