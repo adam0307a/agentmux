@@ -694,15 +694,17 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
         mode_spans.push(Span::styled(format!(" {} ", mode.label()), style));
         mode_spans.push(Span::raw(" "));
     }
+    // Sources arrive one by one, so the count and the spinner can both show.
+    if loading_secs.is_none() || !picker.all_sessions.is_empty() {
+        mode_spans.push(Span::styled(
+            format!(" ({}/{})", picker.filtered.len(), picker.all_sessions.len()),
+            Style::default().fg(th().dim),
+        ));
+    }
     if loading_secs.is_some() {
         mode_spans.push(Span::styled(
             format!(" {spinner} scanning…"),
             Style::default().fg(th().warn).add_modifier(Modifier::BOLD),
-        ));
-    } else {
-        mode_spans.push(Span::styled(
-            format!(" ({}/{})", picker.filtered.len(), picker.all_sessions.len()),
-            Style::default().fg(th().dim),
         ));
     }
     frame.render_widget(Paragraph::new(Line::from(mode_spans)), top_rows[1]);
@@ -736,7 +738,7 @@ fn draw_session_picker(frame: &mut Frame, area: Rect, app: &mut App) {
         let width = list_inner.width as usize;
 
         let list_lines: Vec<Line> = if let Some(secs) = loading_secs
-            && picker.all_sessions.is_empty()
+            && picker.filtered.is_empty()
         {
             session_scan_placeholder(spinner, secs, app.tick, width)
         } else if picker.filtered.is_empty() {
@@ -3701,10 +3703,30 @@ mod tests {
         let second = render(&mut app, 130, 40);
         assert_ne!(first, second, "loading view should animate between ticks");
 
-        app.session_picker.as_mut().unwrap().apply_sessions(Vec::new());
+        app.session_picker.as_mut().unwrap().finish_loading();
         let done = render(&mut app, 130, 40);
         assert!(!done.contains("Scanning local IDE sessions"));
         assert!(done.contains("No local IDE sessions found"));
+    }
+
+    #[test]
+    fn session_picker_shows_arrived_sessions_while_still_scanning() {
+        let mut app = test_app();
+        let mut picker = super::super::app::SessionPicker::loading(None, 1);
+        picker.add_sessions(vec![picker_session(IdeKind::Kilo, "bb22")]);
+        app.session_picker = Some(picker);
+        let text = render(&mut app, 150, 40);
+        assert!(text.contains("[KLO]"), "{text}");
+        assert!(text.contains("(1/1)") && text.contains("scanning…"), "{text}");
+        assert!(!text.contains("Scanning local IDE sessions"), "{text}");
+
+        // A source filter with nothing yet shows the loader, not "no sessions".
+        let picker = app.session_picker.as_mut().unwrap();
+        picker.filter = Some(IdeKind::Codex);
+        picker.rebuild_filtered();
+        let text = render(&mut app, 150, 40);
+        assert!(text.contains("Scanning local IDE sessions"), "{text}");
+        assert!(!text.contains("No local IDE sessions found"), "{text}");
     }
 
     fn picker_session(ide: IdeKind, id: &str) -> crate::sessions::IdeSession {

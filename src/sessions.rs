@@ -232,22 +232,59 @@ pub fn discover_per_source(filter: Option<IdeKind>, per_source: usize) -> Vec<Id
     scan_sources(&cli::Roots::from_env(home), kinds, per_source)
 }
 
+/// Like [`discover_per_source`], but hands over each source's sessions as soon as that source
+/// has been read. `on_source` runs on the scanning threads, once per source that has sessions.
+pub fn discover_per_source_each(per_source: usize, on_source: impl Fn(Vec<IdeSession>) + Sync) {
+    let Some(home) = home_dir() else {
+        return;
+    };
+    scan_sources_each(&cli::Roots::from_env(home), IdeKind::all(), per_source, &on_source);
+}
+
 /// Scan the given sources side by side, one thread each.
-fn scan_sources(roots: &cli::Roots, kinds: &[IdeKind], per_source: usize) -> Vec<IdeSession> {
-    let mut sessions: Vec<IdeSession> = std::thread::scope(|scope| {
+fn scan_sources_each(
+    roots: &cli::Roots,
+    kinds: &[IdeKind],
+    per_source: usize,
+    on_source: &(impl Fn(Vec<IdeSession>) + Sync),
+) {
+    std::thread::scope(|scope| {
         let workers: Vec<_> = kinds
             .iter()
-            .map(|&kind| scope.spawn(move || scan_source(roots, kind, per_source)))
+            .map(|&kind| {
+                scope.spawn(move || {
+                    let found = scan_source(roots, kind, per_source);
+                    if !found.is_empty() {
+                        on_source(found);
+                    }
+                })
+            })
             .collect();
         // A reader that panics loses its own source, never the whole list.
-        workers.into_iter().flat_map(|w| w.join().unwrap_or_default()).collect()
+        for worker in workers {
+            let _ = worker.join();
+        }
     });
+}
+
+/// Every given source's sessions, newest first, once all of them have been read.
+fn scan_sources(roots: &cli::Roots, kinds: &[IdeKind], per_source: usize) -> Vec<IdeSession> {
+    let found = std::sync::Mutex::new(Vec::new());
+    scan_sources_each(roots, kinds, per_source, &|batch: Vec<IdeSession>| {
+        found.lock().unwrap().extend(batch)
+    });
+    let mut sessions = found.into_inner().unwrap();
+    sort_newest_first(&mut sessions);
+    sessions
+}
+
+/// List order of the session picker and CLI: newest first, ties broken by id.
+pub fn sort_newest_first(sessions: &mut [IdeSession]) {
     sessions.sort_by(|a, b| {
         b.modified_unix
             .cmp(&a.modified_unix)
             .then_with(|| a.id.cmp(&b.id))
     });
-    sessions
 }
 
 fn scan_source(roots: &cli::Roots, kind: IdeKind, max: usize) -> Vec<IdeSession> {
@@ -1360,6 +1397,28 @@ hello from copilot"), "{md}");
         let mut kinds: Vec<&str> = found.iter().map(|s| s.ide.slug()).collect();
         kinds.sort_unstable();
         assert_eq!(kinds, ["claude", "copilot"]);
+    }
+
+    #[test]
+    fn each_source_is_handed_over_on_its_own() {
+        let home = tempfile::tempdir().unwrap();
+        copilot_session(home.path(), "c1");
+        write_lines(
+            home.path().join(".claude").join("projects").join("p").join("abc.jsonl"),
+            "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n",
+        );
+        let batches = std::sync::Mutex::new(Vec::new());
+        scan_sources_each(
+            &cli::Roots::under(home.path()),
+            &[IdeKind::Claude, IdeKind::Copilot, IdeKind::Cline],
+            10,
+            &|batch: Vec<IdeSession>| batches.lock().unwrap().push(batch),
+        );
+        // Cline has nothing here, so it hands over nothing.
+        let mut sources: Vec<&str> =
+            batches.into_inner().unwrap().iter().map(|b| b[0].ide.slug()).collect();
+        sources.sort_unstable();
+        assert_eq!(sources, ["claude", "copilot"]);
     }
 
     #[test]

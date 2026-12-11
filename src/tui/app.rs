@@ -24,8 +24,8 @@ use crate::roles::{
     ImportedRole, RoleTemplate, builtin_templates, load_roles_from_path, unique_role_name,
 };
 use crate::sessions::{
-    ContextMode, IdeKind, IdeSession, discover_per_source, export_session_context,
-    extract_clean_markdown, format_approx_tokens, format_size_kb,
+    ContextMode, IdeKind, IdeSession, discover_per_source_each, export_session_context,
+    extract_clean_markdown, format_approx_tokens, format_size_kb, sort_newest_first,
 };
 use crate::skills::{
     SkillInstallStatus, SkillTargetInfo, SkillTargetKind, discover_all_skill_targets,
@@ -454,9 +454,14 @@ pub enum RunEvent {
     Output(ProcessEvent),
     Finished(Result<RunResult, String>),
     /// Background `Ctrl+G` session scan finished; `load_id` drops results of superseded scans.
-    SessionsLoaded {
+    /// One source of a `Ctrl+G` scan has been read.
+    SessionsFound {
         load_id: u64,
         sessions: Vec<IdeSession>,
+    },
+    /// Every source of that scan has been read.
+    SessionScanDone {
+        load_id: u64,
     },
     /// A backend's quota changed (startup fetch, after a run, `r`, or a rate-limit mark).
     QuotaUpdated(BackendKind, crate::quota::QuotaStatus),
@@ -570,6 +575,8 @@ pub struct SessionPicker {
     pub loading_since: Option<Instant>,
     /// Id of the scan whose results this picker is waiting for.
     pub load_id: u64,
+    /// The user picked a row, so sessions that arrive later must not move the selection.
+    moved: bool,
 }
 
 impl SessionPicker {
@@ -596,6 +603,7 @@ impl SessionPicker {
             preview_text: String::new(),
             loading_since: None,
             load_id: 0,
+            moved: false,
         };
         picker.rebuild_filtered();
         picker
@@ -612,12 +620,52 @@ impl SessionPicker {
         self.refresh_preview();
     }
 
-    /// Replace the session list with freshly scanned results.
-    pub fn apply_sessions(&mut self, sessions: Vec<IdeSession>) {
-        self.all_sessions = sessions;
+    /// Merge one source's sessions into the list while other sources are still being read.
+    /// A row the user has picked stays selected, at the same height on screen; otherwise the
+    /// selection follows the newest row.
+    pub fn add_sessions(&mut self, sessions: Vec<IdeSession>) {
+        let engaged = self.moved || self.preview_focus || self.preview_scroll > 0;
+        let held = self
+            .selected_session()
+            .filter(|_| engaged)
+            .map(|s| (s.ide, s.id.clone()));
+        self.all_sessions.extend(sessions);
+        sort_newest_first(&mut self.all_sessions);
+        self.filtered = self.matching_rows();
+        let found = held.and_then(|(ide, id)| {
+            self.filtered.iter().position(|&i| {
+                let s = &self.all_sessions[i];
+                s.ide == ide && s.id == id
+            })
+        });
+        match found {
+            Some(row) => {
+                self.list_scroll = (self.list_scroll + row).saturating_sub(self.selected);
+                self.selected = row;
+            }
+            None => {
+                self.selected = 0;
+                self.list_scroll = 0;
+                self.preview_scroll = 0;
+            }
+        }
+        // Reads the transcript again only if the selected session changed.
+        self.refresh_preview();
+    }
+
+    /// Every source has been read.
+    pub fn finish_loading(&mut self) {
         self.loading_since = None;
-        self.preview_cache_id = None;
-        self.rebuild_filtered();
+    }
+
+    /// The user chose a row, by keyboard or mouse.
+    pub fn select(&mut self, row: usize) {
+        self.moved = true;
+        if row != self.selected {
+            self.selected = row;
+            self.preview_scroll = 0;
+            self.refresh_preview();
+        }
     }
 
     /// `All` plus every source that has a session here (and the active one, even if empty).
@@ -642,11 +690,21 @@ impl SessionPicker {
         self.rebuild_filtered();
     }
 
+    /// Apply the filter and search afresh, going back to the newest match.
     pub fn rebuild_filtered(&mut self) {
+        self.filtered = self.matching_rows();
+        self.moved = false;
+        self.selected = 0;
+        self.list_scroll = 0;
+        self.preview_scroll = 0;
+        self.refresh_preview();
+    }
+
+    /// Indices into `all_sessions` that pass the source filter and the search terms.
+    fn matching_rows(&self) -> Vec<usize> {
         let q = self.search.value().trim().to_lowercase();
         let terms: Vec<&str> = q.split_whitespace().collect();
-        self.filtered = self
-            .all_sessions
+        self.all_sessions
             .iter()
             .enumerate()
             .filter(|(_, s)| {
@@ -667,11 +725,7 @@ impl SessionPicker {
                 terms.iter().all(|t| hay.contains(t))
             })
             .map(|(i, _)| i)
-            .collect();
-        self.selected = 0;
-        self.list_scroll = 0;
-        self.preview_scroll = 0;
-        self.refresh_preview();
+            .collect()
     }
 
     pub fn selected_session(&self) -> Option<&IdeSession> {
@@ -687,9 +741,7 @@ impl SessionPicker {
         let max_idx = self.filtered.len() - 1;
         let next = (self.selected as isize + delta).clamp(0, max_idx as isize) as usize;
         if next != self.selected {
-            self.selected = next;
-            self.preview_scroll = 0;
-            self.refresh_preview();
+            self.select(next);
         }
     }
 
@@ -2569,10 +2621,9 @@ impl App {
                     let row_offset = (mouse.row - rect.y) as usize;
                     let idx = picker.list_scroll + row_offset;
                     if idx < picker.filtered.len() {
-                        picker.selected = idx;
                         picker.preview_focus = false;
                         picker.preview_scroll = 0;
-                        picker.refresh_preview();
+                        picker.select(idx);
                     }
                     return;
                 }
@@ -2811,10 +2862,15 @@ impl App {
         let load_id = self.session_load_seq;
         picker.load_id = load_id;
         picker.loading_since = Some(Instant::now());
+        // A rescan starts from an empty list; the sources fill it again as they finish.
+        picker.all_sessions.clear();
+        picker.rebuild_filtered();
         let tx = self.run_tx.clone();
         std::thread::spawn(move || {
-            let sessions = discover_per_source(None, 250);
-            let _ = tx.send(RunEvent::SessionsLoaded { load_id, sessions });
+            discover_per_source_each(250, |sessions| {
+                let _ = tx.send(RunEvent::SessionsFound { load_id, sessions });
+            });
+            let _ = tx.send(RunEvent::SessionScanDone { load_id });
         });
     }
 
@@ -2848,6 +2904,8 @@ impl App {
                 KeyCode::Left if alt => picker.cycle_filter(-1),
                 KeyCode::Right if alt => picker.cycle_filter(1),
                 KeyCode::Char('r' | 'R') if ctrl => rescan = !picker.is_loading(),
+                // Nothing to attach yet: wait for the sources instead of closing.
+                KeyCode::Enter if picker.is_loading() && picker.selected_session().is_none() => {}
                 KeyCode::Enter => action = Action::Attach,
                 _ if picker.preview_focus => match key.code {
                     KeyCode::Up | KeyCode::Char('k') => {
@@ -4258,11 +4316,18 @@ impl App {
             RunEvent::Finished(result) => self.finish_run(result),
             RunEvent::QuotaUpdated(backend, status) => self.apply_quota(backend, status),
             RunEvent::Question(ask) => self.enqueue_question(ask),
-            RunEvent::SessionsLoaded { load_id, sessions } => {
+            RunEvent::SessionsFound { load_id, sessions } => {
                 if let Some(picker) = self.session_picker.as_mut()
                     && picker.load_id == load_id
                 {
-                    picker.apply_sessions(sessions);
+                    picker.add_sessions(sessions);
+                }
+            }
+            RunEvent::SessionScanDone { load_id } => {
+                if let Some(picker) = self.session_picker.as_mut()
+                    && picker.load_id == load_id
+                {
+                    picker.finish_loading();
                 }
             }
         }
@@ -5713,18 +5778,20 @@ mod tests {
         let second_id = app.session_picker.as_ref().unwrap().load_id;
         assert!(second_id > first_id);
 
-        app.handle_run_event(RunEvent::SessionsLoaded {
+        app.handle_run_event(RunEvent::SessionsFound {
             load_id: first_id,
             sessions: vec![fake_session("stale")],
         });
+        app.handle_run_event(RunEvent::SessionScanDone { load_id: first_id });
         let picker = app.session_picker.as_ref().unwrap();
         assert!(picker.is_loading());
         assert!(picker.all_sessions.is_empty());
 
-        app.handle_run_event(RunEvent::SessionsLoaded {
+        app.handle_run_event(RunEvent::SessionsFound {
             load_id: second_id,
             sessions: vec![fake_session("fresh1"), fake_session("fresh2")],
         });
+        app.handle_run_event(RunEvent::SessionScanDone { load_id: second_id });
         let picker = app.session_picker.as_ref().unwrap();
         assert!(!picker.is_loading());
         assert_eq!(picker.filtered.len(), 2);
@@ -5732,11 +5799,50 @@ mod tests {
 
         // Results arriving after the picker closed are dropped without panicking.
         app.session_picker = None;
-        app.handle_run_event(RunEvent::SessionsLoaded {
+        app.handle_run_event(RunEvent::SessionsFound {
             load_id: second_id,
             sessions: Vec::new(),
         });
+        app.handle_run_event(RunEvent::SessionScanDone { load_id: second_id });
         assert!(app.session_picker.is_none());
+    }
+
+    #[test]
+    fn session_picker_lists_each_source_as_soon_as_it_is_read() {
+        let aged = |id: &str, modified_unix: u64| IdeSession { modified_unix, ..fake_session(id) };
+        let mut app = test_app();
+        app.session_picker = Some(SessionPicker::loading(None, 7));
+
+        app.handle_run_event(RunEvent::SessionsFound {
+            load_id: 7,
+            sessions: vec![aged("middle", 20), aged("oldest", 10)],
+        });
+        let picker = app.session_picker.as_ref().unwrap();
+        assert!(picker.is_loading(), "other sources are still being read");
+        assert_eq!(picker.selected_session().map(|s| s.id.as_str()), Some("middle"));
+
+        // Nothing picked yet: the selection stays on the newest row.
+        app.handle_run_event(RunEvent::SessionsFound { load_id: 7, sessions: vec![aged("newer", 30)] });
+        let picker = app.session_picker.as_ref().unwrap();
+        assert_eq!(picker.selected_session().unwrap().id, "newer");
+
+        // A row the user moved to stays selected when newer sessions arrive above it.
+        app.handle_key(key(KeyCode::Down));
+        app.handle_run_event(RunEvent::SessionsFound { load_id: 7, sessions: vec![aged("newest", 40)] });
+        let picker = app.session_picker.as_ref().unwrap();
+        assert_eq!(picker.selected_session().unwrap().id, "middle");
+        assert_eq!(picker.filtered.len(), 4);
+
+        app.handle_run_event(RunEvent::SessionScanDone { load_id: 7 });
+        assert!(!app.session_picker.as_ref().unwrap().is_loading());
+    }
+
+    #[test]
+    fn enter_before_the_first_source_is_read_keeps_the_picker_open() {
+        let mut app = test_app();
+        app.session_picker = Some(SessionPicker::loading(None, 1));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.session_picker.is_some());
     }
 
     #[test]
